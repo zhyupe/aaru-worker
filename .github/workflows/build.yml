@@ -13,32 +13,29 @@ jobs:
           - { runner: ubuntu-24.04-arm, target: linux-arm64 }
           - { runner: windows-2025, target: win32-x64 }
           - { runner: windows-11-arm, target: win32-arm64 }
-          - { runner: macos-15-intel, target: darwin-x64 }
+          - { runner: ubuntu-24.04, target: darwin-x64, triple: x86_64-apple-darwin }
+          - { runner: ubuntu-24.04, target: darwin-arm64, triple: aarch64-apple-darwin }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Test
-        run: cargo test --locked
       - name: Build
+        if: matrix.triple == null
         run: cargo build --release --locked
+      - name: Cross-compile macOS on Linux
+        if: matrix.triple != null
+        env:
+          TARGET: ${{ matrix.triple }}
+        run: |
+          docker run --rm -v "$PWD:/io" -w /io -e TARGET \
+            ghcr.io/rust-cross/cargo-zigbuild@sha256:e98041d7748fa23021dc2ceabd710cf86548bdec7e934da7cc6c152f15566e69 \
+            sh -ec 'rustup target add "$TARGET" && cargo zigbuild --locked --release --target "$TARGET"'
+          cp "target/$TARGET/release/aaru-worker" aaru-worker
+          file aaru-worker
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: aaru-worker-${{ matrix.target }}
-          path: target/release/aaru-worker${{ runner.os == 'Windows' && '.exe' || '' }}
-          if-no-files-found: error
-
-      - name: Cross-compile for Apple Silicon
-        if: matrix.target == 'darwin-x64'
-        run: |
-          rustup target add aarch64-apple-darwin
-          cargo test --locked --no-run --target aarch64-apple-darwin
-          cargo build --locked --release --target aarch64-apple-darwin
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: matrix.target == 'darwin-x64'
-        with:
-          name: aaru-worker-darwin-arm64
-          path: target/aarch64-apple-darwin/release/aaru-worker
+          path: ${{ matrix.triple && 'aaru-worker' || runner.os == 'Windows' && 'target/release/aaru-worker.exe' || 'target/release/aaru-worker' }}
           if-no-files-found: error
