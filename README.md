@@ -13,7 +13,9 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-GitHub Actions builds native x64 and arm64 binaries for Linux, macOS and Windows.
+GitHub Actions builds x64 and arm64 binaries for Linux, macOS and Windows.
+The Intel Mac job also cross-compiles the Apple Silicon binary and tests.
+Only the native test binaries run.
 Download the artifact for your platform from the matching commit. After extracting
 on Linux or macOS, run `chmod +x aaru-worker`.
 

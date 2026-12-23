@@ -14,7 +14,6 @@ jobs:
           - { runner: windows-2025, target: win32-x64 }
           - { runner: windows-11-arm, target: win32-arm64 }
           - { runner: macos-15-intel, target: darwin-x64 }
-          - { runner: macos-15, target: darwin-arm64 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     steps:
@@ -29,4 +28,17 @@ jobs:
         with:
           name: aaru-worker-${{ matrix.target }}
           path: target/release/aaru-worker${{ runner.os == 'Windows' && '.exe' || '' }}
+          if-no-files-found: error
+
+      - name: Cross-compile for Apple Silicon
+        if: matrix.target == 'darwin-x64'
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo test --locked --no-run --target aarch64-apple-darwin
+          cargo build --locked --release --target aarch64-apple-darwin
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: matrix.target == 'darwin-x64'
+        with:
+          name: aaru-worker-darwin-arm64
+          path: target/aarch64-apple-darwin/release/aaru-worker
           if-no-files-found: error
