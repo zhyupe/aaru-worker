@@ -1,0 +1,304 @@
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::{self, BufWriter, Read, Write};
+use std::path::{Component, Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+mod policy;
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+
+pub(crate) use policy::absolute_node_path;
+#[cfg(unix)]
+use unix::Directory;
+#[cfg(windows)]
+use windows::Directory;
+
+const POLICY: &str =
+    "Invalid worker policy or home; check the file, roots and private directory separation";
+const STATE: &str = "Worker state directory is missing, inaccessible or unsafe";
+const UNSAFE: &str = "Unsafe or inaccessible worker credentials; verify their source and owner, restrict access and rotate the same node's credentials if exposed";
+const INVALID: &str = "Worker credentials are missing or invalid";
+const PREFLIGHT: &str = "Cannot prepare private worker credential storage";
+const SAVE: &str = "Cannot save worker credentials; check the panel and reissue a token for the same node if needed";
+
+pub fn secret(value: &str) -> bool {
+    value.len() == 43
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+// A JSON object is required (not Serde's positional struct representation).
+// Older workers may have left additional fields; never write them back.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", try_from = "Map<String, Value>")]
+pub struct Credentials {
+    pub node_id: String,
+    pub credential: String,
+}
+
+impl TryFrom<Map<String, Value>> for Credentials {
+    type Error = &'static str;
+
+    fn try_from(mut fields: Map<String, Value>) -> Result<Self, Self::Error> {
+        match (fields.remove("nodeId"), fields.remove("credential")) {
+            (Some(Value::String(node_id)), Some(Value::String(credential)))
+                if !node_id.is_empty() && secret(&credential) =>
+            {
+                Ok(Self {
+                    node_id,
+                    credential,
+                })
+            }
+            _ => Err(INVALID),
+        }
+    }
+}
+
+pub enum Prepared {
+    Saved(Credentials),
+    Pair(Transaction),
+}
+
+pub fn prepare(
+    origin: &str,
+    policy: Option<&Path>,
+    home: Option<&Path>,
+    pair: bool,
+) -> Result<Prepared, &'static str> {
+    let state = match env::var_os("AARU_HOME") {
+        Some(path) => PathBuf::from(path),
+        None => env::home_dir().ok_or(STATE)?.join(".aaru"),
+    };
+    prepare_in(&state, origin, policy, home, pair)
+}
+
+fn prepare_in(
+    state: &Path,
+    origin: &str,
+    policy: Option<&Path>,
+    home: Option<&Path>,
+    pair: bool,
+) -> Result<Prepared, &'static str> {
+    let path = absolute(&state.join("workers")).map_err(|_| STATE)?;
+    policy::check(policy, home, &path).map_err(|_| POLICY)?;
+    let directory = Directory::open(path, pair).map_err(|_| STATE)?;
+    let name = format!("{:x}.json", Sha256::digest(origin.as_bytes()));
+    let target = CheckedPath::inspect(directory, name.into(), true).map_err(|_| UNSAFE)?;
+    if pair {
+        let previous = target
+            .id
+            .map(|_| target.open())
+            .transpose()
+            .map_err(|_| UNSAFE)?;
+        let tx = Transaction::begin(target, previous).map_err(|_| PREFLIGHT)?;
+        Ok(Prepared::Pair(tx))
+    } else {
+        if target.id.is_none() {
+            return Err(INVALID);
+        }
+        let data = target.read(u64::MAX).map_err(|_| UNSAFE)?;
+        serde_json::from_str(&data)
+            .map(Prepared::Saved)
+            .map_err(|_| INVALID)
+    }
+}
+
+fn require(condition: bool) -> io::Result<()> {
+    if condition {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::PermissionDenied.into())
+    }
+}
+
+// Normalize like path.resolve without following redirects to choose a state directory.
+fn absolute(path: &Path) -> io::Result<PathBuf> {
+    let mut normalized = PathBuf::new();
+    for part in std::path::absolute(path)?.components() {
+        match part {
+            Component::CurDir => (),
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            #[cfg(windows)]
+            Component::Prefix(prefix) => normalized = windows::prefix(prefix.kind())?,
+            #[cfg(windows)]
+            Component::Normal(name) => {
+                let text = name.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+                require(!text.contains([':', '/']) && !text.ends_with(['.', ' ']))?;
+                normalized.push(name);
+            }
+            _ => normalized.push(part),
+        }
+    }
+    Ok(normalized)
+}
+
+fn canonical(path: &Path) -> io::Result<PathBuf> {
+    let real = path.canonicalize()?;
+    #[cfg(windows)]
+    let real = absolute(&real)?;
+    Ok(real)
+}
+
+fn contains(parent: &Path, child: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        if child.starts_with(parent) {
+            return true;
+        }
+        let parent = parent.to_string_lossy().to_lowercase();
+        let child = child.to_string_lossy().to_lowercase();
+        Path::new(&child).starts_with(parent)
+    }
+    #[cfg(unix)]
+    child.starts_with(parent)
+}
+
+type FileId = (u64, u64);
+
+struct Entry {
+    id: FileId,
+    directory: bool,
+    single_file: bool,
+    private: bool,
+}
+
+impl Entry {
+    fn checked(self, private: bool) -> io::Result<FileId> {
+        require(self.single_file && (!private || self.private))?;
+        Ok(self.id)
+    }
+}
+
+fn inspect(directory: &Directory, name: &OsStr, private: bool) -> io::Result<Option<FileId>> {
+    match directory.entry(name) {
+        Ok(entry) => entry.checked(private).map(Some),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+// Check the opened handle against the inspected name *before* reading any bytes.
+// The name and the directory chain must also still refer to those same objects.
+struct CheckedPath {
+    directory: Directory,
+    name: OsString,
+    private: bool,
+    id: Option<FileId>,
+}
+
+impl CheckedPath {
+    fn inspect(directory: Directory, name: OsString, private: bool) -> io::Result<Self> {
+        let id = inspect(&directory, &name, private)?;
+        Ok(Self {
+            directory,
+            name,
+            private,
+            id,
+        })
+    }
+
+    fn verify(&self) -> io::Result<()> {
+        self.directory.verify()?;
+        require(inspect(&self.directory, &self.name, self.private)? == self.id)
+    }
+
+    fn open(&self) -> io::Result<File> {
+        let file = self.directory.read(&self.name)?;
+        require(Some(Entry::opened(&file)?.checked(self.private)?) == self.id)?;
+        self.verify()?;
+        Ok(file)
+    }
+
+    fn read(&self, limit: u64) -> io::Result<String> {
+        let file = self.open()?;
+        require(file.metadata()?.len() <= limit)?;
+        let mut data = String::new();
+        (&file)
+            .take(limit.saturating_add(1))
+            .read_to_string(&mut data)?;
+        require(data.len() as u64 <= limit)?;
+        self.verify()?;
+        Ok(data)
+    }
+}
+
+pub struct Transaction {
+    target: CheckedPath,
+    // Pin the old file across the HTTP request so a recycled file ID cannot pass verification.
+    previous: Option<File>,
+    temporary: OsString,
+    output: Option<File>,
+    temporary_id: Option<FileId>,
+}
+
+impl Transaction {
+    fn begin(target: CheckedPath, previous: Option<File>) -> io::Result<Self> {
+        let temporary = OsString::from(format!(".{}.tmp", Uuid::new_v4()));
+        let output = target.directory.create(&temporary)?;
+        let entry = Entry::opened(&output)?;
+        let tx = Self {
+            target,
+            previous,
+            temporary,
+            output: Some(output),
+            temporary_id: Some(entry.id),
+        };
+        entry.checked(true)?;
+        tx.verify()?;
+        Ok(tx)
+    }
+
+    fn verify(&self) -> io::Result<()> {
+        require(inspect(&self.target.directory, &self.temporary, true)? == self.temporary_id)?;
+        self.target.verify()
+    }
+
+    pub fn commit(mut self, credentials: &Credentials) -> Result<(), &'static str> {
+        self.persist(credentials).map_err(|_| SAVE)
+    }
+
+    fn persist(&mut self, credentials: &Credentials) -> io::Result<()> {
+        self.verify()?;
+        {
+            let mut writer = BufWriter::new(self.output.take().unwrap());
+            serde_json::to_writer(&mut writer, credentials)?;
+            writer.flush()?;
+            writer.get_ref().sync_all()?;
+            require(Some(Entry::opened(writer.get_ref())?.checked(true)?) == self.temporary_id)?;
+        }
+        // Close the writer first. Recheck both names immediately before the atomic rename.
+        self.verify()?;
+        let replacing = self.previous.is_some();
+        #[cfg(windows)]
+        drop(self.previous.take());
+        self.target
+            .directory
+            .publish(&self.temporary, &self.target.name, replacing)?;
+        self.temporary_id = None;
+        Ok(())
+    }
+}
+
+impl Drop for Transaction {
+    fn drop(&mut self) {
+        if let Some(id) = self.temporary_id {
+            #[cfg(windows)]
+            drop(self.output.take());
+            let _ = self.target.directory.discard(&self.temporary, id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

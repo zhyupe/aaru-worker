@@ -1,0 +1,402 @@
+//! Repository requests in the server's workerRequest union. Only the input
+//! templates are relevant here; no repository, ref or checkout is resolved.
+use super::json::{Json, array, boolean, bounded, loose, strict, text};
+use super::requests::{absolute, uuid};
+use regex::Regex;
+use std::sync::LazyLock;
+use url::Host;
+
+fn integer(v: &Json, min: f64) -> bool {
+    serde_json::from_str::<f64>(v.get())
+        .is_ok_and(|n| (min..=9_007_199_254_740_991.0).contains(&n) && n.fract() == 0.0)
+}
+
+fn positive(v: &Json) -> bool {
+    integer(v, 1.0)
+}
+
+fn repo(v: &Json) -> bool {
+    text(v).is_some_and(|s| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
+fn sha(v: &Json) -> bool {
+    text(v).is_some_and(|s| {
+        matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+fn digest(v: &Json) -> bool {
+    text(v).is_some_and(|s| {
+        s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+fn nullable_sha(v: &Json) -> bool {
+    v.get() == "null" || sha(v)
+}
+
+fn reference(v: &Json) -> bool {
+    static REF: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,199}$").unwrap());
+    text(v).is_some_and(|s| REF.is_match(&s) && !s.contains(".."))
+}
+
+fn remote_name(s: &str) -> bool {
+    static NAME: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$").unwrap());
+    NAME.is_match(s)
+}
+
+// shared/repository-url.ts validates the *original* spelling, before URL
+// parsing can fold dot segments, escapes, or non-canonical IPv4 addresses.
+fn repository_url(v: &Json) -> bool {
+    static URL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:(?:https://|ssh://(?:git@)?)([a-zA-Z0-9.-]+)(?::([0-9]{1,5}))?/",
+            r"|git@([a-zA-Z0-9.-]+):)([a-zA-Z0-9_][a-zA-Z0-9_./-]*)$"
+        ))
+        .unwrap()
+    });
+    let Some(raw) = text(v) else { return false };
+    if raw.len() > 1024 {
+        return false;
+    }
+    let Some(parts) = URL.captures(raw.strip_suffix('/').unwrap_or(&raw)) else {
+        return false;
+    };
+    let host = parts.get(1).or_else(|| parts.get(3)).unwrap().as_str();
+    let path = &parts[4];
+    if parts
+        .get(2)
+        .is_some_and(|s| !s.as_str().parse::<u16>().is_ok_and(|port| port != 0))
+    {
+        return false;
+    }
+    host.len() <= 253
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len()) && !label.starts_with('-') && !label.ends_with('-')
+        })
+        && Host::parse(host).is_ok_and(|parsed| match parsed {
+            Host::Domain(name) => name.eq_ignore_ascii_case(host),
+            Host::Ipv4(addr) => addr.to_string() == host,
+            Host::Ipv6(_) => false,
+        })
+        && !path.contains("..")
+        && path.split('/').all(|part| !part.is_empty() && part != ".")
+}
+
+fn remote(v: &Json, preparation: bool) -> bool {
+    let Some([Some(name), Some(url)]) = strict(v, ["name", "url"]) else {
+        return false;
+    };
+    let valid_name = if preparation {
+        text(name).is_some_and(|s| remote_name(&s))
+    } else {
+        bounded::<1024>(name)
+    };
+    valid_name && repository_url(url)
+}
+
+fn resource_path(v: &Json) -> bool {
+    text(v).is_some_and(|s| {
+        s.encode_utf16().nth(1024).is_none()
+            && !s.chars().any(|c| c.is_control() || matches!(c, '\\' | ':'))
+            && s.split('/').all(|part| {
+                !part.is_empty()
+                    && !part.eq_ignore_ascii_case(".git")
+                    && !part.ends_with(['.', ' '])
+            })
+    })
+}
+
+pub(super) fn preparation(v: &Json) -> bool {
+    let Some(
+        [
+            reference_id,
+            paths,
+            Some(remotes),
+            dir,
+            Some(idle),
+            Some(bound),
+        ],
+    ) = strict(v, ["ref", "paths", "remotes", "cloneDir", "idle", "bound"])
+    else {
+        return false;
+    };
+    reference_id.is_none_or(reference)
+        && paths.is_none_or(|a| array(a, 0, 250, resource_path))
+        && array(remotes, 0, 64, |r| remote(r, true))
+        && dir.is_none_or(absolute)
+        && boolean(idle)
+        && boolean(bound)
+}
+
+fn operation(v: &Json) -> bool {
+    let Some([Some(kind), branch, name]) = strict(v, ["kind", "baseBranch", "name"]) else {
+        return false;
+    };
+    match text(kind).as_deref() {
+        Some("clone") => name.is_none() && branch.is_some_and(reference),
+        Some("add_remote") => {
+            branch.is_none()
+                && name
+                    .and_then(text)
+                    .is_some_and(|s| remote_name(&s) && !s.eq_ignore_ascii_case("origin"))
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn repository_slug(v: &Json) -> bool {
+    static SLUG: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[a-z0-9]+(?:-[a-z0-9]+)*$").unwrap());
+    text(v).is_some_and(|s| s.len() <= 80 && SLUG.is_match(&s))
+}
+
+fn repository_request(v: &Json) -> bool {
+    let Some([Some(kind), Some(slug), Some(url), Some(op)]) =
+        strict(v, ["type", "repo", "url", "operation"])
+    else {
+        return false;
+    };
+    text(kind).as_deref() == Some("request_repository")
+        && repository_slug(slug)
+        && repository_url(url)
+        && operation(op)
+}
+
+// Recognize only the discriminators of retired requests. In particular, never
+// decode a legacy commit's paths, message, receipt or initialization candidate.
+pub(super) fn retired(kind: &str, command: &Json) -> bool {
+    let Some([op, action, clone]) = loose(command, ["op", "action", "clone"]) else {
+        return false;
+    };
+    match kind {
+        "task.git" => matches!(op.and_then(text).as_deref(), Some("commit" | "push")),
+        "task.merge" => matches!(
+            op.and_then(text).as_deref(),
+            Some("prepare" | "advance_base" | "merge" | "push_base" | "push")
+        ),
+        "task.repository" => {
+            matches!(
+                action
+                    .and_then(|a| loose(a, ["type"]))
+                    .and_then(|[t]| t.and_then(text))
+                    .as_deref(),
+                Some("git_commit" | "publish_repository")
+            ) || matches!(
+                clone
+                    .and_then(|c| loose(c, ["op"]))
+                    .and_then(|[op]| op.and_then(text))
+                    .as_deref(),
+                Some("candidate" | "initialize")
+            )
+        }
+        _ => false,
+    }
+}
+
+fn authorization(v: &Json) -> bool {
+    let Some([Some(version), expires]) = strict(v, ["version", "expiresAt"]) else {
+        return false;
+    };
+    text(version).is_some_and(|s| !s.is_empty()) && expires.is_none_or(positive)
+}
+
+pub(super) fn command(v: &Json) -> bool {
+    let Some([Some(input), binding, auth]) = strict(v, ["action", "binding", "authorization"]) else {
+        return false;
+    };
+    repository_request(input)
+        && binding.is_none_or(repository_request)
+        && auth.is_none_or(authorization)
+}
+
+fn origin(v: &Json) -> bool {
+    if v.get() == "null" {
+        return true;
+    }
+    let Some([Some(protocol), Some(host), Some(port), Some(path)]) =
+        strict(v, ["protocol", "hostname", "port", "path"])
+    else {
+        return false;
+    };
+    matches!(text(protocol).as_deref(), Some("https" | "ssh"))
+        && bounded::<1024>(host)
+        && text(port).is_some()
+        && bounded::<1024>(path)
+}
+
+fn submodule(v: &Json) -> bool {
+    let Some([Some(path), Some(slug)]) = strict(v, ["path", "repoSlug"]) else {
+        return false;
+    };
+    text(path).is_some() && repo(slug)
+}
+
+// remote-git.ts uses z.object for the delivery item, not z.strictObject.
+fn item(v: &Json) -> bool {
+    let Some(
+        [
+            Some(seq),
+            Some(slug),
+            Some(branch),
+            Some(remote),
+            Some(target),
+            Some(endpoint),
+            source,
+            Some(candidate),
+            Some(expected),
+            Some(dependencies),
+            Some(links),
+        ],
+    ) = loose(
+        v,
+        [
+            "seq",
+            "repoSlug",
+            "branch",
+            "remoteName",
+            "targetRef",
+            "remoteUrlDigest",
+            "origin",
+            "candidateSha",
+            "expectedRemoteSha",
+            "dependsOnRepos",
+            "submoduleLinks",
+        ],
+    )
+    else {
+        return false;
+    };
+    integer(seq, 0.0)
+        && repo(slug)
+        && bounded::<1024>(branch)
+        && bounded::<1024>(remote)
+        && bounded::<1024>(target)
+        && digest(endpoint)
+        && source.is_none_or(origin)
+        && sha(candidate)
+        && nullable_sha(expected)
+        && array(dependencies, 0, usize::MAX, repo)
+        && array(links, 0, usize::MAX, submodule)
+}
+
+fn remotes(v: &Json) -> bool {
+    array(v, 0, usize::MAX, |r| remote(r, false))
+}
+
+fn candidate(v: &Json, review: bool) -> bool {
+    let Some(
+        [
+            Some(slug),
+            branch,
+            Some(head),
+            Some(name),
+            force,
+            Some(dependencies),
+            Some(urls),
+        ],
+    ) = strict(
+        v,
+        [
+            "repo",
+            "branch",
+            "candidateSha",
+            "remote",
+            "forcePush",
+            "dependsOnRepos",
+            "remotes",
+        ],
+    )
+    else {
+        return false;
+    };
+    (!review || (branch.is_none() && force.is_none()))
+        && repo(slug)
+        && branch.is_none_or(bounded::<1024>)
+        && sha(head)
+        && bounded::<1024>(name)
+        && force.is_none_or(boolean)
+        && array(dependencies, 0, usize::MAX, repo)
+        && remotes(urls)
+}
+
+fn standalone(v: &Json) -> bool {
+    let Some([Some(binding), Some(identity), Some(url)]) =
+        strict(v, ["bindingId", "checkoutIdentity", "url"])
+    else {
+        return false;
+    };
+    text(binding).is_some_and(|s| uuid(&s)) && digest(identity) && repository_url(url)
+}
+
+fn pair(v: &Json) -> bool {
+    serde_json::from_str::<[&Json; 2]>(v.get()).is_ok_and(|[slug, head]| repo(slug) && sha(head))
+}
+
+pub(super) fn git(v: &Json) -> bool {
+    let Some([Some(op), Some(slug), Some(branch)]) = loose(v, ["op", "repo", "branch"]) else {
+        return false;
+    };
+    if !repo(slug) || !bounded::<1024>(branch) {
+        return false;
+    }
+    match text(op).as_deref() {
+        Some("candidate") => {
+            let Some([_, _, _, Some(head), Some(target), Some(endpoints), base, checkout]) = strict(
+                v,
+                [
+                    "op",
+                    "repo",
+                    "branch",
+                    "head",
+                    "targetBranch",
+                    "endpointIds",
+                    "additionalBase",
+                    "standalone",
+                ],
+            ) else {
+                return false;
+            };
+            sha(head)
+                && bounded::<1024>(target)
+                && array(endpoints, 1, 64, digest)
+                && base.is_none_or(bounded::<1024>)
+                && checkout.is_none_or(standalone)
+        }
+        Some("review") => {
+            let Some([_, _, _, Some(capture), Some(items)]) =
+                strict(v, ["op", "repo", "branch", "capture", "items"])
+            else {
+                return false;
+            };
+            boolean(capture) && array(items, 1, usize::MAX, |item| candidate(item, true))
+        }
+        Some("verify") => {
+            strict(v, ["op", "repo", "branch", "head"]).is_some_and(|f| f[3].is_some_and(sha))
+        }
+        Some("prepare") => {
+            let Some([_, _, _, Some(items)]) = strict(v, ["op", "repo", "branch", "items"]) else {
+                return false;
+            };
+            array(items, 1, usize::MAX, |item| candidate(item, false))
+        }
+        Some("read") => {
+            strict(v, ["op", "repo", "branch", "item"]).is_some_and(|f| f[3].is_some_and(item))
+        }
+        Some("check") => {
+            let Some([_, _, _, Some(input), Some(candidates), Some(force)]) =
+                strict(v, ["op", "repo", "branch", "item", "candidates", "forcePush"])
+            else {
+                return false;
+            };
+            item(input) && array(candidates, 0, usize::MAX, pair) && boolean(force)
+        }
+        _ => false,
+    }
+}

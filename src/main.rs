@@ -1,0 +1,81 @@
+mod identity;
+mod protocol;
+mod remote;
+mod stdio;
+
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+const TICK: Duration = Duration::from_secs(15);
+const IO_LIMIT: Duration = Duration::from_secs(5);
+
+// A new socket or private pipe must never inherit a round or its replay cache.
+struct Session {
+    last_seen: Instant,
+    negotiation: protocol::Negotiation,
+}
+
+impl Session {
+    fn new() -> Self {
+        Self {
+            last_seen: Instant::now(),
+            negotiation: protocol::Negotiation::default(),
+        }
+    }
+
+    fn receive(&mut self, bytes: &[u8]) -> Result<Option<Vec<u8>>, u16> {
+        let now = Instant::now();
+        let reply = protocol::respond(bytes, &mut self.negotiation, now)?;
+        self.last_seen = now;
+        Ok(reply)
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        now.duration_since(self.last_seen) > 3 * TICK
+    }
+}
+
+fn run() -> Result<(), &'static str> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.len() == 1 && args[0] == "--stdio" {
+        return stdio::run();
+    }
+    if args.iter().any(|arg| arg == "--stdio") {
+        return Err("usage: aaru-worker --stdio");
+    }
+    let options = remote::Options::parse(args)?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "runtime unavailable")?
+        .block_on(remote::run(options))
+}
+
+fn main() -> ExitCode {
+    std::panic::set_hook(Box::new(|_| eprintln!("worker internal error")));
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(event) => {
+            eprintln!("{event}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watchdog_uses_strict_application_message_deadline() {
+        let mut session = Session::new();
+        session.last_seen -= 4 * TICK;
+        assert!(session.expired(Instant::now()));
+        assert!(session.receive(b"invalid").is_err());
+        assert!(session.expired(Instant::now()));
+        session.receive(br#"{"type":"ping"}"#).unwrap();
+        let deadline = session.last_seen + 3 * TICK;
+        assert!(!session.expired(deadline));
+        assert!(session.expired(deadline + Duration::from_nanos(1)));
+    }
+}

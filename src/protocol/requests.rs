@@ -1,0 +1,351 @@
+use super::json::{Json, array, bounded, literal_true, loose, request, strict, text};
+use super::{MAX_ENCODED_FILE, MIB, repository};
+use crate::identity::absolute_node_path;
+use regex::Regex;
+use std::sync::LazyLock;
+use uuid::Uuid;
+
+fn guid(s: &str) -> bool {
+    s.len() == 36 && Uuid::try_parse(s).is_ok()
+}
+
+// z.uuid() is stricter than the vendor session GUID in pinnedTurn. Keep the
+// original spelling on the wire rather than serializing a normalized Uuid.
+pub(super) fn uuid(s: &str) -> bool {
+    guid(s)
+        && ((matches!(s.as_bytes()[14], b'1'..=b'8')
+            && matches!(s.as_bytes()[19], b'8' | b'9' | b'a' | b'b' | b'A' | b'B'))
+            || s == "00000000-0000-0000-0000-000000000000"
+            || s == "ffffffff-ffff-ffff-ffff-ffffffffffff")
+}
+
+fn uuid_field(v: &Json) -> bool {
+    text(v).is_some_and(|s| uuid(&s))
+}
+
+pub(super) fn absolute(v: &Json) -> bool {
+    text(v).is_some_and(|s| absolute_node_path(&s))
+}
+
+fn exclusions(v: &Json) -> bool {
+    array(v, 0, 129, absolute)
+}
+
+fn adapter(v: &Json) -> bool {
+    matches!(text(v).as_deref(), Some("codex" | "claude" | "omp"))
+}
+
+pub(super) fn adapter_probe(v: &Json) -> bool {
+    let Some([Some(kind), command, paths, quota]) = request(
+        v,
+        ["adapterKind", "command", "runnerExclusions", "ompQuota"],
+    ) else {
+        return false;
+    };
+    adapter(kind)
+        && command.is_none_or(bounded::<4096>)
+        && paths.is_none_or(exclusions)
+        && quota.is_none_or(|q| literal_true(q) && text(kind).as_deref() == Some("omp"))
+}
+
+fn scope_id(v: &Json) -> bool {
+    text(v).is_some_and(|s| {
+        (1..=128).contains(&s.len())
+            && s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+    })
+}
+
+fn scope(v: &Json) -> bool {
+    strict(v, ["projectId", "taskId", "profileId"])
+        .is_some_and(|ids| ids.into_iter().all(|id| id.is_some_and(scope_id)))
+}
+
+pub(super) fn stat(v: &Json) -> bool {
+    let Some([Some(task), Some(dir), Some(kind)]) = request(v, ["scope", "workspaceDir", "kind"])
+    else {
+        return false;
+    };
+    scope(task) && bounded::<4096>(dir) && matches!(text(kind).as_deref(), Some("work" | "triage"))
+}
+
+fn branch(v: &Json) -> bool {
+    static BRANCH: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9][a-zA-Z0-9._/-]*$").unwrap());
+    text(v).is_some_and(|s| {
+        s.len() <= 255
+            && BRANCH.is_match(&s)
+            && !s.contains("..")
+            && s.split('/').all(|part| {
+                !part.is_empty()
+                    && !part.starts_with('.')
+                    && !part.ends_with('.')
+                    && !part.ends_with(".lock")
+            })
+    })
+}
+
+fn repo(v: &Json) -> bool {
+    static SLUG: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9-]{0,127}$").unwrap());
+    let Some([Some(slug), Some(dir), Some(base), read]) =
+        strict(v, ["repoSlug", "sourceDir", "baseBranch", "read"])
+    else {
+        return false;
+    };
+    text(slug).is_some_and(|s| SLUG.is_match(&s))
+        && absolute(dir)
+        && branch(base)
+        && read.is_none_or(literal_true)
+}
+
+fn plan(v: &Json) -> bool {
+    let Some([Some(task), Some(dir), Some(repos), kind, name]) =
+        strict(v, ["scope", "workspaceDir", "repos", "kind", "branch"])
+    else {
+        return false;
+    };
+    let valid_kind = if kind.is_none_or(|k| text(k).as_deref() == Some("work")) {
+        name.is_some_and(branch)
+    } else {
+        kind.and_then(text).as_deref() == Some("triage") && name.is_none()
+    };
+    valid_kind && scope(task) && absolute(dir) && array(repos, 0, 128, repo)
+}
+
+fn turn(v: &Json) -> bool {
+    static MODEL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9._-]+)*$").unwrap());
+    let Some([Some(kind), Some(mode), command, model, speed, vendor]) = strict(
+        v,
+        [
+            "adapterKind",
+            "writeMode",
+            "command",
+            "model",
+            "speed",
+            "vendorSessionId",
+        ],
+    ) else {
+        return false;
+    };
+    adapter(kind)
+        && matches!(text(mode).as_deref(), Some("readonly" | "write"))
+        && command.is_none_or(bounded::<4096>)
+        && model.is_none_or(|m| {
+            text(m).is_some_and(|s| {
+                s.len() <= 128 && MODEL.is_match(&s) && !s.split('/').any(|part| part == "..")
+            })
+        })
+        && speed.is_none_or(|s| match text(s).as_deref() {
+            Some("standard" | "fast") => true,
+            Some("ultrafast") => text(kind).as_deref() != Some("claude"),
+            _ => false,
+        })
+        && vendor.is_none_or(|id| text(id).is_some_and(|s| guid(&s)))
+}
+
+pub(super) enum Refusal {
+    Invalid,
+    Forbidden,
+    Retired,
+}
+
+fn additional_repo(v: &Json) -> bool {
+    let Some([Some(slug), Some(binding)]) = strict(v, ["repo", "bindingId"]) else {
+        return false;
+    };
+    repository::repository_slug(slug) && uuid_field(binding)
+}
+
+fn run(v: &Json) -> bool {
+    let Some(
+        [
+            Some(workspace),
+            Some(session),
+            paths,
+            Some(settings),
+            Some(prompt),
+            additional,
+        ],
+    ) = request(
+        v,
+        [
+            "plan",
+            "sessionId",
+            "runnerExclusions",
+            "turn",
+            "prompt",
+            "additional",
+        ],
+    )
+    else {
+        return false;
+    };
+    plan(workspace)
+        && uuid_field(session)
+        && paths.is_none_or(exclusions)
+        && turn(settings)
+        && additional.is_none_or(|a| array(a, 1, 128, additional_repo))
+        // For a Rust string, the UTF-8 byte limit also bounds its UTF-16 length.
+        && text(prompt).is_some_and(|s| s.len() <= MIB)
+}
+
+// z.base64() checks the padded form, not the decoded size or unused low bits.
+// Authorization comes before decoding a file or checking its contents.
+fn encoded(v: &Json) -> bool {
+    text(v).is_some_and(|s| {
+        if s.len() > MAX_ENCODED_FILE || !s.len().is_multiple_of(4) {
+            return false;
+        }
+        let data = s.trim_end_matches('=');
+        s.len() - data.len() <= 2
+            && data
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/'))
+    })
+}
+
+fn handoff(v: &Json, write: bool) -> bool {
+    let Some(
+        [
+            Some(workspace),
+            Some(id),
+            Some(files),
+            Some(file),
+            kind,
+            command,
+            paths,
+            data,
+        ],
+    ) = request(
+        v,
+        [
+            "plan",
+            "handoffId",
+            "files",
+            "file",
+            "adapterKind",
+            "command",
+            "runnerExclusions",
+            "data",
+        ],
+    )
+    else {
+        return false;
+    };
+    plan(workspace)
+        && uuid_field(id)
+        && array(files, 1, 32, bounded::<4096>)
+        && bounded::<4096>(file)
+        && if write {
+            kind.is_some_and(adapter)
+                && command.is_none_or(bounded::<4096>)
+                && paths.is_none_or(exclusions)
+                && data.is_some_and(encoded)
+        } else {
+            kind.is_none() && command.is_none() && paths.is_none() && data.is_none()
+        }
+}
+
+fn cleanup_plan(v: &Json) -> bool {
+    let Some(
+        [
+            Some(task),
+            Some(dir),
+            Some(name),
+            Some(kind),
+            target,
+            alternatives,
+            sessions,
+            delivered_head,
+        ],
+    ) = strict(
+        v,
+        [
+            "taskId",
+            "workspaceDir",
+            "logicalBranch",
+            "kind",
+            "repo",
+            "alternatives",
+            "sessionIds",
+            "deliveredHead",
+        ],
+    )
+    else {
+        return false;
+    };
+    scope_id(task)
+        && absolute(dir)
+        && branch(name)
+        && match text(kind).as_deref() {
+            Some("repo") => {
+                sessions.is_none()
+                    && delivered_head.is_none_or(|v| {
+                        text(v).is_some_and(|s| {
+                            (40..=64).contains(&s.len())
+                                && s.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+                        })
+                    })
+                    && target.is_some_and(repo)
+                    && alternatives.is_some_and(|a| array(a, 0, usize::MAX, repo))
+            }
+            Some("workspace") => {
+                target.is_none()
+                    && alternatives.is_none()
+                    && delivered_head.is_none()
+                    && sessions.is_some_and(|s| array(s, 0, usize::MAX, uuid_field))
+            }
+            _ => false,
+        }
+}
+
+fn history_entry(v: &Json) -> bool {
+    let Some([Some(session), Some(profile)]) = strict(v, ["sessionId", "profileId"]) else {
+        return false;
+    };
+    uuid_field(session) && scope_id(profile)
+}
+
+fn operation(v: &Json, key: &str, valid: fn(&Json) -> bool) -> bool {
+    let Some([Some(workspace), Some(input)]) = request(v, ["plan", key]) else {
+        return false;
+    };
+    plan(workspace) && valid(input)
+}
+
+pub(super) fn task(kind: &str, v: &Json) -> Option<Refusal> {
+    if matches!(kind, "task.git" | "task.repository" | "task.merge")
+        && let Some([Some(command)]) = loose(v, ["command"])
+        && repository::retired(kind, command)
+    {
+        return Some(Refusal::Retired);
+    }
+    let valid = match kind {
+        "session.run" => run(v),
+        "handoff.read" => handoff(v, false),
+        "handoff.write" => handoff(v, true),
+        "task.upload" => match request(v, ["plan", "file", "data"]) {
+            Some([Some(workspace), Some(file), Some(data)]) => {
+                plan(workspace) && bounded::<4096>(file) && encoded(data)
+            }
+            _ => false,
+        },
+        "task.cleanup" => match request(v, ["plan", "scope", "history"]) {
+            Some([Some(target), Some(task), Some(history)]) => {
+                cleanup_plan(target) && scope(task) && array(history, 0, usize::MAX, history_entry)
+            }
+            _ => false,
+        },
+        "task.repository" => operation(v, "command", repository::command),
+        "task.prepare" => operation(v, "options", repository::preparation),
+        "task.git" => operation(v, "command", repository::git),
+        _ => return None,
+    };
+    Some(if valid {
+        Refusal::Forbidden
+    } else {
+        Refusal::Invalid
+    })
+}
