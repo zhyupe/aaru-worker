@@ -73,23 +73,23 @@ fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Optio
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Policy {
+pub(crate) struct Policy {
     #[serde(
         default,
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    scope_mode: Option<String>,
-    project_ids: Vec<String>,
-    task_ids: Vec<String>,
-    profile_ids: Vec<String>,
-    allowed_roots: Vec<String>,
+    pub(crate) scope_mode: Option<String>,
+    pub(crate) project_ids: Vec<String>,
+    pub(crate) task_ids: Vec<String>,
+    pub(crate) profile_ids: Vec<String>,
+    pub(crate) allowed_roots: Vec<String>,
     #[serde(
         default,
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    pinned_runners: Option<BTreeMap<String, String>>,
+    pub(crate) pinned_runners: Option<BTreeMap<String, String>>,
 }
 
 impl Policy {
@@ -154,7 +154,11 @@ impl Write for Remaining {
     }
 }
 
-pub(super) fn check(file: Option<&Path>, home: Option<&Path>, private: &Path) -> io::Result<()> {
+pub(super) fn check(
+    file: Option<&Path>,
+    home: Option<&Path>,
+    private: &Path,
+) -> io::Result<Option<Policy>> {
     let (policy, config) = if let Some(file) = file {
         let path = absolute(file)?;
         let real = canonical(file)?;
@@ -174,7 +178,7 @@ pub(super) fn check(file: Option<&Path>, home: Option<&Path>, private: &Path) ->
     } else if let Some(home) = home {
         (Policy::home(home)?, None)
     } else {
-        return Ok(());
+        return Ok(None);
     };
     for allowed in &policy.allowed_roots {
         let root = Path::new(allowed);
@@ -184,5 +188,5 @@ pub(super) fn check(file: Option<&Path>, home: Option<&Path>, private: &Path) ->
         }
     }
     serde_json::to_writer(Remaining(LIMIT), &policy)?;
-    Ok(())
+    Ok(Some(policy))
 }

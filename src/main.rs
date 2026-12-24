@@ -1,3 +1,4 @@
+mod execution;
 mod identity;
 mod protocol;
 mod remote;
@@ -11,6 +12,7 @@ const IO_LIMIT: Duration = Duration::from_secs(5);
 
 // A new socket or private pipe must never inherit a round or its replay cache.
 struct Session {
+    executor: execution::Executor,
     last_seen: Instant,
     negotiation: protocol::Negotiation,
 }
@@ -18,6 +20,7 @@ struct Session {
 impl Session {
     fn new() -> Self {
         Self {
+            executor: execution::Executor::new(None),
             last_seen: Instant::now(),
             negotiation: protocol::Negotiation::default(),
         }
@@ -25,7 +28,7 @@ impl Session {
 
     fn receive(&mut self, bytes: &[u8]) -> Result<Option<Vec<u8>>, u16> {
         let now = Instant::now();
-        let reply = protocol::respond(bytes, &mut self.negotiation, now)?;
+        let reply = protocol::respond(bytes, &mut self.negotiation, now, &mut self.executor)?;
         self.last_seen = now;
         Ok(reply)
     }

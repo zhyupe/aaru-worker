@@ -9,7 +9,10 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+mod leases;
 mod policy;
+pub(crate) use leases::Lease;
+pub(crate) use policy::Policy;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -74,11 +77,50 @@ pub fn prepare(
     home: Option<&Path>,
     pair: bool,
 ) -> Result<Prepared, &'static str> {
-    let state = match env::var_os("AARU_HOME") {
+    prepare_in(&state_dir()?, origin, policy, home, pair)
+}
+
+fn state_dir() -> Result<PathBuf, &'static str> {
+    Ok(match env::var_os("AARU_HOME") {
         Some(path) => PathBuf::from(path),
         None => env::home_dir().ok_or(STATE)?.join(".aaru"),
-    };
-    prepare_in(&state, origin, policy, home, pair)
+    })
+}
+
+pub(crate) fn execution(
+    file: &Path,
+    origin: &str,
+) -> Result<crate::execution::Config, &'static str> {
+    let private = absolute(&state_dir()?.join("workers")).map_err(|_| STATE)?;
+    let policy = policy::check(Some(file), None, &private)
+        .map_err(|_| POLICY)?
+        .ok_or(POLICY)?;
+    let records = private.join(format!("{:x}.sessions", Sha256::digest(origin.as_bytes())));
+    Directory::open(records.clone(), true).map_err(|_| STATE)?;
+    Ok(crate::execution::Config { policy, records })
+}
+
+pub(crate) fn session_directory(path: &Path) -> io::Result<impl Sized + use<>> {
+    Directory::open(path.to_owned(), true)
+}
+
+pub(crate) fn workspace(
+    path: &Path,
+    cmd: &mut std::process::Command,
+) -> io::Result<impl Sized + use<>> {
+    let dir = Directory::open(path.to_owned(), false)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let fd = dir.handle.try_clone()?;
+        // SAFETY: fchdir is async-signal-safe. Pin the checked directory through exec.
+        unsafe {
+            cmd.pre_exec(move || Ok(rustix::process::fchdir(&fd)?));
+        }
+    }
+    #[cfg(windows)]
+    cmd.current_dir(path);
+    Ok(dir)
 }
 
 fn prepare_in(
@@ -143,14 +185,14 @@ fn absolute(path: &Path) -> io::Result<PathBuf> {
     Ok(normalized)
 }
 
-fn canonical(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn canonical(path: &Path) -> io::Result<PathBuf> {
     let real = path.canonicalize()?;
     #[cfg(windows)]
     let real = absolute(&real)?;
     Ok(real)
 }
 
-fn contains(parent: &Path, child: &Path) -> bool {
+pub(crate) fn contains(parent: &Path, child: &Path) -> bool {
     #[cfg(windows)]
     {
         if child.starts_with(parent) {

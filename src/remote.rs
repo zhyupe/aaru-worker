@@ -162,8 +162,12 @@ async fn close(socket: &mut Socket, code: u16) {
     .await;
 }
 
-async fn online(socket: &mut Socket) -> u16 {
+async fn online(
+    socket: &mut Socket,
+    config: Option<std::sync::Arc<crate::execution::Config>>,
+) -> u16 {
     let mut session = Session::new();
+    session.executor.config = config;
     let mut next_tick = Instant::now() + TICK;
     let code = loop {
         let now = Instant::now();
@@ -177,47 +181,48 @@ async fn online(socket: &mut Socket) -> u16 {
             next_tick += TICK;
         }
         let deadline = session.negotiation.limit(next_tick);
-        let Ok(message) = time::timeout_at(deadline.into(), socket.next()).await else {
-            continue;
-        };
-        let result = match message {
-            Some(Ok(Message::Text(text))) => session.receive(text.as_bytes()),
-            Some(Ok(Message::Close(frame))) => {
-                let _ = timeout(IO_LIMIT, socket.flush()).await;
-                return frame.map_or(1005, |f| u16::from(f.code));
-            }
-            // Tungstenite queues the control pong; it is not an application heartbeat.
-            Some(Ok(Message::Ping(_))) => {
-                let deadline = session.negotiation.limit(Instant::now() + IO_LIMIT);
-                let result = time::timeout_at(deadline.into(), socket.flush()).await;
-                if let Err(code) = session.negotiation.check(Instant::now()) {
-                    break code;
+        let result = tokio::select! {
+            _ = time::sleep_until(deadline.into()) => continue,
+            Some(event) = session.executor.rx.recv() => Ok(Some(session.executor.output(event))),
+            message = socket.next() => match message {
+                Some(Ok(Message::Text(text))) => session.receive(text.as_bytes()),
+                Some(Ok(Message::Close(frame))) => {
+                    let _ = timeout(IO_LIMIT, socket.flush()).await;
+                    return frame.map_or(1005, |f| u16::from(f.code));
                 }
-                if !matches!(result, Ok(Ok(()))) {
-                    return 1006;
-                }
-                continue;
-            }
-            Some(Ok(Message::Pong(_))) => continue,
-            Some(Err(Error::Capacity(_))) => {
-                // The frame header alone can exceed the limit. Dropping TCP with
-                // its payload unread resets the stream before the peer sees 4008.
-                // Stop decoding, send the close and drain with constant memory.
-                let _ = timeout(IO_LIMIT, async {
-                    let frame = CloseFrame {
-                        code: CloseCode::from(4008),
-                        reason: "".into(),
-                    };
-                    if socket.close(Some(frame)).await.is_ok() {
-                        let _ = tokio::io::copy(socket.get_mut(), &mut tokio::io::sink()).await;
+                // Tungstenite queues the control pong; it is not an application heartbeat.
+                Some(Ok(Message::Ping(_))) => {
+                    let deadline = session.negotiation.limit(Instant::now() + IO_LIMIT);
+                    let result = time::timeout_at(deadline.into(), socket.flush()).await;
+                    if let Err(code) = session.negotiation.check(Instant::now()) {
+                        break code;
                     }
-                })
-                .await;
-                return 4008;
+                    if !matches!(result, Ok(Ok(()))) {
+                        return 1006;
+                    }
+                    continue;
+                }
+                Some(Ok(Message::Pong(_))) => continue,
+                Some(Err(Error::Capacity(_))) => {
+                    // The frame header alone can exceed the limit. Dropping TCP with
+                    // its payload unread resets the stream before the peer sees 4008.
+                    // Stop decoding, send the close and drain with constant memory.
+                    let _ = timeout(IO_LIMIT, async {
+                        let frame = CloseFrame {
+                            code: CloseCode::from(4008),
+                            reason: "".into(),
+                        };
+                        if socket.close(Some(frame)).await.is_ok() {
+                            let _ = tokio::io::copy(socket.get_mut(), &mut tokio::io::sink()).await;
+                        }
+                    })
+                    .await;
+                    return 4008;
+                }
+                Some(Ok(_)) => Err(4008),
+                Some(Err(Error::Utf8(_))) => Err(4011),
+                _ => return 1006,
             }
-            Some(Ok(_)) => Err(4008),
-            Some(Err(Error::Utf8(_))) => Err(4011),
-            _ => return 1006,
         };
         let bytes = match result {
             Ok(None) => continue,
@@ -279,9 +284,14 @@ pub async fn run(options: Options) -> Result<(), &'static str> {
     let pairing = token.is_some();
     let prepare = spawn_blocking(move || {
         let prepared = identity::prepare(&origin, policy.as_deref(), home.as_deref(), pairing)?;
-        Ok::<_, &'static str>((origin, prepared))
+        let config = policy
+            .as_deref()
+            .map(|p| identity::execution(p, &origin))
+            .transpose()?
+            .map(std::sync::Arc::new);
+        Ok::<_, &'static str>((origin, prepared, config))
     });
-    let (origin, prepared) = tokio::select! {
+    let (origin, prepared, config) = tokio::select! {
         biased;
         _ = &mut stop => return Ok(()),
         result = prepare => result.map_err(|_| CONFIG)??,
@@ -319,7 +329,7 @@ pub async fn run(options: Options) -> Result<(), &'static str> {
                 let code = tokio::select! {
                     biased;
                     _ = &mut stop => { close(&mut socket, 1000).await; return Ok(()); }
-                    code = online(&mut socket) => code,
+                    code = online(&mut socket,config.clone()) => code,
                 };
                 eprintln!("worker offline: {code}");
                 if matches!(code, 1008 | 4008) {

@@ -93,6 +93,11 @@ pub fn run() -> Result<(), &'static str> {
     if !pipe(io::stdin()) || !pipe(io::stdout()) {
         return Err("private pipes required");
     }
+    let policy = std::env::var_os("AARU_WORKER_POLICY").map(std::path::PathBuf::from);
+    let config = policy
+        .as_deref()
+        .map(|path| crate::identity::execution(path, "stdio"))
+        .transpose()?;
     let send = writer()?;
     send(
         serde_json::to_vec(&serde_json::json!({
@@ -104,6 +109,7 @@ pub fn run() -> Result<(), &'static str> {
     let (tx, rx) = mpsc::sync_channel(0);
     thread::spawn(move || read_frames(tx));
     let mut session = Session::new();
+    session.executor.config = config.map(std::sync::Arc::new);
     let mut next_tick = Instant::now() + TICK;
     loop {
         let now = Instant::now();
@@ -114,7 +120,18 @@ pub fn run() -> Result<(), &'static str> {
             }
             next_tick += TICK;
         }
-        let deadline = session.negotiation.limit(next_tick);
+        let mut deadline = session.negotiation.limit(next_tick);
+        if session.executor.config.is_some() {
+            if let Ok(event) = session.executor.rx.try_recv() {
+                send(
+                    session.executor.output(event),
+                    session.negotiation.limit(now + IO_LIMIT),
+                )?;
+                deadline = now;
+            } else {
+                deadline = deadline.min(now + std::time::Duration::from_millis(10));
+            }
+        }
         let start = match rx.recv_timeout(deadline.saturating_duration_since(now)) {
             Ok(Input::Start(start)) => start,
             Ok(Input::Eof) => return Ok(()),

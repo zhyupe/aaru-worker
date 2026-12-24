@@ -31,7 +31,7 @@ impl Entry {
 // after an ancestor was moved, are relative to the pinned directory descriptor.
 pub(super) struct Directory {
     path: PathBuf,
-    handle: File,
+    pub(super) handle: File,
     chain: Vec<FileId>,
 }
 

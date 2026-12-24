@@ -1,0 +1,234 @@
+use super::*;
+use crate::identity::{absolute_node_path, canonical, contains};
+use std::path::Path;
+
+impl Config {
+    pub fn runner(&self, turn: &Value, exclusions: &Value) -> Option<String> {
+        if !cfg!(any(windows, target_os = "linux")) || turn["ompQuota"] == true {
+            return None;
+        }
+        let kind = turn["adapterKind"].as_str()?;
+        if !matches!(kind, "codex" | "claude" | "omp") {
+            return None;
+        }
+        let pin = self.policy.pinned_runners.as_ref()?.get(kind)?;
+        let path = Path::new(pin);
+        let real = canonical(path).ok()?;
+        if turn["command"].as_str().is_some_and(|c| c != pin)
+            || !path.is_absolute()
+            || !path.is_file()
+            || !contains(path, &real)
+            || !contains(&real, path)
+            || self
+                .policy
+                .allowed_roots
+                .iter()
+                .any(|root| contains(Path::new(root), path))
+            || exclusions
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|root| {
+                    contains(Path::new(root), path)
+                        || canonical(Path::new(root)).is_ok_and(|r| contains(&r, path))
+                })
+        {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = path.metadata().ok()?.permissions().mode();
+            if mode & 0o111 == 0 || mode & 0o022 != 0 {
+                return None;
+            }
+        }
+        Some(pin.clone())
+    }
+
+    pub fn directory(&self, plan: &Value) -> Option<PathBuf> {
+        let scope = &plan["scope"];
+        let policy = &self.policy;
+        let task = scope["taskId"].as_str()?;
+        let project = scope["projectId"].as_str()?;
+        let profile = scope["profileId"].as_str()?;
+        if policy.scope_mode.as_deref() != Some("agent_bound")
+            && !policy.task_ids.iter().any(|s| s == task)
+            && !policy.project_ids.iter().any(|s| s == project)
+            && !policy.profile_ids.iter().any(|s| s == profile)
+        {
+            return None;
+        }
+        let dir = plan["workspaceDir"].as_str()?;
+        let path = Path::new(dir);
+        let suffix = if plan["kind"] == "triage" {
+            Path::new(".aaru").join("triage").join(project)
+        } else {
+            Path::new("tasks").join(task)
+        };
+        if !absolute_node_path(dir)
+            || !path.is_absolute()
+            || !path.ends_with(suffix)
+            || !policy
+                .allowed_roots
+                .iter()
+                .any(|r| contains(Path::new(r), path))
+        {
+            return None;
+        }
+        Some(path.into())
+    }
+
+    pub fn status(&self, plan: &Value) -> &'static str {
+        let Some(path) = self.directory(plan) else {
+            return "denied";
+        };
+        match identity::workspace(&path, &mut Command::new("")) {
+            Ok(_) => "exists",
+            Err(e) if e.kind() == io::ErrorKind::NotFound => "missing",
+            Err(_) => "denied",
+        }
+    }
+
+    pub(super) fn invocation(&self, req: &Value) -> Option<(Command, String, PathBuf)> {
+        let plan = &req["plan"];
+        let turn = &req["turn"];
+        let dir = self.directory(plan)?;
+        let bin = self.runner(turn, &req["runnerExclusions"])?;
+        let readonly = turn["writeMode"] == "readonly";
+        if req.get("additional").is_some() || (!readonly && plan["kind"] == "triage") {
+            return None;
+        }
+        for repo in plan["repos"].as_array()? {
+            let source = Path::new(repo["sourceDir"].as_str()?);
+            if (!readonly && repo["read"] != true)
+                || !source.is_absolute()
+                || !self
+                    .policy
+                    .allowed_roots
+                    .iter()
+                    .any(|r| source.starts_with(r))
+                || canonical(source).ok()? != source
+            {
+                return None;
+            }
+        }
+        let mut cmd = Command::new(bin);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env_remove("AARU_HOME")
+            .env_remove("AARU_WORKER_POLICY");
+        let prompt = req["prompt"].as_str()?;
+        let speed = turn["speed"].as_str();
+        // Never resume a vendor thread. Workspace contents carry over between turns.
+        let input = if turn["adapterKind"] == "codex" {
+            cmd.args([
+                "exec",
+                "--json",
+                "--skip-git-repo-check",
+                "--ignore-user-config",
+                "--ignore-rules",
+            ]);
+            for feature in [
+                "hooks",
+                "plugins",
+                "shell_tool",
+                "unified_exec",
+                "apps",
+                "computer_use",
+                "browser_use",
+                "remote_plugin",
+                "multi_agent",
+                "code_mode",
+            ] {
+                cmd.args(["--disable", feature]);
+            }
+            for setting in [
+                "mcp_servers={}",
+                r#"web_search="disabled""#,
+                "sandbox_workspace_write.network_access=false",
+                if readonly {
+                    r#"sandbox_mode="read-only""#
+                } else {
+                    r#"sandbox_mode="workspace-write""#
+                },
+                r#"approval_policy="never""#,
+            ] {
+                cmd.args(["-c", setting]);
+            }
+            if let Some(tier) = speed {
+                let tier = if tier == "standard" { "default" } else { tier };
+                cmd.arg("-c").arg(format!(r#"service_tier="{tier}""#));
+            }
+            prompt.to_owned()
+        } else if turn["adapterKind"] == "omp" {
+            cmd.args(["--mode", "rpc"]);
+            if let Some(tier) = speed {
+                cmd.args([
+                    "--service-tier",
+                    match tier {
+                        "standard" => "default",
+                        "fast" => "priority",
+                        other => other,
+                    },
+                ]);
+            }
+            if readonly {
+                cmd.args(["--tools", "read", "--no-extensions", "--no-lsp", "--no-pty"]);
+            }
+            // Legacy RPC metadata and prompt are pipelined. Never wait for a
+            // snapshot or inspect history before submitting the new prompt.
+            format!(
+                "{}\n{}\n",
+                json!({"id":"get_state","type":"get_state"}),
+                json!({"id":"prompt","type":"prompt","message":prompt})
+            )
+        } else {
+            let tools = if readonly {
+                "Read,Glob,Grep"
+            } else {
+                "Read,Glob,Grep,Edit,Write"
+            };
+            let mut settings = json!({"disableAllHooks":true});
+            if let Some(speed) = speed {
+                settings["fastMode"] = json!(speed == "fast");
+            }
+            cmd.args([
+                "-p",
+                "--verbose",
+                "--output-format",
+                "stream-json",
+                "--input-format",
+                "stream-json",
+                "--include-partial-messages",
+                "--tools",
+                tools,
+                "--allowedTools",
+                tools,
+                "--permission-mode",
+                "dontAsk",
+                "--strict-mcp-config",
+                "--mcp-config",
+                r#"{"mcpServers":{}}"#,
+                "--disable-slash-commands",
+                "--setting-sources",
+                "",
+                "--settings",
+            ])
+            .arg(settings.to_string());
+            format!(
+                "{}\n",
+                json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":prompt}]}})
+            )
+        };
+        if let Some(model) = turn["model"].as_str() {
+            cmd.args(["--model", model]);
+        }
+        if turn["adapterKind"] == "codex" {
+            cmd.arg("-C").arg(&dir).arg("-");
+        }
+        Some((cmd, input, dir))
+    }
+}

@@ -1,0 +1,232 @@
+#![cfg(any(windows, target_os = "linux"))]
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::Path,
+    process::{Child, Command, Stdio},
+};
+use uuid::Uuid;
+
+fn launch(root: &Path) -> Child {
+    let mut worker = Command::new(env!("CARGO_BIN_EXE_aaru-worker"))
+        .env("AARU_HOME", root.join("state"))
+        .env("AARU_WORKER_POLICY", root.join("policy.json"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .arg("--stdio")
+        .spawn()
+        .unwrap();
+    assert_eq!(read(&mut worker)["type"], "stdio.hello");
+    worker
+}
+
+fn read(worker: &mut Child) -> Value {
+    let stdout = worker.stdout.as_mut().unwrap();
+    let mut len = [0; 4];
+    stdout.read_exact(&mut len).unwrap();
+    let mut body = vec![0; u32::from_be_bytes(len) as usize];
+    stdout.read_exact(&mut body).unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+fn send(worker: &mut Child, body: &Value) {
+    let input = worker.stdin.as_mut().unwrap();
+    let data = serde_json::to_vec(body).unwrap();
+    input.write_all(&(data.len() as u32).to_be_bytes()).unwrap();
+    input.write_all(&data).unwrap();
+}
+
+fn uuid() -> String {
+    Uuid::new_v4().to_string()
+}
+
+#[test]
+fn reconnect_workspace_cancellation_and_isolation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let work = root.join("work/tasks/t");
+    fs::create_dir_all(&work).unwrap();
+    let bin = root.join(if cfg!(windows) { "codex.exe" } else { "codex" });
+    let src = root.join("fixture.rs");
+    fs::write(
+        &src,
+        r##"
+        fn main() {
+            assert!(!std::env::args().any(|s| s=="resume"));
+            let args:Vec<_> = std::env::args().collect();
+            if args.iter().any(|a| a=="rpc") {
+                for flag in ["--no-extensions","--no-lsp","--no-pty","--session-dir","priority"] {
+                    assert!(args.iter().any(|s| s==flag));
+                }
+                assert!(args.windows(2).any(|pair|pair==["--tools","read"]));
+                assert!(!args.iter().any(|a|a=="--session"));
+                let path = std::env::var_os("PI_CODING_AGENT_SESSION_DIR").unwrap();
+                assert!(std::path::Path::new(&path).is_dir());
+                println!(r#"{{"type":"ready","protocolVersion":2}}"#);
+                let mut input = std::io::stdin().lines();
+                assert!(input.next().unwrap().unwrap().contains("get_state"));
+                assert!(input.next().unwrap().unwrap().contains(r#""message":"line\nnext""#));
+                println!("{{\"type\":\"message_update\",\"data\":\"{}\"}}","x".repeat(580000));
+                println!(r#"{{"type":"prompt_result","status":"completed"}}"#);
+                assert!(input.next().is_none());
+                eprintln!("private diagnostics");
+                return;
+            }
+            let prompt = std::io::read_to_string(std::io::stdin()).unwrap();
+            let old = std::fs::read_to_string("progress").unwrap_or_default();
+            std::fs::write("progress",&prompt).unwrap();
+            let guard = std::fs::File::create("guard").unwrap();
+            if prompt == "wait" || prompt == "after" {guard.try_lock().unwrap();}
+            println!("{old}/{prompt}");
+            if prompt == "wait" {std::thread::sleep(std::time::Duration::from_secs(30));}
+        }
+    "##,
+    )
+    .unwrap();
+    assert!(
+        Command::new("rustc")
+            .arg(src)
+            .arg("-o")
+            .arg(&bin)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let omp = root.join(if cfg!(windows) { "omp.exe" } else { "omp" });
+    fs::copy(&bin, &omp).unwrap();
+    fs::write(
+        root.join("policy.json"),
+        json!({"projectIds":["p"],"taskIds":[],"profileIds":[],
+        "allowedRoots":[root.join("work")],"pinnedRunners":{"codex":bin,"omp":omp}})
+        .to_string(),
+    )
+    .unwrap();
+    let mut worker = launch(root);
+    send(&mut worker, &json!({"type":"probe"}));
+    assert_eq!(
+        read(&mut worker)["inventory"]["capabilities"]["codex"],
+        "pinned"
+    );
+    let mut run = json!({"type":"session.run","id":uuid(),"sessionId":uuid(),
+        "plan":{"scope":{"projectId":"p","taskId":"t","profileId":"a"},"workspaceDir":work,"repos":[],"branch":"test"},
+        "turn":{"writeMode":"write","adapterKind":"codex","command":bin,"vendorSessionId":uuid()},"prompt":"wait"});
+    let sessions = root
+        .join("state/workers")
+        .read_dir()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let pids = || {
+        sessions
+            .read_dir()
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().unwrap() == "pid")
+            .count()
+    };
+    let mut rpc = run.clone();
+    rpc["turn"] =
+        json!({"adapterKind":"omp","writeMode":"readonly","vendorSessionId":uuid(),"speed":"fast"});
+    rpc["prompt"] = json!("line\nnext");
+    for _ in 0..2 {
+        rpc["id"] = json!(uuid());
+        send(&mut worker, &rpc);
+        let ready = read(&mut worker);
+        assert!(ready["line"].as_str().unwrap().contains("ready"), "{ready}");
+        let mut data = String::new();
+        loop {
+            let chunk = read(&mut worker);
+            assert_eq!(chunk["id"], rpc["id"]);
+            data.push_str(chunk["line"].as_str().unwrap());
+            if chunk["more"] != true {
+                break;
+            }
+        }
+        assert_eq!(
+            serde_json::from_str::<Value>(&data).unwrap()["data"]
+                .as_str()
+                .unwrap()
+                .len(),
+            580000
+        );
+        assert!(
+            read(&mut worker)["line"]
+                .as_str()
+                .unwrap()
+                .contains("prompt_result")
+        );
+        let done = read(&mut worker);
+        assert_eq!(done["result"]["exitCode"], 0, "{done}");
+        assert_eq!(done["result"]["stderr"], "UNKNOWN");
+        assert_eq!(pids(), 0);
+    }
+    assert_eq!(
+        work.join("logs/omp-sessions")
+            .join(rpc["sessionId"].as_str().unwrap())
+            .read_dir()
+            .unwrap()
+            .count(),
+        2
+    );
+    for (field, value) in [
+        ("/turn/command", json!("cmd")),
+        ("/plan/scope/projectId", json!("another")),
+        ("/plan/workspaceDir", json!(root.join("tasks/t"))),
+    ] {
+        let mut denied = run.clone();
+        *denied.pointer_mut(field).unwrap() = value;
+        send(&mut worker, &denied);
+        assert_eq!(read(&mut worker)["status"], 403);
+    }
+    send(&mut worker, &run);
+    let line = read(&mut worker);
+    assert_eq!(line["line"], "/wait", "{line}");
+    assert_eq!(pids(), 1);
+    send(&mut worker, &json!({"type":"ping"}));
+    assert_eq!(read(&mut worker)["type"], "pong");
+    let first = run["id"].clone();
+    run["id"] = json!(uuid());
+    send(&mut worker, &run);
+    let busy = read(&mut worker);
+    assert_eq!(busy["status"], 429, "{busy}");
+    run["sessionId"] = json!(uuid());
+    run["prompt"] = json!("next");
+    send(&mut worker, &run);
+    assert_eq!(read(&mut worker)["line"], "wait/next");
+    assert_eq!(read(&mut worker)["result"]["exitCode"], 0);
+    assert_eq!(pids(), 1);
+    send(&mut worker, &json!({"type":"session.cancel","id":first}));
+    let done = read(&mut worker);
+    assert_eq!(done["id"], first);
+    assert_ne!(done["result"]["exitCode"], 0);
+    assert_eq!(pids(), 0);
+    run["id"] = json!(uuid());
+    run["prompt"] = json!("wait");
+    send(&mut worker, &run);
+    assert_eq!(read(&mut worker)["line"], "next/wait");
+    worker.kill().unwrap();
+    worker.wait().unwrap();
+    assert_eq!(pids(), 1);
+    let mut worker = launch(root);
+    run["id"] = json!(uuid());
+    run["sessionId"] = json!(uuid());
+    run["prompt"] = json!("after");
+    send(&mut worker, &run);
+    assert_eq!(read(&mut worker)["line"], "wait/after");
+    assert_eq!(read(&mut worker)["result"]["exitCode"], 0);
+    assert_eq!(pids(), 0);
+    run["id"] = json!(uuid());
+    run["prompt"] = json!("wait");
+    send(&mut worker, &run);
+    assert_eq!(read(&mut worker)["line"], "after/wait");
+    drop(worker.stdin.take());
+    assert!(worker.wait().unwrap().success());
+    assert_eq!(pids(), 0);
+    fs::File::open(work.join("guard"))
+        .unwrap()
+        .try_lock()
+        .unwrap();
+}

@@ -101,6 +101,7 @@ fn fresh_offers_withdraw_the_old_round_and_reconnect_drops_all_state() {
 
 #[test]
 fn every_step_has_its_own_inclusive_monotonic_deadline() {
+    let mut executor = crate::execution::Executor::new(None);
     let first = Instant::now();
     let step = Duration::from_millis(5000);
     let late = Duration::from_nanos(1);
@@ -108,7 +109,7 @@ fn every_step_has_its_own_inclusive_monotonic_deadline() {
     let confirmation = to_vec(&confirm(ID)).unwrap();
     for fail in 1..=4 {
         let mut state = Negotiation::default();
-        respond(&ping, &mut state, first).unwrap();
+        respond(&ping, &mut state, first, &mut executor).unwrap();
         if fail == 1 {
             assert_eq!(state.sent(first + step + late), Err(1001));
             continue;
@@ -118,15 +119,15 @@ fn every_step_has_its_own_inclusive_monotonic_deadline() {
         assert_eq!(state.limit(first + 3 * step), deadline + late);
         if fail == 2 {
             // An unrelated reply cannot refresh the pending step.
-            respond(br#"{"type":"probe"}"#, &mut state, deadline).unwrap();
+            respond(br#"{"type":"probe"}"#, &mut state, deadline, &mut executor).unwrap();
             state.sent(deadline).unwrap();
             assert_eq!(
-                respond(&confirmation, &mut state, deadline + late),
+                respond(&confirmation, &mut state, deadline + late, &mut executor),
                 Err(1001)
             );
             continue;
         }
-        let reply = respond(&confirmation, &mut state, deadline)
+        let reply = respond(&confirmation, &mut state, deadline, &mut executor)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -141,7 +142,7 @@ fn every_step_has_its_own_inclusive_monotonic_deadline() {
         }
     }
     let mut state = Negotiation::default();
-    respond(&ping, &mut state, first + step).unwrap();
+    respond(&ping, &mut state, first + step, &mut executor).unwrap();
     assert_eq!(state.sent(first), Err(4008));
 }
 

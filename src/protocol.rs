@@ -1,5 +1,5 @@
-//! Application protocol shared by WebSocket and private stdio. This worker has
-//! no executor: validation distinguishes a bad template from a denied request.
+//! Application protocol shared by WebSocket and private stdio. Validate the complete
+//! legacy template before passing any work to the local executor.
 mod json;
 mod negotiation;
 mod repository;
@@ -23,8 +23,7 @@ pub const MAX_CONTROL: usize = MIB + 8 * 1024;
 const INVALID_MESSAGE: u16 = 4008;
 const PARSE_ERROR: u16 = 4011;
 
-#[derive(Serialize)]
-struct Capabilities {}
+type Capabilities = std::collections::BTreeMap<String, String>;
 
 #[derive(Serialize)]
 struct Inventory {
@@ -51,7 +50,7 @@ fn inventory() -> Inventory {
             "loongarch64" => "loong64",
             other => other,
         },
-        capabilities: Capabilities {},
+        capabilities: Capabilities::new(),
     }
 }
 
@@ -64,13 +63,19 @@ enum Reply<'a> {
         negotiation: Option<negotiation::Pong<'a>>,
     },
     #[serde(rename = "probe.result")]
-    Probe { inventory: Inventory },
+    Probe {
+        inventory: Inventory,
+        #[serde(rename = "ownerPolicy", skip_serializing_if = "Option::is_none")]
+        owner: Option<&'a crate::identity::Policy>,
+    },
     #[serde(rename = "task.stat.result")]
     Stat { id: &'a str, status: &'static str },
     #[serde(rename = "probe.adapter.result")]
     Adapter {
         id: &'a str,
         available: bool,
+        #[serde(rename = "resolvedPath", skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
         detail: &'static str,
     },
     #[serde(rename = "task.error")]
@@ -96,6 +101,7 @@ pub fn respond(
     raw: &[u8],
     negotiation: &mut Negotiation,
     now: Instant,
+    executor: &mut crate::execution::Executor,
 ) -> Result<Option<Vec<u8>>, u16> {
     negotiation.check(now)?;
     if raw.len() > MAX_FRAME {
@@ -104,6 +110,8 @@ pub fn respond(
     let value: &Json = serde_json::from_slice(raw).map_err(|_| PARSE_ERROR)?;
     let [kind, id, data] = loose(value, ["type", "id", "negotiation"]).ok_or(INVALID_MESSAGE)?;
     let kind = kind.and_then(text).ok_or(INVALID_MESSAGE)?;
+    let config = executor.config.as_deref();
+    let parse = || serde_json::from_slice::<serde_json::Value>(raw).map_err(|_| PARSE_ERROR);
     match kind.as_ref() {
         "ping" => {
             if data.is_some()
@@ -118,8 +126,23 @@ pub fn respond(
             return Err(INVALID_MESSAGE);
         }
         "probe" => {
+            let mut inventory = inventory();
+            if let Some(cfg) = config {
+                for kind in ["codex", "claude", "omp"] {
+                    if cfg
+                        .runner(
+                            &serde_json::json!({"adapterKind":kind}),
+                            &serde_json::Value::Null,
+                        )
+                        .is_some()
+                    {
+                        inventory.capabilities.insert(kind.into(), "pinned".into());
+                    }
+                }
+            }
             return encode(Reply::Probe {
-                inventory: inventory(),
+                inventory,
+                owner: config.map(|c| &c.policy),
             });
         }
         _ => {}
@@ -130,24 +153,38 @@ pub fn respond(
         .ok_or(INVALID_MESSAGE)?;
     let id = id.as_ref();
     let reply = match kind.as_ref() {
-        "session.cancel" => return request(value, []).map(|_| None).ok_or(PARSE_ERROR),
+        "session.cancel" => {
+            request(value, []).ok_or(PARSE_ERROR)?;
+            executor.cancel(id);
+            return Ok(None);
+        }
         "task.stat" => {
             if !requests::stat(value) {
                 return Err(PARSE_ERROR);
             }
             Reply::Stat {
                 id,
-                status: "denied",
+                status: match config {
+                    Some(c) => c.status(&parse()?),
+                    None => "denied",
+                },
             }
         }
         "probe.adapter" => {
             if !requests::adapter_probe(value) {
                 return Err(PARSE_ERROR);
             }
+            let req = parse()?;
+            let path = config.and_then(|c| c.runner(&req, &req["runnerExclusions"]));
             Reply::Adapter {
                 id,
-                available: false,
-                detail: "Worker 所有者尚未启用执行",
+                available: path.is_some(),
+                detail: if path.is_some() {
+                    "pinned"
+                } else {
+                    "Worker 所有者尚未启用执行"
+                },
+                path,
             }
         }
         kind => match requests::task(kind, value).ok_or(INVALID_MESSAGE)? {
@@ -157,6 +194,29 @@ pub fn respond(
                 code: "MANAGED_GIT_RETIRED",
                 message: "受管 Git 写入已停用，请先核实已有结果，不要重试",
             },
+            Refusal::Forbidden if kind == "session.run" && config.is_some() => {
+                match executor.start(id, parse()?) {
+                    Ok(()) => return Ok(None),
+                    Err(429) => Reply::TaskError {
+                        id,
+                        status: 429,
+                        code: "WORKER_ADMISSION_BUSY",
+                        message: "Worker busy",
+                    },
+                    Err(403) => Reply::TaskError {
+                        id,
+                        status: 403,
+                        code: "WORKER_SCOPE_FORBIDDEN",
+                        message: "Worker scope denied",
+                    },
+                    Err(_) => Reply::TaskError {
+                        id,
+                        status: 500,
+                        code: "WORKER_START_FAILED",
+                        message: "Worker start failed",
+                    },
+                }
+            }
             Refusal::Forbidden => Reply::TaskError {
                 id,
                 status: 403,
