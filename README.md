@@ -75,7 +75,7 @@ trusted projects for write access, especially when using OMP with its tools.
 * File transfers support scratch and artifact paths, scoped repository
   reads and upload replay with identical bytes. Repository preparation
   supports existing local sources, task worktrees and detached read snapshots.
-  Remote refresh, additional bindings, supervised merge, cleanup and ACP
+  Remote refresh, additional bindings, supervised merge and ACP
   execution remain unavailable. Do not remove fields to bypass a denial.
 
 Session records live in `$AARU_HOME/workers/<origin hash>.sessions` (default
@@ -87,3 +87,45 @@ signal. Crash recovery requires Linux pidfd support and readable procfs.
 Only members of the recorded group with the original launch token are
 signalled through pidfds. Detached or unidentifiable processes are outside
 this recovery mechanism. Never remove lock files while Workers are active.
+## Isolated v2 executions
+
+Offer `executionVersions: [2]` with `readViewVersions: [1]` and
+`fileEditVersions: [1]`. Require the corresponding response versions, a
+node coordinator and verified isolation before dispatch. The optional
+`edit` object names one existing file by `repoSlug` and `path`. It must
+be visible in the matching input, in a writable registered worktree.
+Snapshots stay read-only. Edits remain private until successful exit and
+process-tree cleanup. A changed baseline prevents publication. Keep the
+original request ID for reconciliation after disconnect.
+
+### Owner-managed terminals
+
+The Worker accepts a separate `terminalVersions: [1]` offer. A successful
+terminal probe requires an owner file at `<state>/workers/terminal.json`
+and a working ConPTY or Linux PTY inside the isolated process boundary.
+The state directory is the configured stdio state or the remote Worker's
+Aaru home. Keep the file outside task roots with owner-only permissions
+(mode 0600 on Linux). It contains an array of objects with these fields.
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Unique template name chosen by the owner |
+| `nodeId` | Paired node UUID or `stdio` for local execution |
+| `projectId`, `taskId`, `profileId` | Exact scope for this template |
+| `repoSlug`, `path` | Single authorized edit relative to the selected repository |
+| `binary`, `sha256` | Absolute trusted executable and lowercase SHA-256 of its bytes |
+| `args` | Fixed array of literal arguments, at most 64, without credentials |
+
+Only the known interactive program names codex, claude, omp, agy, qoder
+and qodercli are recognized. On Windows use the .exe suffix. The private
+runtime copies the executable, so it must work independently of its source
+directory. The Worker supplies a fixed isolated environment. The panel
+sends only `templateId`, `writeMode: "write"`, `cols` and `rows` in the
+turn descriptor, with `mode: "pty"`. Sizes range from 1 through 500.
+Resize and input share the same sequence. Output is a merged byte stream
+and may contain partial UTF-8 characters and ANSI codes. Treat it as data.
+Changing the owner file revokes running terminal grants. Re-probe after
+an owner configuration change.
+
+The offline checks `--self-test-file-view` and `--self-test-pty` exercise
+the platform backend using temporary files and the Worker itself.
