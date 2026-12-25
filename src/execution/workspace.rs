@@ -583,6 +583,41 @@ mod tests {
             assert_eq!(check(&review).unwrap()["items"][0]["remoteBaseHead"], head);
             let endpoint = json!({"op":"endpoint","repo":"fixture","branch":"task/t","head":head,"remoteName":"origin"});
             let response = check(&endpoint).unwrap();
+            {
+                let candidate = json!({"op":"candidate","repo":"fixture","branch":"task/t","head":head,"targetBranch":"main","endpointIds":[response["remoteUrlDigest"]]});
+                let observe = |f: fn(&str) -> io::Result<String>| {
+                    review::inspect_candidate(
+                        &work,
+                        &plan["repos"][0],
+                        "task/t",
+                        &candidate,
+                        &stop,
+                        f,
+                    )
+                };
+                assert!(observe(|_| panic!("dirty candidate must not contact origin")).is_err());
+                std::fs::remove_file(path.join("pending")).unwrap();
+                assert_eq!(
+                    observe(|url| {
+                        assert_eq!(url, "https://example.invalid/group/repo");
+                        Ok(String::new())
+                    })
+                    .unwrap()["empty"],
+                    true
+                );
+                let race = review::inspect_candidate(
+                    &work,
+                    &plan["repos"][0],
+                    "task/t",
+                    &candidate,
+                    &stop,
+                    |_| {
+                        std::fs::write(path.join("pending"), "local")?;
+                        Ok(String::new())
+                    },
+                );
+                assert!(race.is_err());
+            }
             assert!(response.get("items").is_none());
             let mut read = json!({"op":"read","repo":"fixture","branch":"task/t","item":{"repoSlug":"fixture","branch":"task/t","remoteName":"origin","targetRef":"refs/heads/task/t","remoteUrlDigest":"0".repeat(64)}});
             assert!(check(&read).is_err());

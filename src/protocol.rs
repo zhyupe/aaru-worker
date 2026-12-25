@@ -535,7 +535,10 @@ pub fn respond(
                     && (kind == "task.prepare"
                         || (kind == "task.git"
                             && executor.git_advertisement
-                            && parse()?["command"]["op"] == "advertisement")
+                            && matches!(
+                                parse()?["command"]["op"].as_str(),
+                                Some("advertisement" | "candidate")
+                            ))
                         || (kind == "task.git"
                             && executor.endpoint_inspection
                             && parse()?["command"]["op"] == "endpoint")

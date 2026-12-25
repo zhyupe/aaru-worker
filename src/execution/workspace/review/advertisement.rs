@@ -166,3 +166,98 @@ fn additional_requires_own_git_directory_and_matching_endpoint() {
     .unwrap();
     assert!(endpoint(&dir, &digest).is_err());
 }
+
+fn candidate_ref(raw: &str, target: &str) -> io::Result<Option<String>> {
+    require(raw.is_empty() || raw.ends_with('\n'))?;
+    let mut names = HashSet::new();
+    let mut tip = None;
+    for line in raw.lines() {
+        let (sha, name) = line.split_once('\t').ok_or(io::ErrorKind::InvalidData)?;
+        let base = name.strip_suffix("^{}").unwrap_or(name);
+        require(oid(sha, sha.len()) && (name == "HEAD" || full_ref(base)) && names.insert(name))?;
+        if name == target {
+            tip = Some(sha.to_owned());
+        }
+    }
+    Ok(tip)
+}
+
+pub(super) fn candidate(
+    work: &Path,
+    repo: &Value,
+    branch: &str,
+    req: &Value,
+    stop: &AtomicBool,
+) -> io::Result<Value> {
+    inspect_candidate(work, repo, branch, req, stop, |url| {
+        delivery::advertise(url, None, &[])
+    })
+}
+
+pub(crate) fn inspect_candidate(
+    work: &Path,
+    repo: &Value,
+    branch: &str,
+    req: &Value,
+    stop: &AtomicBool,
+    observe: impl FnOnce(&str) -> io::Result<String>,
+) -> io::Result<Value> {
+    let target = format!(
+        "refs/heads/{}",
+        req["targetBranch"]
+            .as_str()
+            .ok_or(io::ErrorKind::InvalidInput)?
+    );
+    require(full_ref(&target))?;
+    let validate = || {
+        require(!stop.load(Ordering::Acquire))?;
+        let (dir, sha) = head(work, repo, branch, &req["head"])?;
+        git(&dir, &["check-ref-format", &target])?;
+        let url = literal_remote(&dir, "origin")?;
+        require(crate::protocol::repository::valid_url(&url))?;
+        let key = display_endpoint(&url)?;
+        let endpoint = format!("{:x}", Sha256::digest(key.as_bytes()));
+        require(
+            req["endpointIds"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id == &endpoint)),
+        )?;
+        require(
+            git(
+                &dir,
+                &[
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--untracked-files=all",
+                    "--ignore-submodules=none",
+                ],
+            )?
+            .is_empty(),
+        )?;
+        require(commit(&dir, "HEAD")? == sha && !stop.load(Ordering::Acquire))?;
+        Ok::<_, io::Error>((url, endpoint))
+    };
+    let (url, endpoint) = validate()?;
+    let raw = observe(&url)?;
+    let tip = candidate_ref(&raw, &target)?;
+    require(validate()? == (url, endpoint.clone()))?;
+    Ok(
+        json!({"op":"candidate","head":req["head"],"endpointId":endpoint,"remoteSha":tip,"empty":raw.is_empty()}),
+    )
+}
+
+#[test]
+fn candidate_requires_one_exact_remote_target() {
+    let target = "refs/heads/main";
+    let sha = "a".repeat(40);
+    let ad = format!("{sha}\tHEAD\n{sha}\trefs/tags/main^{{}}\n");
+    assert_eq!(candidate_ref(&ad, target).unwrap(), None);
+    let line = format!("{sha}\t{target}\n");
+    assert_eq!(
+        candidate_ref(&format!("{ad}{line}"), target).unwrap(),
+        Some(sha)
+    );
+    assert!(candidate_ref(&format!("{line}{line}"), target).is_err());
+    assert!(candidate_ref("bad\trefs/heads/main\n", target).is_err());
+}

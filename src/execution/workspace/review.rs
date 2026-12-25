@@ -1,6 +1,8 @@
 //! Read-only checks of previously captured candidates. Do not refresh refs or
 //! change the index, worktree or publication policy while inspecting a commit.
 mod advertisement;
+#[cfg(test)]
+pub(super) use advertisement::inspect_candidate;
 mod delivery;
 mod graph;
 use super::*;
@@ -201,6 +203,14 @@ fn inspect(plan: &Value, work: &Path, request: &Value, stop: &AtomicBool) -> io:
         };
         return advertisement::read(work, repo, branch, request, stop);
     }
+    if request["op"] == "candidate" {
+        require(
+            repos.len() == 1
+                && request.get("additionalBase").is_none()
+                && request.get("standalone").is_none(),
+        )?;
+        return advertisement::candidate(work, get(&request["repo"])?, branch, request, stop);
+    }
     if request["op"] == "endpoint" {
         require(repos.len() == 1)?;
         let (dir, sha) = head(work, get(&request["repo"])?, branch, &request["head"])?;
@@ -280,7 +290,7 @@ pub(super) fn check(
     stop: &AtomicBool,
 ) -> io::Result<Value> {
     let mut result = inspect(plan, work, request, stop)?;
-    if request["op"] != "read" && request["op"] != "advertisement" {
+    if request["op"] != "read" && request["op"] != "advertisement" && request["op"] != "candidate" {
         require(result == inspect(plan, work, request, stop)?)?;
     }
     if let Some(items) = result.get_mut("items").and_then(Value::as_array_mut) {
