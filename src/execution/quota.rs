@@ -1,63 +1,45 @@
 use super::*;
 use std::time::Instant;
 
-fn quantity(v: &Value) -> Option<f64> {
-    v.as_f64().filter(|n| n.is_finite() && *n >= 0.)
+fn identifier(s: &str) -> Option<&str> {
+    (s.len() <= 48
+        && s.as_bytes().first()?.is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)))
+    .then_some(s)
 }
-fn label(v: &Value, default: &str, max: usize) -> String {
-    let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-        return default.to_string();
-    };
-    s.chars().filter(|c| !c.is_control()).take(max).collect()
+
+fn positive(v: &Value) -> Option<f64> {
+    v.as_f64()
+        .filter(|n| n.fract() == 0. && (1.0..=9_007_199_254_740_991.).contains(n))
 }
 
 fn limits(report: &Value) -> Option<Vec<Value>> {
+    positive(&report["generatedAt"])?;
     let mut result = Vec::new();
-    for provider in report["reports"].as_array()? {
-        let name = label(&provider["provider"], "OMP", 32);
-        for item in provider["limits"].as_array().into_iter().flatten() {
-            let amount = &item["amount"];
-            let unit = label(&amount["unit"], "", 16);
-            let total = quantity(&amount["limit"])
-                .filter(|t| *t > 0.)
-                .or_else(|| (unit == "percent").then_some(100.));
-            let left = quantity(&amount["remaining"])
-                .or_else(|| Some((total? - quantity(&amount["used"])?).max(0.)));
-            let fraction = quantity(&amount["remainingFraction"])
-                .or_else(|| Some(1. - quantity(&amount["usedFraction"])?))
-                .or_else(|| Some(left? / total?));
-            if fraction.is_none() && left.is_none() {
-                continue;
+    for (provider, windows) in report["capacity"].as_object()? {
+        let provider = identifier(provider)?;
+        for item in windows.as_array()? {
+            let window = identifier(item["window"].as_str()?)?;
+            if let Some(duration) = item.get("durationMs") {
+                positive(duration)?;
             }
-            let window = label(&item["label"], "额度", 44);
-            let mut limit = json!({"label":format!("{name} · {window}")});
-            if let Some(f) = fraction {
-                limit["remainingPercent"] = json!(f.clamp(0., 1.) * 100.);
-            }
-            if unit != "percent"
-                && let Some(n) = left
+            let label = match item.get("meter") {
+                Some(m) => format!("{provider} / {} / {window}", identifier(m.as_str()?)?),
+                None => format!("{provider} / {window}"),
+            };
+            let accounts = positive(&item["accounts"])?;
+            let left = item["remainingAccounts"].as_f64()?;
+            if !(0.0..=accounts).contains(&left)
+                || result.len() >= 32
+                || result.iter().any(|entry: &Value| entry["label"] == label)
             {
-                limit["remaining"] = json!(n);
-                if let Some(t) = total {
-                    limit["total"] = json!(t);
-                }
-                if !unit.is_empty() {
-                    limit["unit"] = json!(unit);
-                }
+                return None;
             }
-            if let Some(t) = item["window"]["resetsAt"]
-                .as_u64()
-                .filter(|t| (1..=8640000000000000).contains(t))
-            {
-                limit["resetsAt"] = json!(t);
-            }
-            result.push(limit);
-            if result.len() == 32 {
-                return Some(result);
-            }
+            result.push(json!({"label":label,"remainingPercent":left/accounts*100.}));
         }
     }
-    Some(result)
+    (!result.is_empty()).then_some(result)
 }
 
 fn query(config: &Config, path: &str, cancel: &AtomicBool) -> io::Result<Vec<Value>> {
@@ -90,7 +72,7 @@ fn query(config: &Config, path: &str, cancel: &AtomicBool) -> io::Result<Vec<Val
         })?;
         let start = Instant::now();
         while !tree.finished(&mut child)? {
-            if cancel.load(Ordering::Acquire) || start.elapsed() > Duration::from_secs(10) {
+            if cancel.load(Ordering::Acquire) || start.elapsed() > Duration::from_secs(5) {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             thread::sleep(Duration::from_millis(25));
@@ -141,12 +123,22 @@ impl Executor {
 }
 
 #[test]
-fn quota_does_not_invent_zero_or_copy_raw_reports() {
-    let reports = json!({"reports":[{"provider":"example","token":"private","limits":[{"amount":{"limit":40,"used":10}},{"amount":{"remainingFraction":0}},{"amount":{}}]}]});
-    let data = limits(&reports).unwrap();
-    assert_eq!(data.len(), 2);
-    assert_eq!(data[0]["remainingPercent"], 75.);
-    assert_eq!(data[1]["remainingPercent"], 0.);
-    assert!(!json!(data).to_string().contains("private"));
-    assert!(limits(&json!({})).is_none());
+fn only_project_verified_capacity_windows() {
+    let mut report = json!({"generatedAt":1800000000000_i64,"reports":[{"token":"private"}],
+    "capacity":{"openai-codex":[
+        {"window":"5h","meter":"chat","accounts":2,"remainingAccounts":0.5,"usedAccounts":0},
+        {"window":"7d","meter":"chat","accounts":1,"remainingAccounts":0}
+    ]}});
+    assert_eq!(
+        limits(&report).unwrap(),
+        vec![
+            json!({"label":"openai-codex / chat / 5h","remainingPercent":25.}),
+            json!({"label":"openai-codex / chat / 7d","remainingPercent":0.})
+        ]
+    );
+    for bad in [json!(-1), json!(3), json!("0"), Value::Null] {
+        report["capacity"]["openai-codex"][0]["remainingAccounts"] = bad;
+        assert!(limits(&report).is_none());
+    }
+    assert!(limits(&json!({"reports":[]})).is_none());
 }

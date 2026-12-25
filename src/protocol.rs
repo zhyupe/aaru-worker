@@ -35,6 +35,8 @@ struct Inventory {
         skip_serializing_if = "Option::is_none"
     )]
     management: Option<u8>,
+    #[serde(rename = "ompCapacityVersion", skip_serializing_if = "Option::is_none")]
+    omp_capacity: Option<u8>,
 }
 
 fn inventory() -> Inventory {
@@ -57,6 +59,7 @@ fn inventory() -> Inventory {
         },
         capabilities: Capabilities::new(),
         management: None,
+        omp_capacity: None,
     }
 }
 
@@ -166,6 +169,7 @@ pub fn respond(
             let quota = (inventory.capabilities.contains_key("omp")
                 && parse()?["ompQuota"] == true)
                 .then_some(true);
+            inventory.omp_capacity = quota.map(|_| 1);
             let workspace =
                 (config.is_some() && parse()?["workspaceResources"] == true).then_some(true);
             return encode(Reply::Probe {

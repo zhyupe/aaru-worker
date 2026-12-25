@@ -58,7 +58,7 @@ fn reconnect_workspace_cancellation_and_isolation() {
             let args:Vec<_> = std::env::args().collect();
             if args.iter().any(|a|a=="usage"){
 assert_eq!(&args[1..], &["usage","--json","--redact","--no-extensions"]);
-println!(r#"{{"reports":[{{"limits":[{{"amount":{{"remainingFraction":0.25}}}}]}}]}}"#);
+println!(r#"{{"generatedAt":1800000000000,"capacity":{{"omp":[{{"window":"5h","accounts":2,"remainingAccounts":0.5}}]}}}}"#);
 return;
 }
 if args.iter().any(|a| a=="rpc") {
