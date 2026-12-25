@@ -73,6 +73,7 @@ impl Wire {
 }
 
 pub struct Executor {
+    pub discovery_offered: bool,
     pub managed: bool,
     pub config: Option<Arc<Config>>,
     jobs: HashMap<String, Job>,
@@ -86,6 +87,7 @@ impl Executor {
         Self {
             config,
             managed: false,
+            discovery_offered: false,
             jobs: HashMap::new(),
             tx,
             rx,

@@ -137,6 +137,9 @@ async fn handshake(url: &str, credential: &str) -> Result<Socket, Error> {
     request
         .headers_mut()
         .insert("aaru-management-turn-protocol", "1".parse().unwrap());
+    request
+        .headers_mut()
+        .insert("aaru-discovery-protocol", "1".parse().unwrap());
     let config = WebSocketConfig::default()
         .max_frame_size(Some(MAX_FRAME))
         .max_message_size(Some(MAX_FRAME))
@@ -171,6 +174,7 @@ async fn online(
 ) -> u16 {
     let mut session = Session::new();
     session.executor.config = config;
+    session.executor.discovery_offered = true;
     let mut next_tick = Instant::now() + TICK;
     let code = loop {
         let now = Instant::now();

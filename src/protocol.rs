@@ -30,6 +30,8 @@ struct Inventory {
     os: &'static str,
     arch: &'static str,
     capabilities: Capabilities,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    discovery: Option<serde_json::Value>,
     #[serde(
         rename = "managementTurnProtocol",
         skip_serializing_if = "Option::is_none"
@@ -37,6 +39,26 @@ struct Inventory {
     management: Option<u8>,
     #[serde(rename = "ompCapacityVersion", skip_serializing_if = "Option::is_none")]
     omp_capacity: Option<u8>,
+}
+
+// A resolved path is not evidence that the runner speaks the required protocol.
+fn discovery(paths: &Capabilities) -> serde_json::Value {
+    let mut entries = serde_json::json!({});
+    for adapter in ["codex", "claude", "omp", "antigravity"] {
+        let (status, reason) = if paths.contains_key(adapter) {
+            ("failed", "protocol_unverified")
+        } else {
+            ("unauthorized", "runner_not_authorized")
+        };
+        entries[adapter] = serde_json::json!({
+            "status": status, "reason":reason,
+            "features":{"models":"unknown","modes":"unknown","resume":"unknown",
+                "toolApproval":"unknown","readonlyTriage":"unknown","quota":"unknown"},
+            "writeIsolation":"unknown","readonlyIsolation":"unknown","detailsSupported":false,
+            "sessionTools":{"managedMcpStdio":"unknown","scopedCli":"unknown"}
+        });
+    }
+    entries
 }
 
 fn inventory() -> Inventory {
@@ -58,6 +80,7 @@ fn inventory() -> Inventory {
             other => other,
         },
         capabilities: Capabilities::new(),
+        discovery: None,
         management: None,
         omp_capacity: None,
     }
@@ -143,10 +166,15 @@ pub fn respond(
         }
         "probe" => {
             let mut inventory = inventory();
-            executor.managed = config.is_some() && parse()?["managementTurnProtocol"] == 1;
+            let probe = parse()?;
+            let selected = executor.discovery_offered && probe["discoveryProtocol"] == 1;
+            executor.managed = config.is_some() && probe["managementTurnProtocol"] == 1;
             inventory.management = executor.managed.then_some(1);
             if let Some(cfg) = config {
-                for kind in ["codex", "claude", "omp"] {
+                for kind in ["codex", "claude", "omp", "antigravity"] {
+                    if kind == "antigravity" && !selected {
+                        continue;
+                    }
                     if cfg
                         .runner(
                             &serde_json::json!({"adapterKind":kind}),
@@ -166,18 +194,31 @@ pub fn respond(
                     }
                 }
             }
-            let quota = (inventory.capabilities.contains_key("omp")
-                && parse()?["ompQuota"] == true)
+            let quota = (inventory.capabilities.contains_key("omp") && probe["ompQuota"] == true)
                 .then_some(true);
             inventory.omp_capacity = quota.map(|_| 1);
             let workspace =
-                (config.is_some() && parse()?["workspaceResources"] == true).then_some(true);
-            return encode(Reply::Probe {
+                (config.is_some() && probe["workspaceResources"] == true).then_some(true);
+            if selected {
+                let paths = inventory.capabilities.clone();
+                // Detection of agy must not add a legacy execution capability.
+                inventory.capabilities.remove("antigravity");
+                inventory.discovery = Some(discovery(&paths));
+            }
+            let mut reply = Reply::Probe {
                 workspace,
                 quota,
                 inventory,
                 owner: config.map(|c| &c.policy),
-            });
+            };
+            let bytes = serde_json::to_vec(&reply).map_err(|_| PARSE_ERROR)?;
+            if bytes.len() <= MAX_CONTROL {
+                return Ok(Some(bytes));
+            }
+            if let Reply::Probe { inventory, .. } = &mut reply {
+                inventory.discovery = None;
+            }
+            return encode(reply);
         }
         _ => {}
     }

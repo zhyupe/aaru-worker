@@ -256,6 +256,38 @@ fn additional_binding_is_not_permission_to_dispatch() {
 }
 
 #[test]
+fn discovery_requires_offer_and_selection_and_confers_no_grant() {
+    let mut session = Session::new();
+    for (advertised, version, expected) in [
+        (false, 1, false),
+        (true, 2, false),
+        (true, 1, true),
+        (true, 0, false),
+    ] {
+        session.executor.discovery_offered = advertised;
+        let request = json!({"type":"probe","discoveryProtocol":version});
+        let raw = session
+            .receive(&to_vec(&request).unwrap())
+            .unwrap()
+            .unwrap();
+        let frame: Value = serde_json::from_slice(&raw).unwrap();
+        let inventory = &frame["inventory"];
+        assert_eq!(inventory["capabilities"], json!({}));
+        assert_eq!(inventory.get("discovery").is_some(), expected);
+        if expected {
+            let rows = inventory["discovery"].as_object().unwrap();
+            assert_eq!(rows.len(), 4);
+            for row in rows.values() {
+                assert_eq!(row["status"], "unauthorized");
+                assert_eq!(row["detailsSupported"], false);
+                assert_eq!(row["sessionTools"]["managedMcpStdio"], "unknown");
+                assert_eq!(row["sessionTools"]["scopedCli"], "unknown");
+            }
+        }
+    }
+}
+
+#[test]
 fn prompt_limits_apply_after_json_unescaping_to_characters_and_bytes() {
     let mut input = run();
     for prefix in ["", "界"] {
