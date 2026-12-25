@@ -197,7 +197,7 @@ fn pump(
     started.store(true, Ordering::Release);
     loop {
         if stop.load(Ordering::Acquire) {
-            return Ok(error(req, 409, "WORKER_CANCELLED"));
+            return Ok(error(req, 409, "WORKER_TURN_CANCELLED"));
         }
         let now = Instant::now();
         if let Ok(input) = rx.try_recv() {
@@ -228,14 +228,10 @@ fn pump(
             Ok(Some(PipeEvent::Drained)) => {
                 if let Some(status) = run.child.poll()? {
                     #[cfg(windows)]
-                    let code = status;
+                    let result = json!({"exitCode":status,"signal":null,"stderr":""});
                     #[cfg(target_os = "linux")]
-                    let code = status.code().unwrap_or(1);
-                    return Ok(frame(
-                        req,
-                        "done",
-                        json!({"result":{"exitCode":code,"signal":null,"stderr":""}}),
-                    ));
+                    let result = exit_result(status, String::new());
+                    return Ok(frame(req, "done", json!({"result":result})));
                 }
                 thread::sleep(Duration::from_millis(5));
             }

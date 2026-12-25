@@ -325,6 +325,21 @@ if args.iter().any(|a| a=="rpc") {
             replay,
             json!({"type":"exec.done","id":pipe["id"],"sessionId":pipe["sessionId"],"turnId":pipe["turnId"],"result":{"exitCode":0,"signal":null,"stderr":""}})
         );
+        pipe["id"] = json!(uuid());
+        pipe["turnId"] = json!(uuid());
+        send(&mut worker, &pipe);
+        assert_eq!(read(&mut worker)["type"], "exec.started");
+        assert_eq!(read(&mut worker)["type"], "exec.output");
+        // Cancellation must preempt output credit and the stalled child stdin.
+        send(
+            &mut worker,
+            &json!({"type":"exec.cancel","id":pipe["id"],"sessionId":pipe["sessionId"],"turnId":pipe["turnId"]}),
+        );
+        let stopped = read(&mut worker);
+        assert_eq!(stopped["type"], "exec.error", "{stopped}");
+        assert_eq!(stopped["code"], "WORKER_TURN_CANCELLED");
+        send(&mut worker, &pipe);
+        assert_eq!(read(&mut worker), stopped);
     }
     let mut oversized = run.clone();
     oversized["id"] = json!(uuid());

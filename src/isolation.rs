@@ -101,12 +101,12 @@ pub fn child() -> io::Result<()> {
     let path = Path::new("../output/.aaru-check");
     #[cfg(target_os = "linux")]
     let path = Path::new("/output/.aaru-check");
-    // Only an existing matching, caller-created test marker may be modified.
     require(fs::read_to_string(path)? == marker)?;
-    fs::OpenOptions::new()
+    let mut receipt = fs::OpenOptions::new()
         .write(true)
-        .open(path)?
-        .write_all(b"pass")?;
+        .create_new(true)
+        .open(path.with_file_name(&marker))?;
+    receipt.write_all(b"pass")?;
     stdout.write_all(b"done")?;
     Ok(())
 }
@@ -178,7 +178,8 @@ pub fn probe(parent: &Path) -> io::Result<Value> {
         require(fs::read_to_string(root.join("input/.git/config"))? == marker)?;
         require(fs::read_to_string(root.join("input/.aaru-check"))? == marker)?;
         require(
-            fs::read_to_string(root.join("output/.aaru-check"))? == format!("pass{}", &marker[4..]),
+            fs::read_to_string(root.join("output/.aaru-check"))? == marker
+                && fs::read(root.join("output").join(&marker))? == b"pass",
         )
     })();
     running.close()?;

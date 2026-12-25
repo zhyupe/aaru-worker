@@ -104,7 +104,7 @@ fn reader(mut source: impl Read, stream: Stream, tx: SyncSender<Result<Packet, F
     loop {
         let size = match source.read(&mut buf) {
             Ok(0) => {
-                if stream == Stream::Stdout && line != 0 && total == LIMIT {
+                if stream == Stream::Stdout && line != 0 && (total == LIMIT || line > 512 * 1024) {
                     let _ = tx.send(Err(Fault::OutputLimit));
                 }
                 break;
@@ -274,6 +274,21 @@ impl Duplex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dangling_cr_counts_at_eof() {
+        let (tx, rx) = sync_channel(70);
+        let mut bytes = vec![b'x'; 512 * 1024];
+        bytes.push(b'\r');
+        reader(bytes.as_slice(), Stream::Stdout, tx);
+        assert!(matches!(
+            rx.into_iter().last(),
+            Some(Err(Fault::OutputLimit))
+        ));
+        bytes.push(b'\n');
+        let (tx, rx) = sync_channel(70);
+        reader(bytes.as_slice(), Stream::Stdout, tx);
+        assert!(rx.into_iter().all(|r| r.is_ok()));
+    }
     #[test]
     fn exact_credit_and_deadline() {
         let t = Instant::now();

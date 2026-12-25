@@ -527,6 +527,10 @@ fn run(
     if !written && status.success() {
         return Err(io::ErrorKind::BrokenPipe.into());
     }
+    Ok(exit_result(status, stderr))
+}
+
+fn exit_result(status: std::process::ExitStatus, stderr: String) -> Value {
     #[cfg(unix)]
     let signal = {
         use std::os::unix::process::ExitStatusExt;
@@ -550,7 +554,7 @@ fn run(
     } else {
         Some(status.code().unwrap_or(1))
     };
-    Ok(json!({"exitCode":code,"signal":signal,"stderr":stderr}))
+    json!({"exitCode":code,"signal":signal,"stderr":stderr})
 }
 
 #[cfg(test)]
