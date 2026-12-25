@@ -198,6 +198,11 @@ if args.iter().any(|a| a=="rpc") {
         if round == 1 {
             assert_eq!(done["type"], "session.done.v1");
             assert_eq!(done["executionBinding"], rpc["executionBinding"]);
+            rpc["id"] = json!(uuid());
+            send(&mut worker, &rpc);
+            let duplicate = read(&mut worker);
+            assert_eq!(duplicate["status"], 409);
+            assert_eq!(duplicate["notDispatched"], false);
         }
         assert_eq!(pids(), 0);
     }
@@ -260,6 +265,11 @@ if args.iter().any(|a| a=="rpc") {
     run["prompt"] = json!("wait");
     send(&mut worker, &run);
     assert_eq!(read(&mut worker)["line"], "after/wait");
+    fs::write(root.join("policy.json"), b"{}").unwrap();
+    let mut revoked = run.clone();
+    revoked["id"] = json!(uuid());
+    send(&mut worker, &revoked);
+    assert_eq!(read(&mut worker)["status"], 403);
     drop(worker.stdin.take());
     assert!(worker.wait().unwrap().success());
     assert_eq!(pids(), 0);

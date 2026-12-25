@@ -11,6 +11,31 @@ const INVALID: &str = "invalid local frame";
 const CLOSED: &str = "local pipe closed";
 const TIMEOUT: &str = "local pipe timeout";
 
+// The bootstrap is specific to the private pipe. It cannot be sent through WebSocket.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Bootstrap {
+    #[serde(rename = "type")]
+    kind: String,
+    root: std::path::PathBuf,
+    state: std::path::PathBuf,
+}
+
+fn configure(session: &mut Session, bytes: &[u8]) -> Result<bool, &'static str> {
+    if session.executor.config.is_some() || bytes.len() > 32768 {
+        return Ok(false);
+    }
+    let Ok(input) = serde_json::from_slice::<Bootstrap>(bytes) else {
+        return Ok(false);
+    };
+    if input.kind != "stdio.configure" || !input.root.is_absolute() || !input.state.is_absolute() {
+        return Err(INVALID);
+    }
+    let cfg = crate::identity::execution_in(None, Some(&input.root), "stdio", &input.state)?;
+    session.executor.config = Some(std::sync::Arc::new(cfg));
+    Ok(true)
+}
+
 enum Input {
     Start(Instant),
     Frame(Vec<u8>),
@@ -143,6 +168,9 @@ pub fn run() -> Result<(), &'static str> {
         let Ok(Input::Frame(bytes)) = rx.recv_timeout(wait) else {
             return Err(INVALID);
         };
+        if configure(&mut session, &bytes)? {
+            continue;
+        }
         if let Some(reply) = session.receive(&bytes).map_err(|_| INVALID)? {
             session
                 .negotiation

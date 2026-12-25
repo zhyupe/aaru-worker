@@ -31,6 +31,8 @@ use tokio::sync::mpsc::{self, Receiver, Sender};
 pub struct Config {
     pub policy: Policy,
     pub records: PathBuf,
+    pub(crate) file: Option<PathBuf>,
+    pub(crate) home: Option<PathBuf>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -108,6 +110,9 @@ impl Executor {
         if self.jobs.len() >= 8 || self.jobs.contains_key(id) {
             return Err(429);
         }
+        if !config.current() {
+            return Err(403);
+        }
         let (mut cmd, input, dir) = config.invocation(&request).ok_or(403u16)?;
         let root = identity::session_directory(&dir).map_err(|_| 403u16)?;
         let workspace = identity::workspace(&dir, &mut cmd).map_err(|_| 403u16)?;
@@ -124,6 +129,15 @@ impl Executor {
                 io::ErrorKind::WouldBlock => 429u16,
                 _ => 500,
             })?;
+        if let Some(binding) = request.get("executionBinding") {
+            config.reserve_turn(binding).map_err(|e| {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    409u16
+                } else {
+                    503u16
+                }
+            })?;
+        }
         let omp = request["turn"]["adapterKind"] == "omp";
         let session_dir = if omp {
             let path = dir
@@ -147,22 +161,41 @@ impl Executor {
             binding: request.get("executionBinding").cloned(),
             spawned: false,
         };
-        let handle = thread::Builder::new()
-            .spawn(move || {
-                let result = workspace::prepare(&request["plan"],&dir,request["turn"]["writeMode"]=="write").and_then(|()| {
- if stop.load(Ordering::Acquire) {return Err(io::ErrorKind::Interrupted.into());}
- run(&mut wire, &tx, &stop, lease, cmd, input, omp)
-});
-                drop(session_dir);
-                drop(workspace);
-                let done=match result {
- Ok(result)=>wire.event("done",json!({"result":result}),true),
- Err(_) if wire.binding.is_some()=>wire.event("error",json!({"status":500,"code":"WORKER_EXECUTION_FAILED","message":"Worker execution failed","notDispatched":!wire.spawned}),true),
- Err(_)=>wire.event("done",json!({"result":{"exitCode":1,"signal":null,"stderr":"Worker execution failed"}}),true)
-};
-let _ = tx.blocking_send(done);
-            })
-            .map_err(|_| 500u16)?;
+        let handle =
+            thread::Builder::new()
+                .spawn(move || {
+                    let result = (|| {
+                        if !config.current() || stop.load(Ordering::Acquire) {
+                            return Err(io::ErrorKind::Interrupted.into());
+                        }
+                        {
+                            let _guard = config.lock_workspace(&dir)?;
+                            workspace::prepare(
+                                &request["plan"],
+                                &dir,
+                                request["turn"]["writeMode"] == "write",
+                            )?;
+                        }
+                        if stop.load(Ordering::Acquire) || !config.current() {
+                            return Err(io::ErrorKind::Interrupted.into());
+                        }
+                        run(&mut wire, &tx, &stop, lease, cmd, input, omp)
+                    })();
+                    drop(session_dir);
+                    drop(workspace);
+                    let done = match result {
+                    Ok(result) => wire.event("done", json!({"result":result}), true),
+                    Err(_) if wire.binding.is_some() => wire.event("error", json!({
+                        "status":500, "code":"WORKER_EXECUTION_FAILED",
+                        "message":"Worker execution failed", "notDispatched":!wire.spawned
+                    }), true),
+                    Err(_) => wire.event("done", json!({
+                        "result":{"exitCode":1,"signal":null,"stderr":"Worker execution failed"}
+                    }), true)
+                };
+                    let _ = tx.blocking_send(done);
+                })
+                .map_err(|_| 500u16)?;
         self.jobs.insert(
             id.to_owned(),
             Job {

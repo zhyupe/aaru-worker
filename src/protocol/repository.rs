@@ -121,8 +121,20 @@ pub(super) fn preparation(v: &Json) -> bool {
             dir,
             Some(idle),
             Some(bound),
+            binding,
         ],
-    ) = strict(v, ["ref", "paths", "remotes", "cloneDir", "idle", "bound"])
+    ) = strict(
+        v,
+        [
+            "ref",
+            "paths",
+            "remotes",
+            "cloneDir",
+            "idle",
+            "bound",
+            "bindingId",
+        ],
+    )
     else {
         return false;
     };
@@ -132,6 +144,7 @@ pub(super) fn preparation(v: &Json) -> bool {
         && dir.is_none_or(absolute)
         && boolean(idle)
         && boolean(bound)
+        && binding.is_none_or(|v| text(v).is_some_and(|s| uuid(&s)))
 }
 
 fn operation(v: &Json) -> bool {

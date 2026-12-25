@@ -122,11 +122,19 @@ impl Executor {
         let stop = cancel.clone();
         let tx = self.tx.clone();
         let key = id.to_owned();
-        let Ok(thread)=thread::Builder::new().spawn(move||{
- let mut reply=json!({"type":"probe.adapter.result","id":key,"available":true,"resolvedPath":path});
- if let Ok(data)=query(&config,&path,&stop){reply["limits"]=json!(data);}
- let _=tx.blocking_send(Event(reply.to_string().into_bytes(),Some(key)));
- }) else{return false;};
+        let Ok(thread) = thread::Builder::new().spawn(move || {
+            let mut reply = json!({
+                "type":"probe.adapter.result","id":key,"available":true,"resolvedPath":path
+            });
+            if config.current()
+                && let Ok(data) = query(&config, &path, &stop)
+            {
+                reply["limits"] = json!(data);
+            }
+            let _ = tx.blocking_send(Event(reply.to_string().into_bytes(), Some(key)));
+        }) else {
+            return false;
+        };
         self.jobs.insert(id.to_owned(), Job { cancel, thread });
         true
     }

@@ -41,8 +41,10 @@ project `p` to use a locally installed OMP executable on Linux, use
 
 Start with `aaru-worker --server https://your-server.example --policy /etc/aaru/worker.json`.
 For the private launcher set `AARU_WORKER_POLICY` to the file path and use
-`aaru-worker --stdio`. Restart after changing policy. Without an explicit pin,
-execution stays disabled. The policy and resolved runner paths are reported
+`aaru-worker --stdio`. Restart after changing policy. Explicit policies require pins unless they use
+`scopeMode: "agent_bound"`. Alternatively use `--home <workspace-root>` to
+allow profile-bound tasks with trusted executable discovery. Setting an
+explicit pin table disables discovery even for missing entries. The policy and resolved runner paths are reported
 to the paired server. Use a dedicated unprivileged account, private
 `AARU_HOME` and trusted binaries and parent directories outside all allowed
 roots. The runner inherits the Worker account and environment. Only authorize
@@ -51,10 +53,12 @@ trusted projects for write access, especially when using OMP with its tools.
 * Pin native executables named `omp`, `codex` or `claude` (with `.exe` on
   Windows). A supplied command must equal the pin. The Worker constructs
   arguments and writes prompt data to stdin without invoking a shell.
-* Provision the existing directory under an allowed root, ending in
+* Use a workspace directory under an allowed root, ending in
   `tasks/<taskId>` or `.aaru/triage/<projectId>` for read-only triage.
   The policy must allow the project, task or profile, or explicitly use
-  `scopeMode: "agent_bound"`. No checkout, reset or vendor resume occurs.
+  `scopeMode: "agent_bound"`. New task checkouts use the task branch.
+  Existing checkouts must match the source and branch. The Worker does not
+  reset the worktree or resume vendor sessions.
   OMP uses RPC with fresh storage in
   `logs/omp-sessions/<sessionId>/<launch UUID>`. The initial metadata request
   never gates prompt delivery. Read-only OMP gets only the read tool with
@@ -63,10 +67,16 @@ trusted projects for write access, especially when using OMP with its tools.
   `session.cancel` (request ID). Reassemble `session.line` fragments with
   `more: true` through the next complete line, up to 16 MiB. `session.done`
   reports process exit. Up to eight requests run concurrently.
-* No managed turn receipts, OMP recovery store, quota, Git hooks, repository
-  provisioning, additional bindings or file transfers are advertised. Jobs
-  requiring these extensions, including writes to bound repositories, need a
-  Worker supporting them. Do not strip bindings to force legacy dispatch.
+* With an owner policy, probe for managed turns v1. A launch reservation is
+  persisted by turn ID. A duplicate is refused even after reconnect. Never
+  retry a turn with uncertain dispatch using a different ID. The Worker
+  reports dispatch, lines and exit separately. OMP quota probes use a
+  bounded read of the redacted usage report.
+* File transfers support scratch and artifact paths, scoped repository
+  reads and upload replay with identical bytes. Repository preparation
+  supports existing local sources, task worktrees and detached read snapshots.
+  Remote refresh, additional bindings, supervised merge, cleanup and ACP
+  execution remain unavailable. Do not remove fields to bypass a denial.
 
 Session records live in `$AARU_HOME/workers/<origin hash>.sessions` (default
 home `~/.aaru`, separate namespace for stdio). Each project/task hash and

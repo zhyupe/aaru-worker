@@ -73,6 +73,8 @@ enum Reply<'a> {
         inventory: Inventory,
         #[serde(rename = "ompQuota", skip_serializing_if = "Option::is_none")]
         quota: Option<bool>,
+        #[serde(rename = "workspaceResources", skip_serializing_if = "Option::is_none")]
+        workspace: Option<bool>,
         #[serde(rename = "ownerPolicy", skip_serializing_if = "Option::is_none")]
         owner: Option<&'a crate::identity::Policy>,
     },
@@ -119,7 +121,9 @@ pub fn respond(
     let [kind, id, data] = loose(value, ["type", "id", "negotiation"]).ok_or(INVALID_MESSAGE)?;
     let kind = kind.and_then(text).ok_or(INVALID_MESSAGE)?;
     let current = executor.config.clone();
-    let config = current.as_deref();
+    let config = current
+        .as_deref()
+        .filter(|cfg| matches!(kind.as_ref(), "ping" | "session.cancel") || cfg.current());
     let parse = || serde_json::from_slice::<serde_json::Value>(raw).map_err(|_| PARSE_ERROR);
     match kind.as_ref() {
         "ping" => {
@@ -162,7 +166,10 @@ pub fn respond(
             let quota = (inventory.capabilities.contains_key("omp")
                 && parse()?["ompQuota"] == true)
                 .then_some(true);
+            let workspace =
+                (config.is_some() && parse()?["workspaceResources"] == true).then_some(true);
             return encode(Reply::Probe {
+                workspace,
                 quota,
                 inventory,
                 owner: config.map(|c| &c.policy),
@@ -227,6 +234,25 @@ pub fn respond(
                 code: "MANAGED_GIT_RETIRED",
                 message: "受管 Git 写入已停用，请先核实已有结果，不要重试",
             },
+            Refusal::Forbidden
+                if config.is_some()
+                    && (kind == "task.prepare"
+                        || (kind == "task.git" && parse()?["command"]["op"] == "verify")) =>
+            {
+                let Err(status) = executor.resource(id, parse()?) else {
+                    return Ok(None);
+                };
+                Reply::TaskError {
+                    id,
+                    status,
+                    code: if status == 429 {
+                        "WORKER_BUSY"
+                    } else {
+                        "WORKER_SCOPE_FORBIDDEN"
+                    },
+                    message: "Worker resource admission failed",
+                }
+            }
             Refusal::Forbidden if kind == "session.run.v1" && executor.managed => {
                 let req = parse()?;
                 let binding = req["executionBinding"].clone();
@@ -234,12 +260,13 @@ pub fn respond(
                     return Ok(None);
                 };
                 let code = match status {
+                    409 => "WORKER_TURN_ALREADY_RESERVED",
                     429 => "WORKER_ADMISSION_BUSY",
                     403 => "WORKER_SCOPE_FORBIDDEN",
                     _ => "WORKER_START_FAILED",
                 };
                 return encode(
-                    serde_json::json!({"type":"session.error.v1","id":id,"status":status,"code":code,"message":"Worker admission failed","notDispatched":true,"executionBinding":binding}),
+                    serde_json::json!({"type":"session.error.v1","id":id,"status":status,"code":code,"message":"Worker admission failed","notDispatched":status!=409,"executionBinding":binding}),
                 );
             }
             Refusal::Forbidden if kind == "session.run" && config.is_some() => {

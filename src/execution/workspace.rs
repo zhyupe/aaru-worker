@@ -42,7 +42,7 @@ fn git(dir: &Path, args: &[&str]) -> io::Result<String> {
                 "core.hooksPath=/dev/null"
             },
         ]);
-    if args.starts_with(&["worktree", "add"]) {
+    if args.starts_with(&["worktree", "add"]) || args.starts_with(&["switch"]) {
         let mut config = Command::new(cmd.get_program());
         config.current_dir(dir).args([
             "config",
@@ -88,6 +88,10 @@ fn common(dir: &Path) -> io::Result<PathBuf> {
 }
 
 pub(super) fn prepare(plan: &Value, dir: &Path, write: bool) -> io::Result<()> {
+    checkout(plan, dir, write, None)
+}
+
+fn checkout(plan: &Value, dir: &Path, write: bool, start: Option<&str>) -> io::Result<()> {
     let triage = plan["kind"] == "triage";
     for name in if triage {
         &["logs"][..]
@@ -134,7 +138,7 @@ pub(super) fn prepare(plan: &Value, dir: &Path, write: bool) -> io::Result<()> {
                         branch,
                         "--",
                         target,
-                        &base,
+                        start.unwrap_or(&base),
                     ],
                 )?;
             }
@@ -155,6 +159,236 @@ pub(super) fn prepare(plan: &Value, dir: &Path, write: bool) -> io::Result<()> {
         )?;
     }
     Ok(())
+}
+
+fn commit(source: &Path, reference: &str) -> io::Result<String> {
+    let rev = format!("{reference}^{{commit}}");
+    let sha = git(
+        source,
+        &[
+            "--no-replace-objects",
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &rev,
+        ],
+    )?
+    .trim_end()
+    .to_string();
+    require(matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    Ok(sha)
+}
+
+fn snapshot(work: &Path, source: &Path, slug: &str, sha: &str) -> io::Result<PathBuf> {
+    let parent = work.join("snapshots").join(slug);
+    let _guard = identity::session_directory(&parent)?;
+    let dir = parent.join(sha);
+    if !dir.try_exists()? {
+        let raw = source.to_str().ok_or(io::ErrorKind::InvalidData)?;
+        require(git(&parent, &["ls-remote", "--get-url", "--", raw])?.trim_end() == raw)?;
+        git(
+            &parent,
+            &[
+                "-c",
+                "protocol.allow=never",
+                "-c",
+                "protocol.file.allow=always",
+                "clone",
+                "--no-checkout",
+                "--no-hardlinks",
+                "--local",
+                "--",
+                raw,
+                sha,
+            ],
+        )?;
+        git(&dir, &["switch", "--detach", sha])?;
+    }
+    let _pin = identity::workspace(&dir, &mut Command::new(""))?;
+    require(
+        same(&common(&dir)?, &dir.join(".git"))
+            && commit(&dir, "HEAD")? == sha
+            && git(
+                &dir,
+                &[
+                    "status",
+                    "--porcelain",
+                    "--ignored",
+                    "-uall",
+                    "--ignore-submodules=none",
+                ],
+            )?
+            .is_empty(),
+    )?;
+    Ok(dir)
+}
+
+fn check_paths(dir: &Path, options: &Value) -> io::Result<()> {
+    for raw in options["paths"].as_array().into_iter().flatten() {
+        let mut path = dir.to_owned();
+        for part in raw.as_str().unwrap().split('/') {
+            path.push(part);
+            match path.symlink_metadata() {
+                Ok(m) => require(!m.is_symlink() && same(&canonical(&path)?, &path))?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resource(plan: &Value, work: &Path, options: &Value) -> io::Result<Value> {
+    let repo = &plan["repos"][0];
+    let source = Path::new(repo["sourceDir"].as_str().unwrap());
+    let base = repo["baseBranch"].as_str().unwrap();
+    let slug = repo["repoSlug"].as_str().unwrap();
+    let branch = plan["branch"].as_str().unwrap();
+    require(!contains(work, source))?;
+    common(source)?;
+    let mut origins = options["remotes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["name"] == "origin");
+    if let Some(origin) = origins.next() {
+        require(
+            origins.next().is_none()
+                && origin["url"]
+                    == git(source, &["remote", "get-url", "--all", "origin"])?.trim_end(),
+        )?;
+    }
+    let base_ref = format!("refs/heads/{base}");
+    let base_sha = commit(source, &base_ref)?;
+    let reference = options["ref"].as_str().unwrap_or(&base_ref);
+    let start = commit(source, reference)?;
+    let (target, path, sha, owner) = if repo["read"] == true {
+        require(
+            reference == "HEAD"
+                || reference.starts_with("refs/tags/")
+                || reference == start
+                || !options["remotes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["name"] == "origin"),
+        )?;
+        (
+            snapshot(work, source, slug, &start)?,
+            format!("snapshots/{slug}/{start}"),
+            start,
+            "snapshot",
+        )
+    } else {
+        let target = work.join("repos").join(slug);
+        require(branch != base)?;
+        if !target.try_exists()? && options["bound"] != true {
+            let name = format!("refs/heads/{branch}");
+            require(
+                !git(source, &["for-each-ref", "--format=%(refname)", &name])?
+                    .lines()
+                    .any(|n| n == name),
+            )?;
+        }
+        checkout(plan, work, true, Some(&start))?;
+        let head = commit(&target, "HEAD")?;
+        (target, format!("repos/{slug}"), head, "worktree")
+    };
+    check_paths(&target, options)?;
+    Ok(json!({"sourceDir":source,"baseSha":base_sha,"sha":sha,"path":path,"ownership":owner}))
+}
+
+impl Config {
+    pub(super) fn lock_workspace(&self, dir: &Path) -> io::Result<Lease> {
+        let mut name = dir.to_string_lossy().replace('\\', "/");
+        if cfg!(windows) {
+            name = name.to_lowercase();
+        }
+        Lease::acquire(
+            &self.records,
+            &format!("workspace/{name}"),
+            "00000000-0000-0000-0000-000000000000",
+        )
+    }
+}
+fn execute_resource(
+    cfg: &Config,
+    input: &Value,
+    work: &Path,
+    stop: &AtomicBool,
+) -> io::Result<Value> {
+    let plan = &input["plan"];
+    let id = &input["id"];
+    require(!stop.load(Ordering::Acquire) && cfg.current())?;
+    let _lease = cfg.lock_workspace(work)?;
+    if input["type"] == "task.prepare" {
+        let result = resource(plan, work, &input["options"])?;
+        return Ok(json!({"type":"task.prepared","id":id,"result":result}));
+    }
+    let req = &input["command"];
+    let repo = &plan["repos"][0];
+    require(
+        req["op"] == "verify"
+            && repo["read"] != true
+            && req["repo"] == repo["repoSlug"]
+            && req["branch"] == plan["branch"],
+    )?;
+    prepare(plan, work, false)?;
+    let dir = work.join("repos").join(repo["repoSlug"].as_str().unwrap());
+    let sha = commit(&dir, "HEAD")?;
+    require(
+        req["head"] == sha
+            && git(
+                &dir,
+                &["status", "--porcelain", "-uall", "--ignore-submodules=none"],
+            )?
+            .is_empty(),
+    )?;
+    Ok(json!({"type":"task.git_result","id":id,"result":{"op":"verify","sha":sha}}))
+}
+
+impl Executor {
+    pub(crate) fn resource(&mut self, id: &str, input: Value) -> Result<(), u16> {
+        if self.jobs.len() >= 8 || self.jobs.contains_key(id) {
+            return Err(429);
+        }
+        let cfg = self.config.clone().ok_or(403u16)?;
+        let plan = &input["plan"];
+        let work = cfg.directory(plan).ok_or(403u16)?;
+        if plan["kind"] == "triage" || plan["repos"].as_array().unwrap().len() != 1 {
+            return Err(403);
+        }
+        let repo = &plan["repos"][0];
+        let source = Path::new(repo["sourceDir"].as_str().unwrap());
+        if !cfg
+            .policy
+            .allowed_roots
+            .iter()
+            .any(|r| contains(Path::new(r), source))
+            || canonical(source).ok().as_deref() != Some(source)
+        {
+            return Err(403);
+        }
+        let tx = self.tx.clone();
+        let key = id.to_owned();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let thread = thread::Builder::new()
+            .spawn(move || {
+                let result = execute_resource(&cfg, &input, &work, &stop);
+                let reply = result.unwrap_or_else(|_| {
+                    json!({
+                        "type":"task.error","id":key,"status":409,
+                        "code":"TASK_REPOSITORY_CHANGED",
+                        "message":"Could not verify repository binding"
+                    })
+                });
+                let _ = tx.blocking_send(Event(reply.to_string().into_bytes(), Some(key)));
+            })
+            .map_err(|_| 500u16)?;
+        self.jobs.insert(id.to_owned(), Job { cancel, thread });
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -182,9 +416,18 @@ mod tests {
         let work = source.join("tasks/t");
         let plan = json!({"branch":"task/t","repos":[{"sourceDir":source,"repoSlug":"fixture","baseBranch":"main"}]});
         let path = work.join("repos/fixture");
+        let options = json!({"bound":false,"remotes":[]});
+        let mut read = plan.clone();
+        read["repos"][0]["read"] = json!(true);
+        let snap = resource(&read, &work, &options).unwrap();
+        assert_eq!(snap["ownership"], "snapshot");
+        assert_eq!(resource(&read, &work, &options).unwrap(), snap);
         prepare(&plan, &work, false).unwrap();
         assert!(!path.exists());
-        prepare(&plan, &work, true).unwrap();
+        assert_eq!(
+            resource(&plan, &work, &options).unwrap()["ownership"],
+            "worktree"
+        );
         std::fs::write(path.join("pending"), "local").unwrap();
         prepare(&plan, &work, true).unwrap();
         assert_eq!(

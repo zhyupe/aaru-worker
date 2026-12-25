@@ -92,15 +92,51 @@ pub(crate) fn execution(
     home: Option<&Path>,
     origin: &str,
 ) -> Result<crate::execution::Config, &'static str> {
-    let private = absolute(&state_dir()?.join("workers")).map_err(|_| STATE)?;
+    execution_in(file, home, origin, &state_dir()?)
+}
+
+pub(crate) fn execution_in(
+    file: Option<&Path>,
+    home: Option<&Path>,
+    origin: &str,
+    state: &Path,
+) -> Result<crate::execution::Config, &'static str> {
+    let private = absolute(&state.join("workers")).map_err(|_| STATE)?;
     let policy = policy::check(file, home, &private)
         .map_err(|_| POLICY)?
         .ok_or(POLICY)?;
     let records = private.join(format!("{:x}.sessions", Sha256::digest(origin.as_bytes())));
     Directory::open(records.clone(), true).map_err(|_| STATE)?;
-    Ok(crate::execution::Config { policy, records })
+    Ok(crate::execution::Config {
+        policy,
+        records,
+        file: file.map(Path::to_owned),
+        home: home.map(Path::to_owned),
+    })
 }
 
+impl crate::execution::Config {
+    pub(crate) fn current(&self) -> bool {
+        let Some(private) = self.records.parent() else {
+            return false;
+        };
+        policy::check(self.file.as_deref(), self.home.as_deref(), private)
+            .is_ok_and(|loaded| loaded.as_ref() == Some(&self.policy))
+    }
+    // Never infer permission to repeat a managed turn from process exit or a lost connection.
+    pub(crate) fn reserve_turn(&self, binding: &Value) -> io::Result<()> {
+        let turn = binding["turnId"]
+            .as_str()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .to_ascii_lowercase();
+        let dir = Directory::open(self.records.join("turns"), true)?;
+        let name = format!("{:x}.dispatch", Sha256::digest(turn.as_bytes()));
+        let mut file = dir.create(OsStr::new(&name))?;
+        file.write_all(b"reserved\n")?;
+        file.sync_all()?;
+        dir.verify()
+    }
+}
 pub(crate) fn session_directory(path: &Path) -> io::Result<impl Sized + use<>> {
     Directory::open(path.to_owned(), true)
 }
