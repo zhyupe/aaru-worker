@@ -134,7 +134,17 @@ impl Ledger {
         let version: u32 = tx
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(db_err)?;
-        require(version == 1)?;
+        require(matches!(version, 1 | 2))?;
+        if version == 1 {
+            tx.execute_batch(
+                "CREATE TABLE native_history(
+              owner TEXT NOT NULL, session TEXT NOT NULL, turn TEXT NOT NULL, scope TEXT NOT NULL,
+              task TEXT NOT NULL, checksum TEXT NOT NULL, body BLOB NOT NULL,
+              PRIMARY KEY(owner,session),FOREIGN KEY(owner,turn) REFERENCES turns(owner,turn)
+            ) STRICT; PRAGMA user_version=2;",
+            )
+            .map_err(db_err)?;
+        }
         let valid: bool = tx
             .query_row(
                 "SELECT count(*)=1 AND min(owner)=?1 AND min(instance)=?2 FROM identity",
@@ -281,6 +291,40 @@ impl Coordinator {
             Ok(Some(status))
         })
     }
+    pub(crate) fn discard_native(&self, records: &Path, node: &str, task: &str) -> io::Result<()> {
+        let ledger = self.store_for(records, node)?;
+        ledger.transaction(|tx| {
+            tx.execute(
+                "DELETE FROM native_history WHERE owner=? AND task=?",
+                params![ledger.owner, task],
+            )
+            .map(|_| ())
+        })
+    }
+    pub(crate) fn native_snapshot(
+        &self,
+        records: &Path,
+        node: &str,
+        session: &str,
+        previous: &str,
+        scope: &str,
+    ) -> io::Result<Vec<u8>> {
+        let ledger = self.store_for(records, node)?;
+        let row = ledger.transaction(|tx| {
+            tx.query_row(
+                "SELECT h.checksum,h.body FROM native_history h
+          JOIN turns t ON t.owner=h.owner AND t.turn=h.turn AND t.session=h.session
+          WHERE h.owner=? AND h.session=? AND h.turn=? AND h.scope=? AND t.reaped IS NOT NULL
+          AND t.cancelled=0 AND length(h.body)<=33554432",
+                params![ledger.owner, session, previous, scope],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()
+        })?;
+        let (checksum, bytes) = row.ok_or(io::ErrorKind::PermissionDenied)?;
+        require(hash(&bytes) == checksum)?;
+        Ok(bytes)
+    }
     pub(crate) fn begin_turn(
         &self,
         records: &Path,
@@ -321,6 +365,10 @@ impl Coordinator {
                 )
                 .optional()?;
             if current.is_none() {
+                if let Some(history)=req.get("history"){
+                    let last:Option<String>=tx.query_row("SELECT turn FROM native_history WHERE owner=? AND session=?",params![owner,session],|r|r.get(0)).optional()?;
+                    if last.as_deref()!=history["previous"].as_str(){return Ok(Err(io::ErrorKind::InvalidInput));}
+                }
                 let busy:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE owner=? AND session=? AND result_digest IS NULL)",params![owner,session],|r|r.get(0))?;
                 if busy{return Ok(Err(io::ErrorKind::WouldBlock));}
                 tx.execute(
@@ -382,10 +430,22 @@ impl Turn<'_> {
         })
     }
     pub(crate) fn finish(&self, result: &Value, cancelled: bool) -> io::Result<()> {
+        self.finish_native(result, cancelled, None)
+    }
+    pub(crate) fn finish_native(
+        &self,
+        result: &Value,
+        cancelled: bool,
+        snapshot: Option<(&str, &str, &[u8])>,
+    ) -> io::Result<()> {
         let body = serde_json::to_vec(result)?;
         let digest = hash(&body);
         self.ledger.transaction(|tx|{
-            tx.query_row("UPDATE turns SET result=?,result_digest=?,cancelled=max(cancelled,?),reaped=supervisor WHERE owner=? AND turn=? AND generation=? AND result_digest IS NULL RETURNING seq",params![body,digest,cancelled,self.ledger.owner,self.key,self.generation],|_|Ok(()))
+            tx.query_row("UPDATE turns SET result=?,result_digest=?,cancelled=max(cancelled,?),reaped=supervisor WHERE owner=? AND turn=? AND generation=? AND result_digest IS NULL RETURNING seq",params![body,digest,cancelled,self.ledger.owner,self.key,self.generation],|_|Ok(()))?;
+            if let Some((scope,task,bytes))=snapshot && !cancelled && result["type"]=="exec.done" && result["result"]["exitCode"]==0 && result["result"]["signal"].is_null(){
+                tx.execute("INSERT OR REPLACE INTO native_history(owner,session,turn,scope,task,checksum,body) SELECT owner,session,turn,?,?,?,? FROM turns WHERE owner=? AND turn=? AND cancelled=0",params![scope,task,hash(bytes),bytes,self.ledger.owner,self.key])?;
+            }
+            Ok(())
         })
     }
 }

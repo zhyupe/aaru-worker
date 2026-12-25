@@ -89,7 +89,16 @@ pub fn protect_state_directory(path: &Path) -> io::Result<()> {
 }
 
 fn protect(path: &Path, owner: &str, container: &str, write: bool) -> io::Result<()> {
-    let file = path.is_file();
+    protect_entry(path, owner, container, write, false)
+}
+fn protect_entry(
+    path: &Path,
+    owner: &str,
+    container: &str,
+    write: bool,
+    tree: bool,
+) -> io::Result<()> {
+    let file = path.is_file() && !tree;
     let access = if write && file {
         "FRFW"
     } else if write {
@@ -172,7 +181,38 @@ impl View {
         Ok(Self { root, sid })
     }
     /// Called only before launch on a file copied to the private input tree.
+    pub fn grant_tree(&mut self, relative: &Path) -> io::Result<()> {
+        let root = self.root.join("input").join(relative);
+        let owner = user()?;
+        // SAFETY: the view owns the SID until it is dropped.
+        let container = unsafe { sid_text(self.sid.0)? };
+        let mut dirs = vec![root];
+        while let Some(dir) = dirs.pop() {
+            if dir.canonicalize()? != dir || !dir.symlink_metadata()?.is_dir() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            protect(&dir, &owner, &container, true)?;
+            for item in fs::read_dir(&dir)? {
+                let entry = item?;
+                if entry.file_type()?.is_dir() {
+                    dirs.push(entry.path());
+                } else {
+                    self.grant_entry(
+                        entry
+                            .path()
+                            .strip_prefix(self.root.join("input"))
+                            .map_err(|_| io::ErrorKind::PermissionDenied)?,
+                        true,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
     pub fn grant_file(&mut self, relative: &Path) -> io::Result<()> {
+        self.grant_entry(relative, false)
+    }
+    fn grant_entry(&self, relative: &Path, tree: bool) -> io::Result<()> {
         use windows_sys::Win32::Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
         };
@@ -196,7 +236,7 @@ impl View {
         if info.nNumberOfLinks != 1 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        protect(&path, &user()?, &container, true)
+        protect_entry(&path, &user()?, &container, true, tree)
     }
     pub fn tool_listener(
         &self,
@@ -358,6 +398,9 @@ impl View {
             "USERPROFILE",
             "windir",
         ] {
+            if var == "SystemRoot" && dimensions.is_none() && args == ["--sdk"] {
+                environment.extend(wide("QODER_AGENT_SDK_DAEMON=1")?);
+            }
             let mut pair = OsString::from(var);
             pair.push("=");
             if matches!(var, "SystemRoot" | "windir") {

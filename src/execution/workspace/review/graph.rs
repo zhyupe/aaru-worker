@@ -121,6 +121,44 @@ fn links(dir: &Path, rev: &str, parent: &Location) -> io::Result<Links> {
     Ok(out)
 }
 
+fn location_digest(location: &Location) -> io::Result<String> {
+    let Location(host, path) = location.key();
+    require(!host.is_empty() && !path.is_empty())?;
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(host, path, ""))?)
+    ))
+}
+
+pub(super) fn dependencies(dir: &Path, url: &str, head: &str, base: &str) -> io::Result<Value> {
+    let location = Location::parse(url, dir, None)?;
+    let fork = git(
+        dir,
+        &[
+            "--no-replace-objects",
+            "-c",
+            "core.commitGraph=false",
+            "merge-base",
+            "--all",
+            base,
+            head,
+        ],
+    )?;
+    require(fork.lines().count() == 1)?;
+    let mut changed = Vec::new();
+    if fork.trim_end() != head {
+        let prior = links(dir, fork.trim_end(), &location)?;
+        for (name, (sha, child)) in links(dir, head, &location)? {
+            if prior.get(&name).is_some_and(|(old, _)| old == &sha) {
+                continue;
+            }
+            changed
+                .push(json!({"location":location_digest(&child.ok_or_else(invalid)?)?,"head":sha}));
+        }
+    }
+    Ok(json!({"location":location_digest(&location)?,"links":changed}))
+}
+
 pub(super) fn capture(
     work: &Path,
     rows: &mut Vec<Value>,

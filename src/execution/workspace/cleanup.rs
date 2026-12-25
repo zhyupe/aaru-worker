@@ -102,7 +102,7 @@ fn targets(cfg: &Config, plan: &Value, work: &Path) -> io::Result<Vec<PathBuf>> 
                     .iter()
                     .any(|p| contains(p.as_ref(), &store)),
         )?;
-        paths.push(store.join("refs/heads").join(branch));
+        paths.extend(metadata(&store, branch)?);
     }
     Ok(paths)
 }
@@ -370,6 +370,13 @@ fn execute(
                 if workspace(work).is_err() {
                     return Ok(error(id, 409, DIRTY));
                 }
+                owner.discard_native(
+                    &cfg.records,
+                    &cfg.node_id,
+                    input["scope"]["taskId"]
+                        .as_str()
+                        .ok_or(io::ErrorKind::InvalidData)?,
+                )?;
                 for k in &keys {
                     cfg.discard_history(k)?;
                 }

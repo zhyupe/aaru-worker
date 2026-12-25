@@ -53,6 +53,39 @@ impl Edit {
         })
     }
 
+    pub(crate) fn verify_original(&self) -> io::Result<()> {
+        require(
+            self.version == version(&self.pin)?
+                && self.version == version(&self.target.open()?)?
+                && self.digest == <[u8; 32]>::from(Sha256::digest(read(&self.target)?)),
+        )
+    }
+
+    pub(crate) fn create(
+        path: &Path,
+        bytes: &[u8],
+        check: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        require(bytes.len() as u64 <= LIMIT)?;
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let dir = Directory::open(absolute(parent)?, true)?;
+        let target = CheckedPath::inspect(
+            dir,
+            path.file_name().ok_or(io::ErrorKind::InvalidInput)?.into(),
+            false,
+        )?;
+        require(target.id.is_none())?;
+        Transaction::begin(target, None)?.publish_checked(|w| w.write_all(bytes), |_| check(), None)
+    }
+
+    pub(crate) fn remove(self) -> io::Result<()> {
+        self.verify_original()?;
+        self.target.directory.discard(
+            &self.target.name,
+            self.target.id.ok_or(io::ErrorKind::NotFound)?,
+        )
+    }
+
     pub(crate) fn contents(self) -> io::Result<Vec<u8>> {
         read(&self.target)
     }

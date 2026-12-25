@@ -43,6 +43,7 @@ struct Receipt {
 struct State {
     receipts: BTreeMap<String, Receipt>,
     waiting: VecDeque<(Uuid, Intent)>,
+    readers: BTreeMap<Uuid, Intent>,
     poisoned: bool,
 }
 
@@ -78,10 +79,11 @@ fn overlaps(a: &Intent, b: &Intent) -> bool {
 }
 
 fn ready(state: &State, intent: &Intent, ticket: Uuid) -> bool {
-    !state
-        .receipts
-        .values()
-        .any(|entry| entry.phase == Phase::Started && overlaps(intent, &entry.intent))
+    !state.readers.values().any(|read| overlaps(read, intent))
+        && !state
+            .receipts
+            .values()
+            .any(|entry| entry.phase == Phase::Started && overlaps(intent, &entry.intent))
         && !state
             .waiting
             .iter()
@@ -89,7 +91,67 @@ fn ready(state: &State, intent: &Intent, ticket: Uuid) -> bool {
             .any(|(_, earlier)| overlaps(intent, earlier))
 }
 
+struct ReadGuard<'a>(&'a Coordinator, Uuid);
+impl Drop for ReadGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.state.lock() {
+            state.readers.remove(&self.1);
+            self.0.wake.notify_all();
+        }
+    }
+}
+
 impl Coordinator {
+    // Consistent inspection has no durable side effects. Readers share a grant,
+    // and yield to earlier writers. Unknown receipts must remain inspectable.
+    pub(crate) fn inspect<T>(
+        &self,
+        cancel: &AtomicBool,
+        resolve: impl Fn() -> io::Result<Vec<PathBuf>>,
+        read: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
+        let resources = || {
+            let mut paths = resolve()?;
+            paths.sort();
+            paths.dedup();
+            require(!paths.is_empty() && paths.iter().all(|p| p.is_absolute()))?;
+            Ok::<_, io::Error>(paths)
+        };
+        let paths = resources()?;
+        let intent = Intent {
+            scope: String::new(),
+            paths: paths.clone(),
+            digest: String::new(),
+        };
+        let ticket = Uuid::new_v4();
+        let mut state = self.state.lock().map_err(|_| io::ErrorKind::Other)?;
+        loop {
+            if cancel.load(Ordering::Acquire) || state.poisoned {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if !state.receipts.values().any(|r| {
+                r.generation == self.generation
+                    && r.phase == Phase::Started
+                    && overlaps(&intent, &r.intent)
+            }) && !state.waiting.iter().any(|(_, w)| overlaps(&intent, w))
+            {
+                break;
+            }
+            state = self
+                .wake
+                .wait_timeout(state, Duration::from_millis(25))
+                .map_err(|_| io::ErrorKind::Other)?
+                .0;
+        }
+        state.readers.insert(ticket, intent);
+        drop(state);
+        let _guard = ReadGuard(self, ticket);
+        require(!cancel.load(Ordering::Acquire) && resources()? == paths)?;
+        let result = read()?;
+        require(!cancel.load(Ordering::Acquire) && resources()? == paths)?;
+        Ok(result)
+    }
+
     pub(crate) fn domain(&self) -> &str {
         &self.domain
     }

@@ -418,6 +418,10 @@ pub(super) fn git(v: &Json) -> bool {
                     Some(endpoints),
                     base,
                     checkout,
+                    joint,
+                    approval,
+                    initial,
+                    clone,
                 ],
             ) = strict(
                 v,
@@ -430,6 +434,10 @@ pub(super) fn git(v: &Json) -> bool {
                     "endpointIds",
                     "additionalBase",
                     "standalone",
+                    "joint",
+                    "approval",
+                    "initializedHead",
+                    "clone",
                 ],
             )
             else {
@@ -440,6 +448,11 @@ pub(super) fn git(v: &Json) -> bool {
                 && array(endpoints, 1, 64, digest)
                 && base.is_none_or(bounded::<1024>)
                 && checkout.is_none_or(standalone)
+                && joint.is_none_or(|v|v.get()=="true")
+                && initial.is_none_or(sha)
+                && initial.is_some()==(joint.is_some() && base.is_some() && checkout.is_some())
+                && approval.is_none_or(|a|matches!(strict(a,["base","endpointId","scopeDigest"]),Some([Some(b),Some(e),Some(d)]) if sha(b)&&digest(e)&&digest(d)))
+                && clone.is_none_or(|c| base.is_some() && checkout.is_none() && matches!(strict(c,["identity","digest"]),Some([Some(i),Some(d)]) if digest(i)&&digest(d)))
         }
         Some("review") => {
             let Some([_, _, _, Some(capture), Some(items)]) =

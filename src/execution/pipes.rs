@@ -1,4 +1,5 @@
 //! Runtime for a single isolated execution. I/O never runs on the control thread.
+mod history;
 use super::*;
 use aaru_worker::duplex::{Event as PipeEvent, Fault, Stream};
 use aaru_worker::{
@@ -295,7 +296,13 @@ impl Executor {
             .spawn(move || {
                 let result = execute(&cfg, &req, &stop, &started, &tx, rx, bound);
                 started.store(false, Ordering::Release);
-                let reply = result.unwrap_or_else(|_| error(&req, 502, "WORKER_TASK_FAILED"));
+                let reply = result.unwrap_or_else(|e| {
+                    if e.kind() == io::ErrorKind::WouldBlock {
+                        error(&req, 409, "WORKER_RESULT_UNKNOWN")
+                    } else {
+                        error(&req, 502, "WORKER_TASK_FAILED")
+                    }
+                });
                 let _ = tx.blocking_send(Event(reply.to_string().into_bytes(), Some(id)));
             })
             .map_err(|_| 503u16)?;
@@ -350,6 +357,8 @@ fn execute(
             // No host session path crosses into a private view.
             let logs = if cfg!(windows) {
                 "../temp/logs/omp-sessions"
+            } else if req.get("history").is_some() {
+                "/tmp/home/logs/omp-sessions"
             } else {
                 "/tmp/logs/omp-sessions"
             };
@@ -357,6 +366,31 @@ fn execute(
         }
         (binary, args, work)
     };
+    // The first write may need a checkout. Reserve its Git metadata and the
+    // new worktree under this same operation before any filesystem mutation.
+    let mut initialize = false;
+    if req.get("edit").is_some() {
+        let targets = super::workspace::FileEdit::targets(req, &work)?;
+        for repo in req["plan"]["repos"]
+            .as_array()
+            .ok_or(io::ErrorKind::InvalidInput)?
+        {
+            if repo["read"] == true {
+                continue;
+            }
+            let root = work.join("repos").join(
+                repo["repoSlug"]
+                    .as_str()
+                    .ok_or(io::ErrorKind::InvalidInput)?,
+            );
+            if !root.try_exists()? {
+                if !targets.iter().any(|p| p.starts_with(&root)) {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                initialize = true;
+            }
+        }
+    }
     cfg.coordinator()?.workspace(
         id,
         scope,
@@ -368,7 +402,15 @@ fn execute(
             {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
-            Ok(vec![cfg.records.join("executions").join(id.to_string())])
+            let mut targets = vec![cfg.records.join("executions").join(id.to_string())];
+            if req.get("edit").is_some() {
+                targets.extend(super::workspace::FileEdit::targets(req, &work)?);
+                if initialize {
+                    targets.extend(cfg.targets(&work, req)?);
+                    targets.push(work.clone());
+                }
+            }
+            Ok(targets)
         },
         || {
             let mut stage = crate::isolation::Stage::new(&cfg.records, &binary, false)?;
@@ -376,6 +418,14 @@ fn execute(
                 return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
             }
             let _pins = cfg.pin_work(&work, &req["plan"])?;
+            let _root = if initialize {
+                let root = crate::identity::session_directory(&work)?;
+                super::workspace::prepare(&req["plan"], &work, true)
+                    .map_err(|_| io::ErrorKind::WouldBlock)?;
+                Some(root)
+            } else {
+                None
+            };
             let baseline = super::workspace::copy_inputs(
                 &req["plan"],
                 &req["inputs"],
@@ -386,7 +436,7 @@ fn execute(
             if stop.load(Ordering::Acquire) || !cfg.live(req) {
                 return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
             }
-            let edit = if req["edit"].is_object() {
+            let edit = if req.get("edit").is_some() {
                 Some(super::workspace::FileEdit::prepare(
                     req, &work, &mut stage, baseline,
                 )?)
@@ -438,6 +488,10 @@ fn execute(
             {
                 return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
             }
+            let history = match history::History::open(cfg, req, &stage, &mut args) {
+                Ok(state) => state,
+                Err(_) => return Ok(error(req, 409, "WORKER_HISTORY_MISMATCH")),
+            };
             let ledger = match cfg
                 .coordinator()?
                 .begin_turn(&cfg.records, &cfg.node_id, req)
@@ -477,28 +531,61 @@ fn execute(
                 },
             );
             started.store(false, Ordering::Release);
+            let mut snapshot = None;
             let pending = running.finish(|| {
-                if let Some((edit, copy)) = edit
+                if let Some(state) = &history
                     && result.as_ref().is_ok_and(|r| {
                         r["type"] == "exec.done"
                             && r["result"]["exitCode"] == 0
                             && r["result"]["signal"].is_null()
                     })
                 {
-                    return Ok(Some((edit, copy.contents()?)));
+                    snapshot = Some(state.capture()?);
+                }
+                if let Some((mut edit, copy)) = edit
+                    && result.as_ref().is_ok_and(|r| {
+                        r["type"] == "exec.done"
+                            && r["result"]["exitCode"] == 0
+                            && r["result"]["signal"].is_null()
+                    })
+                {
+                    let mut total = 0;
+                    let data = copy
+                        .into_iter()
+                        .map(|c| {
+                            let bytes = c.contents()?;
+                            total += bytes.len();
+                            if total > 64 * 1024 * 1024 {
+                                return Err(io::ErrorKind::InvalidData.into());
+                            }
+                            Ok(bytes)
+                        })
+                        .collect::<io::Result<Vec<_>>>()?;
+                    edit.collect(total)?;
+                    return Ok(Some((edit, data)));
                 }
                 Ok(None)
             })?;
             let mut reply = result?;
             if let Some((edit, data)) = pending
-                && let Err(e) = edit.publish(cfg, req, &work, stop, &data)
+                && let Err(e) = edit.publish(cfg, req, &work, stop, data)
             {
                 reply = match e.kind() {
                     io::ErrorKind::PermissionDenied => error(req, 409, "TARGET_CHANGED"),
                     _ => error(req, 409, "WORKER_RESULT_UNKNOWN"),
                 };
             }
-            ledger.finish(&reply, stop.load(Ordering::Acquire))?;
+            if reply["code"] == "WORKER_RESULT_UNKNOWN" {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            ledger.finish_native(
+                &reply,
+                stop.load(Ordering::Acquire),
+                history
+                    .as_ref()
+                    .zip(snapshot.as_deref())
+                    .map(|(state, data)| (state.scope.as_str(), state.task.as_str(), data)),
+            )?;
             Ok(reply)
         },
     )

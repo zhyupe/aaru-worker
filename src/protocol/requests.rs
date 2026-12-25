@@ -48,15 +48,30 @@ fn adapter(v: &Json) -> bool {
 }
 
 pub(super) fn adapter_probe(v: &Json) -> bool {
-    let Some([Some(kind), command, paths, quota]) = request(
+    let Some([Some(kind), command, paths, quota, models]) = request(
         v,
-        ["adapterKind", "command", "runnerExclusions", "ompQuota"],
+        [
+            "adapterKind",
+            "command",
+            "runnerExclusions",
+            "ompQuota",
+            "models",
+        ],
     ) else {
         return false;
     };
-    (adapter(kind) || matches!(text(kind).as_deref(), Some("antigravity" | "qoder")))
+    (adapter(kind) || matches!(text(kind).as_deref(), Some("antigravity" | "qoder" | "pty")))
         && command.is_none_or(bounded::<4096>)
         && paths.is_none_or(exclusions)
+        && models.is_none_or(|v| {
+            ((literal_true(v)
+                && matches!(text(kind).as_deref(), Some("omp" | "qoder"))
+                && command.is_none())
+                || (text(v).as_deref() == Some("usage")
+                    && matches!(text(kind).as_deref(), Some("omp" | "qoder" | "antigravity"))))
+                && quota.is_none()
+                && paths.is_none()
+        })
         && quota.is_none_or(|q| literal_true(q) && text(kind).as_deref() == Some("omp"))
 }
 
@@ -132,7 +147,7 @@ fn qoder_pipe(v: &Json) -> bool {
         return false;
     };
     text(kind).as_deref() == Some("qoder")
-        && text(mode).as_deref() == Some("readonly")
+        && matches!(text(mode).as_deref(), Some("readonly" | "write"))
         && command.is_none_or(bounded::<4096>)
         && model.is_none_or(|m| {
             text(m).is_some_and(|v| {
@@ -151,7 +166,7 @@ fn acp_pipe(v: &Json) -> bool {
         return false;
     };
     text(kind).as_deref() == Some("antigravity")
-        && text(mode).as_deref() == Some("readonly")
+        && matches!(text(mode).as_deref(), Some("readonly" | "write"))
         && command.is_none_or(bounded::<4096>)
 }
 
@@ -239,6 +254,7 @@ pub(super) fn exec_start(v: &Json) -> bool {
             inputs,
             edit,
             bindings,
+            history,
         ],
     ) = request(
         v,
@@ -252,6 +268,7 @@ pub(super) fn exec_start(v: &Json) -> bool {
             "inputs",
             "edit",
             "toolBindings",
+            "history",
         ],
     )
     else {
@@ -260,23 +277,28 @@ pub(super) fn exec_start(v: &Json) -> bool {
     plan(workspace)
         && uuid_field(session)
         && uuid_field(id)
+        && history.is_none_or(|h|matches!(strict(h,["profile","previous","vendor","importLocal"]),Some([Some(profile),prior,vendor,import])
+             if text(profile).is_some_and(|p|p.len()==64&&p.bytes().all(|c|c.is_ascii_hexdigit()))
+             && import.is_none_or(|v|literal_true(v)&&prior.is_none()) && (prior.is_some()||import.is_some())==vendor.is_some() && prior.is_none_or(uuid_field) && vendor.is_none_or(|id|text(id).is_some_and(|v| !v.is_empty() && v.len()<=512 && !v.starts_with('-') && !v.chars().any(char::is_control)))))
         && bindings.is_none_or(|items| array(items,1,16,|v| matches!(strict(v,["namespace","binding"]),Some([Some(ns),Some(handle)]) if text(ns).is_some() && uuid_field(handle))))
-        && edit.is_none_or(|e| {
-            let Some([Some(slug), Some(path)]) = strict(e, ["repoSlug", "path"]) else {
-                return false;
-            };
-            repository::repository_slug(slug) && repository::resource_path(path)
+        && edit.is_none_or(|edit| {
+            let valid=|e:&Json|strict(e,["repoSlug","path"]).is_some_and(|pair|matches!(pair,[Some(slug),Some(path)] if repository::repository_slug(slug)&&repository::resource_path(path)));
+            valid(edit) || array(edit,1,32,|e|valid(e)||matches!(strict(e,["repoSlug","tree"]), Some([Some(slug),Some(tree)]) if repository::repository_slug(slug)&&tree.get()=="true"))
         })
         && inputs.is_none_or(|a| array(a, 0, 128, view_input))
         && match text(mode).as_deref() {
             Some("pipe") => turn(settings) || acp_pipe(settings) || qoder_pipe(settings),
             Some("pty") => {
-                let Some([Some(template), Some(write), Some(cols), Some(rows)]) =
-                    strict(settings, ["templateId", "writeMode", "cols", "rows"])
+                let Some([template, Some(write), Some(cols), Some(rows),command,args]) =
+                    strict(settings, ["templateId", "writeMode", "cols", "rows","localCommand","argv"])
                 else {
                     return false;
                 };
-                bounded::<128>(template)
+                (match (template,command,args) {
+                  (Some(id),None,None)=>bounded::<128>(id),
+                  (None,Some(cmd),Some(argv))=> bounded::<4096>(cmd)&&array(argv,0,64,|a|text(a).is_some_and(|s| s.len()<=4096 && !s.chars().any(char::is_control))),
+                  _=>false
+                })
                     && text(write).as_deref() == Some("write")
                     && [cols, rows]
                         .iter()

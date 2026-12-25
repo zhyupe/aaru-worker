@@ -51,7 +51,7 @@ fn system(binary: &str) -> Command {
 pub struct View {
     root: PathBuf,
     writable: bool,
-    edits: Vec<PathBuf>,
+    edits: Vec<(PathBuf, bool)>,
 }
 
 pub struct Process {
@@ -85,6 +85,17 @@ impl View {
         })
     }
 
+    pub fn grant_tree(&mut self, relative: &Path) -> io::Result<()> {
+        let path = self.root.join("input").join(relative);
+        let meta = fs::symlink_metadata(&path)?;
+        require(
+            path.canonicalize()? == path
+                && meta.is_dir()
+                && meta.uid() == rustix::process::geteuid().as_raw(),
+        )?;
+        self.edits.push((relative.to_owned(), true));
+        Ok(())
+    }
     pub fn grant_file(&mut self, relative: &Path) -> io::Result<()> {
         require(relative.components().all(|c| {
             matches!(c, std::path::Component::Normal(_))
@@ -98,7 +109,7 @@ impl View {
                 && metadata.nlink() == 1
                 && metadata.uid() == rustix::process::geteuid().as_raw(),
         )?;
-        self.edits.push(relative.to_path_buf());
+        self.edits.push((relative.to_path_buf(), false));
         Ok(())
     }
 
@@ -179,9 +190,22 @@ impl View {
         .arg("--ro-bind")
         .arg(self.root.join("input"))
         .arg("/workspace");
-        for relative in &self.edits {
+        let home = self.root.join("temp");
+        if home.try_exists()? {
+            private(&home)?;
+            cmd.arg("--bind").arg(home).arg("/tmp/home");
+        }
+        for (relative, tree) in &self.edits {
             let file = self.root.join("input").join(relative);
-            require(file.canonicalize()? == file && fs::symlink_metadata(&file)?.nlink() == 1)?;
+            let meta = fs::symlink_metadata(&file)?;
+            require(
+                file.canonicalize()? == file
+                    && if *tree {
+                        meta.is_dir()
+                    } else {
+                        meta.is_file() && meta.nlink() == 1
+                    },
+            )?;
             cmd.arg("--bind")
                 .arg(file)
                 .arg(Path::new("/workspace").join(relative));
@@ -202,11 +226,11 @@ impl View {
                 "--setenv",
                 "TMPDIR",
                 "/tmp",
-                "--chdir",
-                "/workspace",
-                "--",
-                "/runtime/runner",
-            ])
+            ]);
+        if dimensions.is_none() && args == ["--sdk"] {
+            cmd.args(["--setenv", "QODER_AGENT_SDK_DAEMON", "1"]);
+        }
+        cmd.args(["--chdir", "/workspace", "--", "/runtime/runner"])
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

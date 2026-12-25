@@ -1,4 +1,5 @@
 use super::*;
+mod tree;
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, fs, io::Write};
 
@@ -174,97 +175,177 @@ fn blob_matches(oid: &str, data: &[u8]) -> bool {
     }
 }
 pub(in crate::execution) struct FileEdit {
-    original: identity::Edit,
-    path: PathBuf,
+    originals: Vec<Result<identity::Edit, PathBuf>>,
+    trees: Vec<tree::Tree>,
+    changes: Vec<tree::Change>,
     baseline: [u8; 32],
 }
-
 impl FileEdit {
+    // Compute the complete set before reserving anything. The task directory is
+    // already bound to this node. Resolve it again after the coordinator wait.
+    pub(in crate::execution) fn targets(req: &Value, work: &Path) -> io::Result<Vec<PathBuf>> {
+        let edit = &req["edit"];
+        let edits = edit
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| std::slice::from_ref(edit));
+        require((1..=32).contains(&edits.len()))?;
+        let inputs = req["inputs"]
+            .as_array()
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let mut paths = Vec::new();
+        for entry in edits {
+            let slug = entry["repoSlug"]
+                .as_str()
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            let tree = entry["tree"] == true;
+            let file = if tree {
+                ""
+            } else {
+                entry["path"].as_str().ok_or(io::ErrorKind::InvalidInput)?
+            };
+            let index = inputs
+                .iter()
+                .position(|i| i["repoSlug"] == slug)
+                .ok_or(io::ErrorKind::PermissionDenied)?;
+            let input = &inputs[index];
+            require(
+                req["plan"]["repos"][index]["repoSlug"] == slug
+                    && input["snapshot"].is_null()
+                    && req["plan"]["repos"][index]["read"] != true
+                    && input["paths"].as_array().is_none_or(|paths| {
+                        paths.is_empty()
+                            || !tree
+                                && paths.iter().any(|p| {
+                                    p.as_str()
+                                        .is_some_and(|prefix| Path::new(file).starts_with(prefix))
+                                })
+                    }),
+            )?;
+            let mut path = work.join("repos").join(slug);
+            if !tree {
+                path.push(file);
+            }
+            require(
+                (!path.try_exists()? || same(&canonical(&path)?, &path))
+                    && !paths
+                        .iter()
+                        .any(|p: &PathBuf| contains(p, &path) || contains(&path, p)),
+            )?;
+            paths.push(path);
+        }
+        paths.sort();
+        Ok(paths)
+    }
+
     pub(in crate::execution) fn prepare(
         req: &Value,
         work: &Path,
         stage: &mut crate::isolation::Stage,
         baseline: [u8; 32],
-    ) -> io::Result<(Self, identity::Edit)> {
-        let edit = &req["edit"];
-        let slug = edit["repoSlug"]
-            .as_str()
-            .ok_or(io::ErrorKind::InvalidInput)?;
-        let file = edit["path"].as_str().ok_or(io::ErrorKind::InvalidInput)?;
-        let inputs = req["inputs"]
-            .as_array()
-            .ok_or(io::ErrorKind::InvalidInput)?;
-        let index = inputs
-            .iter()
-            .position(|i| i["repoSlug"] == slug)
-            .ok_or(io::ErrorKind::PermissionDenied)?;
-        let input = &inputs[index];
-        require(
-            input["snapshot"].is_null()
-                && req["plan"]["repos"][index]["read"] != true
-                && input["paths"].as_array().is_none_or(|paths| {
-                    paths.is_empty()
-                        || paths.iter().any(|p| {
-                            p.as_str()
-                                .is_some_and(|prefix| Path::new(file).starts_with(prefix))
-                        })
-                }),
-        )?;
-        let relative = Path::new("repos").join(slug).join(file);
-        let path = work.join(&relative);
-        let staged = stage.input().join(&relative);
-        let bytes = identity::attachment(&path, None)?;
-        let original = identity::Edit::capture(&path, &bytes)?;
-        stage.grant_file(&relative)?;
-        let copy = identity::Edit::capture(&staged, &bytes)?;
+    ) -> io::Result<(Self, Vec<identity::Edit>)> {
+        let mut originals = Vec::new();
+        let mut copies = Vec::new();
+        let mut trees = Vec::new();
+        for path in Self::targets(req, work)? {
+            let relative = path
+                .strip_prefix(work)
+                .map_err(|_| io::ErrorKind::PermissionDenied)?;
+            let template = req["turn"]["templateId"].is_string();
+            if path.is_dir() {
+                require(!template)?;
+                trees.push(tree::Tree::capture(path.clone(), stage, relative)?);
+                continue;
+            }
+            require(relative.components().count() > 2)?;
+            let bytes = match path.symlink_metadata() {
+                Ok(_) => {
+                    let bytes = identity::attachment(&path, None)?;
+                    originals.push(Ok(identity::Edit::capture(&path, &bytes)?));
+                    bytes
+                }
+                Err(e) if !template && e.kind() == io::ErrorKind::NotFound => {
+                    let dest = stage.input().join(relative);
+                    fs::create_dir_all(dest.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+                    fs::File::create_new(dest)?;
+                    originals.push(Err(path.clone()));
+                    Vec::new()
+                }
+                Err(e) => return Err(e),
+            };
+            stage.grant_file(relative)?;
+            copies.push(identity::Edit::capture(
+                &stage.input().join(relative),
+                &bytes,
+            )?);
+        }
         Ok((
             Self {
-                original,
-                path,
+                originals,
+                trees,
+                changes: Vec::new(),
                 baseline,
             },
-            copy,
+            copies,
         ))
     }
 
+    pub(in crate::execution) fn collect(&mut self, mut total: usize) -> io::Result<()> {
+        for tree in self.trees.drain(..) {
+            tree.collect(&mut self.changes, &mut total)?;
+        }
+        Ok(())
+    }
+
+    // The outer durable operation owns all targets through process reap and
+    // publication. Never recursively wait on our own file reservations.
     pub(in crate::execution) fn publish(
         self,
         cfg: &Config,
         req: &Value,
         work: &Path,
         stop: &AtomicBool,
-        data: &[u8],
+        data: Vec<Vec<u8>>,
     ) -> io::Result<()> {
-        let Self {
-            path,
-            original,
-            baseline,
-        } = self;
         let check = || {
             require(
                 !stop.load(Ordering::Acquire)
-                    && cfg.current()
+                    && cfg.live(req)
                     && cfg.directory(&req["plan"]).as_deref() == Some(work)
                     && cfg.execution_runner(req).is_some(),
             )
         };
-        let scope = cfg.operation_scope(req)?;
-        let digest: [u8; 32] = Sha256::digest(format!("file-edit/{scope}")).into();
-        let id = uuid::Uuid::from_bytes(digest[..16].try_into().unwrap());
-        cfg.coordinator()?.workspace(
-            id,
-            scope,
-            stop,
-            || {
-                check()?;
-                Ok(vec![path.clone()])
-            },
-            || {
-                require(scan(&req["plan"], &req["inputs"], work, None, stop)? == baseline)?;
-                original.publish(data, check)?;
-                Ok(json!({"published":true}))
-            },
+        check()?;
+        require(
+            data.len() == self.originals.len()
+                && scan(&req["plan"], &req["inputs"], work, None, stop)? == self.baseline,
         )?;
+        for original in &self.originals {
+            match original {
+                Ok(edit) => edit.verify_original()?,
+                Err(path) => require(
+                    path.symlink_metadata()
+                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
+                )?,
+            }
+        }
+        let explicit =
+            self.originals
+                .into_iter()
+                .zip(data)
+                .filter_map(|(edit, bytes)| match edit {
+                    Ok(edit) => Some(tree::Change::Existing(edit, Some(bytes))),
+                    Err(path) => (!bytes.is_empty()).then_some(tree::Change::Create(path, bytes)),
+                });
+        for (index, change) in explicit.chain(self.changes).enumerate() {
+            if let Err(e) = change.apply(check) {
+                // No automatic rollback or replay after a prefix might have landed.
+                if index > 0 {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                return Err(e);
+            }
+        }
         Ok(())
     }
 }

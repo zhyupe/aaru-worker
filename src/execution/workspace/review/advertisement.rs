@@ -189,9 +189,17 @@ pub(super) fn candidate(
     req: &Value,
     stop: &AtomicBool,
 ) -> io::Result<Value> {
-    inspect_candidate(work, repo, branch, req, stop, |url| {
+    let result = inspect_candidate(work, repo, branch, req, stop, |url| {
         delivery::advertise(url, None, &[])
-    })
+    })?;
+    if req.get("approval").is_some() && req["approval"]["base"] != result["remoteSha"] {
+        require(!stop.load(Ordering::Acquire))?;
+        let second = inspect_candidate(work, repo, branch, req, stop, |url| {
+            delivery::advertise(url, None, &[])
+        })?;
+        require(second == result)?;
+    }
+    Ok(result)
 }
 
 pub(crate) fn inspect_candidate(
@@ -211,7 +219,7 @@ pub(crate) fn inspect_candidate(
     require(full_ref(&target))?;
     let validate = || {
         require(!stop.load(Ordering::Acquire))?;
-        let (dir, sha) = head(work, repo, branch, &req["head"])?;
+        let (dir, sha) = candidate::checkout_head(work, repo, branch, req)?;
         git(&dir, &["check-ref-format", &target])?;
         let url = literal_remote(&dir, "origin")?;
         require(crate::protocol::repository::valid_url(&url))?;
@@ -236,15 +244,26 @@ pub(crate) fn inspect_candidate(
             .is_empty(),
         )?;
         require(commit(&dir, "HEAD")? == sha && !stop.load(Ordering::Acquire))?;
-        Ok::<_, io::Error>((url, endpoint))
+        Ok::<_, io::Error>((url, endpoint, dir))
     };
-    let (url, endpoint) = validate()?;
+    let (url, endpoint, dir) = validate()?;
     let raw = observe(&url)?;
     let tip = candidate_ref(&raw, &target)?;
-    require(validate()? == (url, endpoint.clone()))?;
-    Ok(
-        json!({"op":"candidate","head":req["head"],"endpointId":endpoint,"remoteSha":tip,"empty":raw.is_empty()}),
-    )
+    let mut result = json!({"op":"candidate","head":req["head"],"endpointId":endpoint,"remoteSha":tip,"empty":raw.is_empty()});
+    if req.get("approval").is_some() || req["joint"] == true {
+        require(!stop.load(Ordering::Acquire))?;
+        candidate::evidence(
+            work,
+            repo,
+            req,
+            &dir,
+            &url,
+            tip.as_deref().ok_or(io::ErrorKind::InvalidData)?,
+            &mut result,
+        )?;
+    }
+    require(validate()? == (url, endpoint, dir))?;
+    Ok(result)
 }
 
 #[test]

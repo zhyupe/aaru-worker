@@ -55,6 +55,42 @@ pub(super) fn advertise(url: &str, mode: Option<&str>, refs: &[&str]) -> io::Res
     // The one-use alias pins this exact URL against shorter insteadOf rewrites.
     let dir = tempfile::tempdir()?;
     let cwd = canonical(dir.path())?;
+    remote(&cwd, url, None, mode, refs)
+}
+
+// Fetch a single advertised object into a fresh repository. Never write
+// FETCH_HEAD, objects or tracking refs in the task checkout.
+pub(super) fn isolated_graph(url: &str, tip: &str, store: &Path) -> io::Result<tempfile::TempDir> {
+    let tmp = tempfile::tempdir()?;
+    let dir = canonical(tmp.path())?;
+    let format = match tip.len() {
+        40 => "sha1",
+        64 => "sha256",
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    };
+    git(
+        &dir,
+        &["init", "--template=", &format!("--object-format={format}")],
+    )?;
+    remote(&dir, url, Some(tip), None, &[])?;
+    let objects = canonical(&store.join("objects"))?;
+    require(same(&objects, &store.join("objects")))?;
+    let name = objects.to_str().ok_or(io::ErrorKind::InvalidData)?;
+    require(!name.contains(['\r', '\n']))?;
+    fs::write(
+        dir.join(".git/objects/info/alternates"),
+        format!("{name}\n"),
+    )?;
+    Ok(tmp)
+}
+
+fn remote(
+    cwd: &Path,
+    url: &str,
+    tip: Option<&str>,
+    mode: Option<&str>,
+    refs: &[&str],
+) -> io::Result<String> {
     let name = format!("aaru-delivery-{}", uuid::Uuid::new_v4());
     let config = format!("remote.{name}.url={name}:");
     let pin = format!("url.{url}.insteadOf={name}:");
@@ -78,11 +114,26 @@ pub(super) fn advertise(url: &str, mode: Option<&str>, refs: &[&str]) -> io::Res
     {
         args.extend(["-c", "protocol.file.allow=always"]);
     }
+    if let Some(tip) = tip {
+        args.extend([
+            "-c",
+            "fetch.fsckObjects=true",
+            "fetch",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--no-write-fetch-head",
+            "--no-auto-maintenance",
+            "--",
+            &name,
+            tip,
+        ]);
+        return git(cwd, &args);
+    }
     args.push("ls-remote");
     args.extend(mode);
     args.extend(["--", &name]);
     args.extend_from_slice(refs);
-    git(&cwd, &args)
+    git(cwd, &args)
 }
 
 fn parse(raw: &str, target: &str) -> io::Result<Value> {

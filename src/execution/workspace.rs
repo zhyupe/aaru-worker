@@ -333,8 +333,66 @@ fn resource(plan: &Value, work: &Path, options: &Value) -> io::Result<Value> {
     Ok(json!({"sourceDir":source,"baseSha":base_sha,"sha":sha,"path":path,"ownership":owner}))
 }
 
+// Linked worktrees have distinct indexes but share refs, packed-refs and
+// registration records. Use the resolved common directory, never a repo slug.
+fn metadata(store: &Path, branch: &str) -> io::Result<Vec<PathBuf>> {
+    require(
+        !branch.starts_with('/')
+            && !branch.contains(['\\', ':'])
+            && branch.split('/').all(|p| !matches!(p, "" | "." | "..")),
+    )?;
+    Ok(vec![
+        store.join("worktrees"),
+        store.join("packed-refs"),
+        store.join("refs/heads").join(branch),
+        store.join("logs/refs/heads").join(branch),
+    ])
+}
+
 impl Config {
-    fn targets(&self, work: &Path, input: &Value) -> io::Result<Vec<PathBuf>> {
+    fn inspection_targets(&self, work: &Path, input: &Value) -> io::Result<Vec<PathBuf>> {
+        let plan = &input["plan"];
+        require(self.current() && self.directory(plan).as_deref() == Some(work))?;
+        let branch = plan["branch"].as_str().ok_or(io::ErrorKind::InvalidInput)?;
+        let mut paths = Vec::new();
+        for repo in plan["repos"]
+            .as_array()
+            .ok_or(io::ErrorKind::InvalidInput)?
+        {
+            let source = Path::new(
+                repo["sourceDir"]
+                    .as_str()
+                    .ok_or(io::ErrorKind::InvalidInput)?,
+            );
+            require(
+                same(&canonical(source)?, source)
+                    && self
+                        .policy
+                        .allowed_roots
+                        .iter()
+                        .any(|r| contains(Path::new(r), source)),
+            )?;
+            let store = common(source)?;
+            let dir = work.join("repos").join(
+                repo["repoSlug"]
+                    .as_str()
+                    .ok_or(io::ErrorKind::InvalidInput)?,
+            );
+            paths.extend(metadata(&store, branch)?);
+            paths.push(dir);
+        }
+        if input["command"].get("additionalBase").is_some() {
+            paths.push(
+                work.join("additional").join(
+                    input["command"]["repo"]
+                        .as_str()
+                        .ok_or(io::ErrorKind::InvalidInput)?,
+                ),
+            );
+        }
+        Ok(paths)
+    }
+    pub(super) fn targets(&self, work: &Path, input: &Value) -> io::Result<Vec<PathBuf>> {
         let plan = &input["plan"];
         require(self.current() && self.directory(plan).as_deref() == Some(work))?;
         let mut paths = Vec::new();
@@ -372,17 +430,8 @@ impl Config {
             }
             let target = work.join("repos").join(slug);
             let branch = plan["branch"].as_str().ok_or(io::ErrorKind::InvalidInput)?;
-            require(
-                !branch.starts_with('/')
-                    && !branch.contains(['\\', ':'])
-                    && branch
-                        .split('/')
-                        .all(|part| !matches!(part, "" | "." | "..")),
-            )?;
-            paths.push(git_dir.join("refs/heads").join(branch));
-            if !target.try_exists()? {
-                paths.push(git_dir.join("worktrees"));
-            } else {
+            paths.extend(metadata(&git_dir, branch)?);
+            if target.try_exists()? {
                 require(same(&canonical(&target)?, &target))?;
             }
             paths.push(target);
@@ -428,7 +477,10 @@ fn execute_resource(
     let plan = &input["plan"];
     let mut pins = cfg.pin_work(work, plan)?;
     if input["type"] == "task.git"
-        && input["command"]["op"] == "advertisement"
+        && matches!(
+            input["command"]["op"].as_str(),
+            Some("advertisement" | "candidate")
+        )
         && input["command"].get("additionalBase").is_some()
     {
         let slug = input["command"]["repo"]
@@ -455,7 +507,11 @@ fn execute_resource(
             },
         );
     }
-    let result = review::check(plan, work, &input["command"], stop)?;
+    let result = cfg.coordinator()?.inspect(
+        stop,
+        || cfg.inspection_targets(work, input),
+        || review::check(plan, work, &input["command"], stop),
+    )?;
     require(!stop.load(Ordering::Acquire) && cfg.current())?;
     Ok(json!({"type":"task.git_result","id":id,"result":result}))
 }
@@ -472,7 +528,10 @@ impl Executor {
         if plan["kind"] == "triage"
             || (repos.is_empty()
                 && !(input["type"] == "task.git"
-                    && input["command"]["op"] == "advertisement"
+                    && matches!(
+                        input["command"]["op"].as_str(),
+                        Some("advertisement" | "candidate")
+                    )
                     && input["command"].get("additionalBase").is_some()))
             || (input["type"] == "task.prepare" && repos.len() != 1)
         {

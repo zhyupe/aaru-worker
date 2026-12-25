@@ -61,8 +61,26 @@ impl Stage {
             private,
         })
     }
+    pub fn grant_tree(&mut self, path: &Path) -> io::Result<()> {
+        if !path.starts_with("repos")
+            || path.components().count() < 2
+            || !path.components().all(|c|matches!(c,std::path::Component::Normal(name) if !name.eq_ignore_ascii_case(".git")))
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.view.grant_tree(path)
+    }
     pub fn grant_file(&mut self, path: &Path) -> io::Result<()> {
         self.view.grant_file(path)
+    }
+    pub(crate) fn history_home(&self) -> io::Result<PathBuf> {
+        let home = self.root.join("temp");
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(&home)?;
+        }
+        Ok(home)
     }
     pub fn input(&self) -> PathBuf {
         self.root.join("input")
@@ -156,14 +174,90 @@ pub fn child() -> io::Result<()> {
 // Only a pinned executable in an isolated, empty view receives this fixed
 // argument. Never supply a prompt or grant access to the task or account.
 pub(crate) fn version(parent: &Path, binary: &Path, deadline: Instant) -> io::Result<String> {
+    query(
+        parent,
+        binary,
+        deadline,
+        None,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+}
+
+pub(crate) fn query(
+    parent: &Path,
+    binary: &Path,
+    deadline: Instant,
+    models: Option<&str>,
+    stop: &std::sync::atomic::AtomicBool,
+) -> io::Result<String> {
     let stage = Stage::new(parent, binary, false)?;
-    let mut run = stage.launch(&["--version".to_owned()])?;
+    let (args, frames) = match models {
+        None => (vec!["--version".to_owned()], vec![]),
+        Some("omp-usage") => (
+            vec![
+                "usage".into(),
+                "--json".into(),
+                "--redact".into(),
+                "--no-extensions".into(),
+            ],
+            vec![],
+        ),
+        Some("antigravity-help") => (vec!["--help".into()], vec![]),
+        Some("antigravity-usage") => {
+            let help = query(parent, binary, deadline, Some("antigravity-help"), stop)?;
+            require(help.lines().any(|s| {
+                s.starts_with(char::is_whitespace) && s.split_whitespace().next() == Some("usage")
+            }))?;
+            (vec!["usage".into(), "--json".into()], vec![])
+        }
+        Some("omp") => (
+            vec!["--mode".into(), "rpc".into(), "--no-session".into()],
+            vec![json!({"id":"get_available_models","type":"get_available_models"})],
+        ),
+        Some("qoder" | "qoder-usage") => (
+            vec!["--sdk".into()],
+            vec![
+                json!({"type":"control_request","request_id":"initialize:1","request":{"type":"daemon.initialize","daemon_protocol_version":2,"sdk_version":"1.0.62","capabilities":["multi_session_v2"],"auth":{"type":"qodercli"}}}),
+                json!({"type":"control_request","request_id":"get_models:2","request":{"type":"daemon.get_models","fetchStrategy":"live"}}),
+                json!({"type":"control_request","request_id":"shutdown:3","request":{"type":"daemon.shutdown"}}),
+            ],
+        ),
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    };
+    let mut run = stage.launch(&args)?;
     let result = (|| {
+        if models.is_some() {
+            let mut frames = frames;
+            if models == Some("qoder-usage") {
+                frames.insert(2,json!({"type":"control_request","request_id":"get_usage_info:3","request":{"type":"daemon.get_usage_info"}}));
+                frames[3]["request_id"] = json!("shutdown:4");
+            }
+            let payload = frames
+                .into_iter()
+                .map(|f| format!("{f}\n"))
+                .collect::<String>();
+            if !payload.is_empty() {
+                run.channel
+                    .push(0, Some(&STANDARD.encode(payload)), Instant::now())
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            }
+            run.channel
+                .push(
+                    if matches!(models, Some("qoder" | "qoder-usage" | "omp")) {
+                        1
+                    } else {
+                        0
+                    },
+                    None,
+                    Instant::now(),
+                )
+                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        }
         let mut output = Vec::new();
         let mut total = 0;
         loop {
             let now = Instant::now();
-            if now >= deadline {
+            if now >= deadline || stop.load(std::sync::atomic::Ordering::Acquire) {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             match run
@@ -176,7 +270,14 @@ pub(crate) fn version(parent: &Path, binary: &Path, deadline: Instant) -> io::Re
                         .decode(data)
                         .map_err(|_| io::ErrorKind::InvalidData)?;
                     total += bytes.len();
-                    require(total <= 16 * 1024)?;
+                    require(
+                        total
+                            <= if models.is_some() {
+                                512 * 1024
+                            } else {
+                                16 * 1024
+                            },
+                    )?;
                     if stream == Stream::Stdout {
                         output.extend(bytes);
                     }
@@ -195,10 +296,14 @@ pub(crate) fn version(parent: &Path, binary: &Path, deadline: Instant) -> io::Re
                     thread::sleep(Duration::from_millis(5));
                 }
                 None => thread::sleep(Duration::from_millis(5)),
+                Some(Event::Ack(_)) if models.is_some() => {}
                 Some(Event::Ack(_)) => return Err(io::ErrorKind::InvalidData.into()),
             }
         }
         let text = std::str::from_utf8(&output).map_err(|_| io::ErrorKind::InvalidData)?;
+        if models.is_some() {
+            return Ok(text.to_owned());
+        }
         let line = text
             .lines()
             .map(str::trim)

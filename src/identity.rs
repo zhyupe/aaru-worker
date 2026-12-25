@@ -295,6 +295,21 @@ impl Entry {
     }
 }
 
+pub(crate) fn read_transcript(path: &Path, limit: u64) -> io::Result<String> {
+    let dir = Directory::open(
+        path.parent().ok_or(io::ErrorKind::InvalidInput)?.to_owned(),
+        false,
+    )?;
+    let file = CheckedPath::inspect(
+        dir,
+        path.file_name()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .to_owned(),
+        false,
+    )?;
+    file.read(limit)
+}
+
 #[cfg(windows)]
 pub(crate) fn single_executable(path: &Path) -> bool {
     File::open(path)

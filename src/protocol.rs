@@ -107,6 +107,8 @@ enum Reply<'a> {
         endpoint: Option<bool>,
         #[serde(rename = "gitAdvertisement", skip_serializing_if = "Option::is_none")]
         advertisement: Option<bool>,
+        #[serde(rename = "baseSets", skip_serializing_if = "Option::is_none")]
+        base_sets: Option<bool>,
         #[serde(rename = "ownerPolicy", skip_serializing_if = "Option::is_none")]
         owner: Option<&'a crate::identity::Policy>,
     },
@@ -267,7 +269,9 @@ pub fn respond(
             executor.git_advertisement = workspace == Some(true)
                 && probe["gitAdvertisement"] == true
                 && config.is_some_and(|cfg| cfg.node_id != "stdio");
+            executor.base_sets = executor.git_advertisement && probe["baseSets"] == true;
             let mut reply = Reply::Probe {
+                base_sets: executor.base_sets.then_some(true),
                 advertisement: executor.git_advertisement.then_some(true),
                 endpoint: executor.endpoint_inspection.then_some(true),
                 evidence: executor.reports.negotiate(config, &probe)?,
@@ -289,6 +293,10 @@ pub fn respond(
                         probe["turnRecoveryVersions"] == serde_json::json!([1]),
                         probe["localQoderVersions"] == serde_json::json!([1]),
                         probe["localProbeVersions"] == serde_json::json!([1]),
+                        probe["editSetVersions"] == serde_json::json!([1]),
+                        probe["localPtyVersions"] == serde_json::json!([1]),
+                        probe["nativeHistoryVersions"] == serde_json::json!([1]),
+                        probe["modelProbeVersions"] == serde_json::json!([1]),
                     ),
                     local,
                 )?;
@@ -410,6 +418,10 @@ pub fn respond(
                 (400, "INVALID_WORKER_TASK")
             } else if config.is_none_or(|cfg| cfg.directory(&request["plan"]).is_none()) {
                 (403, "WORKER_SCOPE_FORBIDDEN")
+            } else if request["turn"].get("localCommand").is_some()
+                && (!executor.local_pty || !config.is_some_and(|c| c.node_id == "stdio"))
+            {
+                (403, "RUNNER_NOT_AUTHORIZED")
             } else if config.is_none_or(|cfg| !cfg.authorize_start(&mut request)) {
                 (
                     403,
@@ -422,6 +434,10 @@ pub fn respond(
             } else {
                 #[cfg(any(windows, target_os = "linux"))]
                 if executor.read_pipes
+                    && (request.get("history").is_none()
+                        || (executor.native_history
+                            && request["mode"] == "pipe"
+                            && request["plan"]["kind"] != "triage"))
                     && (request["turn"]["adapterKind"] != "qoder"
                         || (executor.qoder_pipe
                             && config.is_some_and(|c| c.node_id == "stdio")
@@ -433,7 +449,12 @@ pub fn respond(
                         Some("readonly") => request.get("edit").is_none(),
                         Some("write") => {
                             executor.file_edits
-                                && request["edit"].is_object()
+                                && (request["edit"].is_object()
+                                    || (executor.edit_sets
+                                        && (request["mode"] == "pipe"
+                                            || (executor.local_pty
+                                                && request["turn"]["localCommand"].is_string()))
+                                        && request["edit"].is_array()))
                                 && request["inputs"].is_array()
                                 && request["plan"]["kind"] != "triage"
                                 && tool.as_ref().is_ok_and(Option::is_none)
@@ -503,6 +524,27 @@ pub fn respond(
                 return Err(PARSE_ERROR);
             }
             let req = parse()?;
+            if req["adapterKind"] == "pty" {
+                let path = config
+                    .filter(|c| executor.local_pty && c.node_id == "stdio")
+                    .and_then(|cfg| cfg.local_terminal(&req, req["command"].as_str()?));
+                return encode(Reply::Adapter {
+                    id,
+                    available: path.is_some(),
+                    path,
+                    detail: None,
+                });
+            }
+            if req.get("models").is_some()
+                && (!executor.model_probe || !config.is_some_and(|c| c.node_id == "stdio"))
+            {
+                return encode(Reply::Adapter {
+                    id,
+                    available: false,
+                    path: None,
+                    detail: None,
+                });
+            }
             let qoder = req["adapterKind"] == "qoder";
             let path = config
                 .filter(|c| !qoder || (executor.qoder_pipe && c.node_id == "stdio"))
@@ -541,6 +583,7 @@ pub fn respond(
                     && (kind == "task.prepare"
                         || (kind == "task.git"
                             && executor.git_advertisement
+                            && (executor.base_sets || parse()?["command"]["joint"] != true)
                             && matches!(
                                 parse()?["command"]["op"].as_str(),
                                 Some("advertisement" | "candidate")

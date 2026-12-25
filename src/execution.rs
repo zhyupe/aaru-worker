@@ -152,6 +152,7 @@ pub struct Executor {
     pub reports: reports::Reports,
     pub discovery_offered: bool,
     pub git_advertisement: bool,
+    pub base_sets: bool,
     pub endpoint_inspection: bool,
     pub execution_v2: bool,
     pub read_pipes: bool,
@@ -161,7 +162,11 @@ pub struct Executor {
     pub local_probe: bool,
     pub turn_recovery: bool,
     pub file_edits: bool,
+    pub edit_sets: bool,
     pub pty: bool,
+    pub model_probe: bool,
+    pub local_pty: bool,
+    pub native_history: bool,
     pub codex_tools: Option<RunnerProof>,
     #[cfg(any(windows, target_os = "linux"))]
     pub tools: Option<aaru_worker::bindings::Bindings>,
@@ -184,6 +189,7 @@ impl Executor {
             managed: false,
             discovery_offered: false,
             git_advertisement: false,
+            base_sets: false,
             endpoint_inspection: false,
             execution_v2: false,
             read_pipes: false,
@@ -193,7 +199,11 @@ impl Executor {
             local_probe: false,
             turn_recovery: false,
             file_edits: false,
+            edit_sets: false,
             pty: false,
+            model_probe: false,
+            local_pty: false,
+            native_history: false,
             codex_tools: None,
             #[cfg(any(windows, target_os = "linux"))]
             tools: None,
@@ -213,14 +223,14 @@ impl Executor {
         views: bool,
         edits: bool,
         pty: bool,
-        extensions: (bool, bool, bool, bool),
+        extensions: (bool, bool, bool, bool, bool, bool, bool, bool),
         local: Option<Value>,
     ) -> Result<(), u16> {
         self.execution_v2 = false;
         let config = self.config.clone().ok_or(4008u16)?;
         let tx = self.tx.clone();
         self.pending_check=Some(thread::Builder::new().spawn(move||{
-            let (acp,recovery,qoder,probe)=extensions;
+            let (acp,recovery,qoder,probe,sets,local_pty,history,models)=extensions;
             let write_proof=(views&&edits).then(||crate::isolation::probe_view(&config.records,true).ok()).flatten();
             let verified=write_proof.is_some();
             let mut proof=write_proof.map(Ok).unwrap_or_else(||crate::isolation::probe(&config.records)).ok().filter(|_|config.current()).unwrap_or_else(||json!({
@@ -230,8 +240,10 @@ impl Executor {
             if proof["pipe"]==true&&let Ok(coordinator)=config.coordinator(){
                 if verified {proof["protectedWrites"]=json!(true);proof["fileEditVersion"]=json!(1);}
                 if verified && pty && crate::isolation::terminal::probe(&config.records).is_ok() && config.current(){proof["pty"]=json!(true);}
-                if recovery {proof["turnRecoveryVersion"]=json!(1);}
-                if probe && config.node_id=="stdio" {proof["localProbeVersion"]=json!(1);}
+                if local_pty && proof["pty"]==true && recovery && config.node_id=="stdio" {proof["localPtyVersion"]=json!(1);}
+                if recovery {proof["turnRecoveryVersion"]=json!(1);if history {proof["nativeHistoryVersion"]=json!(1);}}
+                if verified && sets && recovery && views {proof["editSetVersion"]=json!(1);}
+                if probe && config.node_id=="stdio" {proof["localProbeVersion"]=json!(1);if models {proof["modelProbeVersion"]=json!(1);}}
                 if views && recovery && qoder && config.node_id=="stdio" {proof["localQoderVersion"]=json!(1);}
                 if views && acp {proof["acpPipeVersion"]=json!(1);}
                 if views {proof["readViewVersion"]=json!(1);}
@@ -299,7 +311,12 @@ impl Executor {
                     .take()
                     .and_then(|check| check.join().ok().flatten());
                 let discovery = &result["inventory"]["discovery"]["codex"]["sessionTools"];
+                self.edit_sets =
+                    self.file_edits && self.turn_recovery && proof["editSetVersion"] == 1;
                 self.pty = self.file_edits && proof["pty"] == true;
+                self.native_history = self.turn_recovery && proof["nativeHistoryVersion"] == 1;
+                self.model_probe = self.local_probe && proof["modelProbeVersion"] == 1;
+                self.local_pty = self.pty && self.turn_recovery && proof["localPtyVersion"] == 1;
                 self.codex_tools = tools
                     .filter(|_| self.read_pipes && discovery["managedMcpStdio"] == "supported");
             } else {

@@ -68,8 +68,7 @@ impl Config {
             && self.node_id == "stdio"
             && req["type"] == "exec.start"
             && req["mode"] == "pipe"
-            && plan["kind"] != "triage"
-            && turn["writeMode"] == "readonly";
+            && plan["kind"] != "triage";
         if !acp
             && !qoder
             && !matches!(
@@ -104,6 +103,11 @@ impl Config {
             .env_remove("AARU_HOME")
             .env_remove("AARU_WORKER_POLICY");
         if qoder {
+            let tools = if readonly {
+                "Read,Glob,Grep"
+            } else {
+                "Read,Glob,Grep,Edit,Write"
+            };
             cmd.args([
                 "-p",
                 "-o",
@@ -112,9 +116,9 @@ impl Config {
                 ".",
                 "--include-partial-messages",
                 "--tools",
-                "Read,Glob,Grep",
+                tools,
                 "--allowed-tools",
-                "Read,Glob,Grep",
+                tools,
                 "--permission-mode",
                 "dont_ask",
                 "--strict-mcp-config",

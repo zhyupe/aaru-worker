@@ -26,7 +26,27 @@ impl Executor {
                         && config.runner(&req, &req["runnerExclusions"]).as_ref() == Some(&binary)
                 };
                 let mut reply = json!({"type":"probe.adapter.result","id":key,"available":false});
-                if current()
+                if req.get("models").is_some() {
+                    let usage =
+                        format!("{}-usage", req["adapterKind"].as_str().unwrap_or_default());
+                    if current()
+                        && let Ok(raw) = crate::isolation::query(
+                            &config.records,
+                            Path::new(&binary),
+                            std::time::Instant::now() + Duration::from_secs(8),
+                            if req["models"] == "usage" {
+                                Some(&usage)
+                            } else {
+                                req["adapterKind"].as_str()
+                            },
+                            &stop,
+                        )
+                        && current()
+                    {
+                        reply["available"] = json!(true);
+                        reply["output"] = json!(raw);
+                    }
+                } else if current()
                     && let Ok(version) = crate::isolation::version(
                         &config.records,
                         Path::new(&binary),
@@ -307,6 +327,39 @@ impl Config {
         blocked.extend([PathBuf::from("/tmp"), PathBuf::from("/var/tmp")]);
         Some(blocked)
     }
+    pub(crate) fn local_terminal(&self, req: &Value, command: &str) -> Option<String> {
+        if self.node_id != "stdio"
+            || self.policy.pinned_runners.is_some()
+            || self.policy.scope_mode.as_deref() != Some("agent_bound")
+            || self.policy.allowed_roots.is_empty()
+        {
+            return None;
+        }
+        let mut blocked = self.exclusions(&req["runnerExclusions"])?;
+        for repo in req["plan"]["repos"].as_array().into_iter().flatten() {
+            blocked.push(PathBuf::from(repo["sourceDir"].as_str()?));
+        }
+        let path = Path::new(command);
+        if path.is_absolute() {
+            return trusted(path, path.file_name()?.to_str()?, &blocked);
+        }
+        if command.is_empty()
+            || !command
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
+        {
+            return None;
+        }
+        let name = if cfg!(windows) && !command.to_ascii_lowercase().ends_with(".exe") {
+            format!("{command}.exe")
+        } else {
+            command.to_owned()
+        };
+        directories()
+            .iter()
+            .find_map(|d| trusted(&d.join(&name), &name, &blocked))
+    }
+
     pub(super) fn interactive(&self, path: &Path, req: &Value) -> Option<String> {
         let mut blocked = self.exclusions(&req["runnerExclusions"])?;
         for repo in req["plan"]["repos"].as_array()? {
