@@ -4,6 +4,7 @@ pub mod bindings;
 pub mod duplex;
 #[cfg(target_os = "linux")]
 pub mod linux_view;
+pub mod tool_channel;
 #[cfg(windows)]
 pub mod windows_view;
 

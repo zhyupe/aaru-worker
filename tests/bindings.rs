@@ -99,3 +99,111 @@ fn extension_gates_and_expiry() {
         Err(Error::Expired)
     );
 }
+use aaru_worker::{PrivateChannel, Request, recovery::Journal, tool_channel::Channel};
+use tokio::sync::mpsc;
+
+fn channel(writes: bool) -> (Channel, mpsc::Receiver<Vec<u8>>) {
+    let now = Instant::now();
+    let mut b = Bindings::negotiated(2, CAPS, 4096).unwrap();
+    let id = Uuid::new_v4();
+    let mut f = frame(id, Uuid::new_v4());
+    if writes {
+        f["tools"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"apply","access":"write"}));
+    }
+    b.bind(f.to_string().as_bytes(), now, |_| None).unwrap();
+    b.start(id, None, !writes, now).unwrap();
+    let (tx, rx) = mpsc::channel(16);
+    let journal = writes.then(|| {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        Journal::open(file.reopen().unwrap(), id).unwrap()
+    });
+    (
+        Channel::new(b.endpoint(id, "aaru").unwrap(), !writes, journal, tx),
+        rx,
+    )
+}
+async fn next(rx: &mut mpsc::Receiver<Vec<u8>>) -> Value {
+    let bytes = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+fn write() -> Request {
+    Request::Call {
+        name: "apply".into(),
+        arguments: serde_json::Map::new(),
+    }
+}
+fn response(req: &Value, result: Value) -> Value {
+    json!({"version":1,"type":"session.tools.result","requestId":req["requestId"],"binding":req["binding"],"result":result})
+}
+
+#[tokio::test]
+async fn lost_write_response_allows_only_the_original_status_query() {
+    let (ch, mut rx) = channel(true);
+    let call = Uuid::new_v4();
+    let send = |ch: Channel| tokio::spawn(async move { ch.request(call, write()).await });
+    let first = send(ch.clone());
+    let frame = next(&mut rx).await;
+    assert_eq!(frame["type"], "session.tools.call");
+    assert_ne!(frame["operationId"], frame["requestId"]);
+    let wrong = response(
+        &frame,
+        json!({"ok":true,"operationId":Uuid::new_v4().to_string()}),
+    );
+    assert!(!ch.receive(wrong.to_string().as_bytes()));
+    ch.cancel(call);
+    let cancel = next(&mut rx).await;
+    assert_eq!(cancel["targetRequestId"], frame["requestId"]);
+    let result = first.await.unwrap();
+    assert_eq!(result.state.as_deref(), Some("unknown"));
+    assert_eq!(
+        result.operation_id.as_deref(),
+        frame["operationId"].as_str()
+    );
+    let retry = send(ch.clone());
+    let status = next(&mut rx).await;
+    assert_eq!(status["type"], "session.tools.status");
+    assert_eq!(status["operationId"], frame["operationId"]);
+    assert_ne!(status["requestId"], frame["requestId"]);
+    let reply = response(
+        &status,
+        json!({"ok":true,"operationId":frame["operationId"],"state":"registered"}),
+    )
+    .to_string();
+    assert!(ch.receive(reply.as_bytes()));
+    assert!(!ch.receive(reply.as_bytes()));
+    assert!(retry.await.unwrap().ok);
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn cross_binding_replies_and_unlisted_tools_are_rejected() {
+    let (ch, mut rx) = channel(false);
+    assert!(!ch.request(Uuid::new_v4(), write()).await.ok);
+    assert!(rx.try_recv().is_err());
+    let task = tokio::spawn({
+        let ch = ch.clone();
+        async move { ch.request(Uuid::new_v4(), Request::List).await }
+    });
+    let list = next(&mut rx).await;
+    let result = response(
+        &list,
+        json!({"ok":true,"data":{"tools":[{"name":"apply"},{"name":"lookup"}]}}),
+    );
+    let mut wrong = result.clone();
+    wrong["binding"] = json!(Uuid::new_v4().to_string());
+    assert!(!ch.receive(wrong.to_string().as_bytes()));
+    assert!(ch.receive(result.to_string().as_bytes()));
+    assert_eq!(
+        task.await.unwrap().data.unwrap()["tools"],
+        json!([{"name":"lookup"}])
+    );
+    ch.close();
+    assert!(!ch.request(Uuid::new_v4(), Request::List).await.ok);
+    assert!(rx.try_recv().is_err());
+}
