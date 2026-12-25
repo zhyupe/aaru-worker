@@ -31,6 +31,8 @@ use tokio::sync::mpsc::{self, Receiver, Sender};
 pub struct Config {
     pub policy: Policy,
     pub records: PathBuf,
+    pub(crate) node_id: String,
+    pub(crate) coordinator: std::sync::OnceLock<io::Result<identity::Coordinator>>,
     pub(crate) file: Option<PathBuf>,
     pub(crate) home: Option<PathBuf>,
 }
@@ -94,6 +96,9 @@ impl Executor {
         }
     }
 
+    pub fn active(&self, id: &str) -> bool {
+        self.jobs.contains_key(id)
+    }
     pub fn cancel(&self, id: &str) {
         if let Some(job) = self.jobs.get(id) {
             job.cancel.store(true, Ordering::Release);

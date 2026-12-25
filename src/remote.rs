@@ -293,8 +293,7 @@ pub async fn run(options: Options) -> Result<(), &'static str> {
         let prepared = identity::prepare(&origin, policy.as_deref(), home.as_deref(), pairing)?;
         let config = (policy.is_some() || home.is_some())
             .then(|| identity::execution(policy.as_deref(), home.as_deref(), &origin))
-            .transpose()?
-            .map(std::sync::Arc::new);
+            .transpose()?;
         Ok::<_, &'static str>((origin, prepared, config))
     });
     let (origin, prepared, config) = tokio::select! {
@@ -319,6 +318,10 @@ pub async fn run(options: Options) -> Result<(), &'static str> {
                 .map_err(|_| SAVE_FAILED)?
         }
     };
+    let config = config.map(|mut cfg| {
+        cfg.node_id = credentials.node_id.clone();
+        std::sync::Arc::new(cfg)
+    });
     let url = format!("{}/api/workers/ws", origin.replacen("http", "ws", 1));
     let initial = Duration::from_secs(1);
     let mut delay = initial;

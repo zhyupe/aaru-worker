@@ -19,7 +19,10 @@ fn valid(file: &str) -> bool {
 }
 
 impl Config {
-    pub(crate) fn transfer(&self, req: &Value) -> Option<Value> {
+    fn transfer(&self, req: &Value, cancel: &AtomicBool) -> Option<Value> {
+        if !self.current() || cancel.load(Ordering::Acquire) {
+            return None;
+        }
         let plan = &req["plan"];
         let dir = self.directory(plan)?;
         let file = req["file"].as_str()?;
@@ -83,18 +86,62 @@ impl Config {
             if upload && bytes.is_empty() {
                 return None;
             }
-            match identity::attachment(&path, Some(&bytes)) {
+            let key = uuid::Uuid::try_parse(id.as_str()?).ok()?;
+            let root = self.records.parent()?.join("node-coordinator");
+            let coordinator = self
+                .coordinator
+                .get_or_init(|| identity::Coordinator::open(root));
+            use sha2::{Digest, Sha256};
+            let scope = format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&(&self.node_id, &self.records, req)).ok()?)
+            );
+            let outcome = coordinator
+                .as_ref()
+                .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))
+                .and_then(|service| {
+                    service.publish(key, scope, &path, &bytes, cancel, || {
+                        self.current() && self.directory(plan).as_ref() == Some(&dir)
+                    })
+                });
+            match outcome {
                 Ok(_) => {
                     Some(json!({"type":if upload{"task.uploaded"}else{"handoff.written"},"id":id}))
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Some(
                     json!({"type":"task.error","id":id,"status":409,"code":"HANDOFF_CONFLICT","message":"File already exists with different content"}),
                 ),
-                Err(_) => None,
+                Err(e) if e.kind() == io::ErrorKind::InvalidInput => Some(
+                    json!({"type":"task.error","id":id,"status":409,"code":"IDEMPOTENCY_CONFLICT","message":"Operation identity mismatch"}),
+                ),
+                Err(_) => Some(
+                    json!({"type":"task.error","id":id,"status":502,"code":"WORKER_TASK_FAILED","message":"Check original operation before retrying"}),
+                ),
             }
         }
     }
 }
+impl Executor {
+    pub(crate) fn transfer(&mut self, id: &str, input: Value) -> bool {
+        let Some(config) = self.config.clone() else {
+            return false;
+        };
+        if self.jobs.len() >= 8 || self.jobs.contains_key(id) {
+            return false;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let tx = self.tx.clone();
+        let key = id.to_owned();
+        let Ok(thread)=thread::Builder::new().spawn(move||{
+            let reply=config.transfer(&input,&stop).unwrap_or_else(||json!({"type":"task.error","id":key,"status":403,"code":"WORKER_SCOPE_FORBIDDEN","message":"Worker file access denied"}));
+            let _=tx.blocking_send(Event(reply.to_string().into_bytes(),Some(key)));
+        })else{return false};
+        self.jobs.insert(id.to_owned(), Job { cancel, thread });
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

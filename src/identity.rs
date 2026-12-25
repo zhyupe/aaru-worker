@@ -9,6 +9,8 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+mod coordinator;
+pub(crate) use coordinator::Coordinator;
 mod leases;
 mod policy;
 pub(crate) use leases::Lease;
@@ -110,6 +112,8 @@ pub(crate) fn execution_in(
     Ok(crate::execution::Config {
         policy,
         records,
+        node_id: origin.to_owned(),
+        coordinator: Default::default(),
         file: file.map(Path::to_owned),
         home: home.map(Path::to_owned),
     })

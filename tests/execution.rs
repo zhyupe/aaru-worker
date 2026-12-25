@@ -139,6 +139,28 @@ if args.iter().any(|a| a=="rpc") {
             .filter(|e| e.path().extension().is_some_and(|ext| ext == "pid"))
             .count()
     };
+    let mut upload = json!({"type":"task.upload","plan":run["plan"],"id":uuid(),"file":"scratch/uploads/file","data":"b25l"});
+    send(&mut worker, &upload);
+    let written = read(&mut worker);
+    assert_eq!(written["type"], "task.uploaded", "{written}");
+    let file = work.join("scratch/uploads/file");
+    assert_eq!(fs::read(&file).unwrap(), b"one");
+    let mut other = launch(root);
+    let mut competing = upload.clone();
+    competing["id"] = json!(uuid());
+    send(&mut other, &competing);
+    assert_eq!(read(&mut other)["status"], 502);
+    drop(other.stdin.take());
+    other.wait().unwrap();
+    drop(worker.stdin.take());
+    worker.wait().unwrap();
+    let mut worker = launch(root);
+    send(&mut worker, &upload);
+    assert_eq!(read(&mut worker), written);
+    upload["data"] = json!("dHdv");
+    send(&mut worker, &upload);
+    assert_eq!(read(&mut worker)["code"], "IDEMPOTENCY_CONFLICT");
+    assert_eq!(fs::read(&file).unwrap(), b"one");
     let mut rpc = run.clone();
     rpc["turn"] =
         json!({"adapterKind":"omp","writeMode":"readonly","vendorSessionId":uuid(),"speed":"fast"});

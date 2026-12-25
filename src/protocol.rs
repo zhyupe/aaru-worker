@@ -227,6 +227,9 @@ pub fn respond(
         .filter(|s| requests::uuid(s))
         .ok_or(INVALID_MESSAGE)?;
     let id = id.as_ref();
+    if kind != "session.cancel" && executor.active(id) {
+        return Err(PARSE_ERROR);
+    }
     let reply = match kind.as_ref() {
         "session.cancel" => {
             request(value, []).ok_or(PARSE_ERROR)?;
@@ -342,18 +345,14 @@ pub fn respond(
                     && config.is_some() =>
             {
                 let input = parse()?;
-                if let Some(reply) = config.and_then(|c| c.transfer(&input)) {
-                    let bytes = serde_json::to_vec(&reply).map_err(|_| PARSE_ERROR)?;
-                    if bytes.len() > MAX_FRAME {
-                        return Err(INVALID_MESSAGE);
-                    }
-                    return Ok(Some(bytes));
+                if executor.transfer(id, input) {
+                    return Ok(None);
                 }
                 Reply::TaskError {
                     id,
-                    status: 403,
-                    code: "WORKER_SCOPE_FORBIDDEN",
-                    message: "Worker file access denied",
+                    status: 429,
+                    code: "WORKER_BUSY",
+                    message: "Worker file queue is busy",
                 }
             }
             Refusal::Forbidden => Reply::TaskError {
