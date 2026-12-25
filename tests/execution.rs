@@ -129,6 +129,29 @@ if args.iter().any(|a| a=="rpc") {
     );
     let quota = read(&mut worker);
     assert_eq!(quota["limits"][0]["remainingPercent"], 25., "{quota}");
+    // An archive request may touch exactly the named task and listed histories.
+    let archived = root.join("work/tasks/archived");
+    fs::create_dir_all(archived.join("logs")).unwrap();
+    fs::write(archived.join("logs/result"), "old").unwrap();
+    let sid = uuid();
+    let mut cleanup = json!({"type":"task.cleanup","id":uuid(),"scope":{"projectId":"p","taskId":"archived","profileId":"a"},
+      "plan":{"kind":"workspace","taskId":"archived","workspaceDir":archived,"logicalBranch":"task/archived","sessionIds":[sid]},
+      "history":[]});
+    send(&mut worker, &cleanup);
+    assert_eq!(read(&mut worker)["status"], 400);
+    assert!(archived.join("logs/result").is_file());
+    cleanup["history"] = json!([{"sessionId":sid,"profileId":"a"}]);
+    cleanup["id"] = json!(uuid());
+    send(&mut worker, &cleanup);
+    let result = read(&mut worker);
+    assert_eq!(result["type"], "task.cleaned", "{result}");
+    assert!(!archived.exists());
+    fs::create_dir_all(archived.join("logs")).unwrap();
+    fs::write(archived.join("logs/new"), "keep").unwrap();
+    send(&mut worker, &cleanup);
+    assert_eq!(read(&mut worker), result);
+    assert!(archived.join("logs/new").is_file());
+    assert!(work.exists());
     let mut run = json!({"type":"session.run","id":uuid(),"sessionId":uuid(),
         "plan":{"scope":{"projectId":"p","taskId":"t","profileId":"a"},"workspaceDir":work,"repos":[],"branch":"test"},
         "turn":{"writeMode":"write","adapterKind":"codex","command":bin,"vendorSessionId":uuid()},"prompt":"wait"});

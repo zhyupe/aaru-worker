@@ -90,6 +90,31 @@ impl Coordinator {
     pub(crate) fn domain(&self) -> &str {
         &self.domain
     }
+    // Pins protect removal only. Ordinary readers and writers share these locks;
+    // content publication still uses the separate conflict queue.
+    pub(crate) fn pin(&self, path: &Path, remove: bool) -> io::Result<File> {
+        require(path.is_absolute())?;
+        let mut key = path.to_str().ok_or(io::ErrorKind::InvalidInput)?.to_owned();
+        if cfg!(windows) {
+            key = key.replace('/', "\\").to_lowercase();
+        }
+        let name = format!("{:x}.use", Sha256::digest(key.as_bytes()));
+        let directory = Directory::open(self.root.clone(), false)?;
+        match directory.create(OsStr::new(&name)) {
+            Ok(_) => (),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e),
+        }
+        let path = CheckedPath::inspect(directory, name.into(), true)?;
+        let file = path.open()?;
+        if remove {
+            file.try_lock()?
+        } else {
+            file.try_lock_shared()?
+        }
+        path.verify()?;
+        Ok(file)
+    }
     pub(crate) fn open(root: PathBuf) -> io::Result<Self> {
         let dir = Directory::open(root.clone(), true)?;
         match dir.create(OsStr::new("owner.lock")) {

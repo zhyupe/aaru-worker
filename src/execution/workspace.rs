@@ -1,4 +1,5 @@
 use super::*;
+mod cleanup;
 use crate::identity::{canonical, contains};
 use std::path::Path;
 
@@ -391,6 +392,7 @@ fn execute_resource(
     stop: &AtomicBool,
 ) -> io::Result<Value> {
     let plan = &input["plan"];
+    let _pins = cfg.pin_work(work, plan)?;
     let id = &input["id"];
     require(!stop.load(Ordering::Acquire) && cfg.current())?;
     if input["type"] == "task.prepare" {

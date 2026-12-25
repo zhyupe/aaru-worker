@@ -112,6 +112,7 @@ pub(crate) fn execution_in(
     Ok(crate::execution::Config {
         policy,
         records,
+        history: None,
         node_id: origin.to_owned(),
         coordinator: Default::default(),
         file: file.map(Path::to_owned),
@@ -120,6 +121,22 @@ pub(crate) fn execution_in(
 }
 
 impl crate::execution::Config {
+    pub(crate) fn discard_history(&self, key: &str) -> io::Result<()> {
+        require(key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))?;
+        let Some(root) = &self.history else {
+            return Ok(());
+        };
+        let dir = match Directory::open(root.clone(), false) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            other => other?,
+        };
+        let target = CheckedPath::inspect(dir, key.into(), true)?;
+        if let Some(id) = target.id {
+            target.verify()?;
+            target.directory.discard(&target.name, id)?;
+        }
+        Ok(())
+    }
     pub(crate) fn current(&self) -> bool {
         let Some(private) = self.records.parent() else {
             return false;

@@ -34,6 +34,7 @@ pub struct Config {
     pub policy: Policy,
     pub records: PathBuf,
     pub(crate) node_id: String,
+    pub(crate) history: Option<PathBuf>,
     pub(crate) coordinator: std::sync::OnceLock<io::Result<identity::Coordinator>>,
     pub(crate) file: Option<PathBuf>,
     pub(crate) home: Option<PathBuf>,
@@ -50,6 +51,17 @@ impl Config {
             .get_or_init(|| identity::Coordinator::open(root))
             .as_ref()
             .map_err(|_| io::ErrorKind::WouldBlock.into())
+    }
+    fn pin_work(&self, work: &std::path::Path, plan: &Value) -> io::Result<Vec<std::fs::File>> {
+        let owner = self.coordinator()?;
+        let mut pins = vec![owner.pin(work, false)?];
+        for repo in plan["repos"].as_array().into_iter().flatten() {
+            let slug = repo["repoSlug"]
+                .as_str()
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            pins.push(owner.pin(&work.join("repos").join(slug), false)?);
+        }
+        Ok(pins)
     }
     fn operation_scope(&self, request: &Value) -> io::Result<String> {
         use sha2::{Digest, Sha256};
@@ -225,6 +237,9 @@ impl Executor {
             return Err(403);
         }
         let (mut cmd, input, dir) = config.invocation(&request).ok_or(403u16)?;
+        let pins = config
+            .pin_work(&dir, &request["plan"])
+            .map_err(|_| 429u16)?;
         let root = identity::session_directory(&dir).map_err(|_| 403u16)?;
         let workspace = identity::workspace(&dir, &mut cmd).map_err(|_| 403u16)?;
         drop(root);
@@ -286,6 +301,7 @@ impl Executor {
                 })();
                 drop(session_dir);
                 drop(workspace);
+                drop(pins);
                 let _ = tx.blocking_send(wire.terminal(result));
             })
             .map_err(|_| 500u16)?;

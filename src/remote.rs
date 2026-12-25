@@ -320,6 +320,17 @@ pub async fn run(options: Options) -> Result<(), &'static str> {
     };
     let config = config.map(|mut cfg| {
         cfg.node_id = credentials.node_id.clone();
+        // Match the v1 history layout using only the current pairing. Never
+        // search sibling pairings or log their directory identifiers.
+        use sha2::{Digest, Sha256};
+        let pair = Sha256::new()
+            .chain_update(origin.replacen("http", "ws", 1).as_bytes())
+            .chain_update(credentials.credential.as_bytes())
+            .finalize();
+        cfg.history = cfg
+            .records
+            .parent()
+            .map(|root| root.join("history").join(format!("{pair:x}")));
         std::sync::Arc::new(cfg)
     });
     let url = format!("{}/api/workers/ws", origin.replacen("http", "ws", 1));

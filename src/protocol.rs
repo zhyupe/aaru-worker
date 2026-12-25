@@ -368,6 +368,17 @@ pub fn respond(
                     message: "Worker resource admission failed",
                 }
             }
+            Refusal::Forbidden if kind == "task.cleanup" && config.is_some() => {
+                let Err((status, code)) = executor.cleanup(id, parse()?) else {
+                    return Ok(None);
+                };
+                Reply::TaskError {
+                    id,
+                    status,
+                    code,
+                    message: "Worker cleanup admission failed",
+                }
+            }
             Refusal::Forbidden if kind == "session.run.v1" && executor.managed => {
                 let req = parse()?;
                 let binding = req["executionBinding"].clone();

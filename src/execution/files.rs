@@ -79,6 +79,7 @@ impl Config {
         }
         let path = dir.join(file);
         if read {
+            let _pins = self.pin_work(&dir, plan).ok()?;
             let data = identity::attachment(&path, None).ok()?;
             Some(json!({"type":"handoff.data","id":id,"data":STANDARD.encode(data)}))
         } else {
