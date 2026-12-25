@@ -83,7 +83,7 @@ impl Config {
             .env_remove("AARU_WORKER_POLICY");
         let prompt = req["prompt"].as_str()?;
         let speed = turn["speed"].as_str();
-        // Never resume a vendor thread. Workspace contents carry over between turns.
+        // Work turns always start from the current workspace. Triage IDs are checked before spawn.
         let input = if turn["adapterKind"] == "codex" {
             cmd.args([
                 "exec",
@@ -188,7 +188,14 @@ impl Config {
             cmd.args(["--model", model]);
         }
         if turn["adapterKind"] == "codex" {
-            cmd.arg("-C").arg(&dir).arg("-");
+            cmd.arg("-C").arg(&dir);
+            if plan["kind"] == "triage"
+                && self.history.is_some()
+                && let Some(id) = turn["vendorSessionId"].as_str()
+            {
+                cmd.args(["resume", id]);
+            }
+            cmd.arg("-");
         }
         Some((cmd, input, dir))
     }

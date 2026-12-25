@@ -32,6 +32,8 @@ use std::{
 };
 use tokio::sync::mpsc::{self, Receiver, Sender};
 
+pub(crate) const RESUME_DENIED: u16 = 1001;
+
 pub struct Config {
     pub policy: Policy,
     pub records: PathBuf,
@@ -94,6 +96,7 @@ pub struct Event(Vec<u8>, Option<String>);
 
 #[derive(Clone)]
 struct Wire {
+    history: Option<identity::TriageHistory>,
     id: String,
     binding: Option<Value>,
     spawned: bool,
@@ -293,6 +296,25 @@ impl Executor {
             return Err(403);
         }
         let (mut cmd, input, dir) = config.invocation(&request).ok_or(403u16)?;
+        let triage = request["plan"]["kind"] == "triage" && config.history.is_some();
+        let history = if triage {
+            let root = config.history.as_ref().ok_or(RESUME_DENIED)?;
+            let binding =
+                identity::TriageHistory::bind(root, &request).map_err(|_| RESUME_DENIED)?;
+            if let Some(vendor) = request["turn"]["vendorSessionId"].as_str() {
+                match request["turn"]["adapterKind"].as_str() {
+                    Some("omp") => cmd.args(["--session", vendor]),
+                    Some("claude") => cmd.args(["--resume", vendor]),
+                    Some("codex") => &mut cmd,
+                    _ => return Err(RESUME_DENIED),
+                };
+                None
+            } else {
+                Some(binding)
+            }
+        } else {
+            None
+        };
         let pins = config
             .pin_work(&dir, &request["plan"])
             .map_err(|_| 429u16)?;
@@ -325,11 +347,12 @@ impl Executor {
         }
         let omp = request["turn"]["adapterKind"] == "omp";
         let session_dir = if omp {
-            let path = dir
-                .join("logs")
-                .join("omp-sessions")
-                .join(session)
-                .join(uuid::Uuid::new_v4().to_string());
+            let base = dir.join("logs").join("omp-sessions");
+            let path = if triage {
+                base
+            } else {
+                base.join(session).join(uuid::Uuid::new_v4().to_string())
+            };
             let guard = identity::session_directory(&path).map_err(|_| 403u16)?;
             cmd.arg("--session-dir")
                 .arg(&path)
@@ -342,6 +365,7 @@ impl Executor {
         let stop = cancel.clone();
         let tx = self.tx.clone();
         let mut wire = Wire {
+            history,
             id: id.to_owned(),
             binding: request.get("executionBinding").cloned(),
             spawned: false,
@@ -522,6 +546,7 @@ fn lines(
 ) -> io::Result<()> {
     let mut v2 = false;
     let mut reader = BufReader::new(stdout);
+    let mut history = wire.history.as_ref();
     let mut total = 0usize;
     loop {
         let mut data = Vec::new();
@@ -544,6 +569,11 @@ fn lines(
             return Err(io::ErrorKind::FileTooLarge.into());
         }
         let line = String::from_utf8(data).map_err(|_| io::ErrorKind::InvalidData)?;
+        if let Some(record) = history
+            && record.observe(&line, v2)?
+        {
+            history = None;
+        }
         if rpc.is_some() && close_input(&line, &mut v2) {
             drop(rpc.take());
         }
@@ -726,6 +756,7 @@ mod output_tests {
     #[test]
     fn managed_output_follows_complete_input_and_never_acknowledges_a_short_write() {
         let wire = Wire {
+            history: None,
             id: "request".into(),
             binding: Some(json!({})),
             spawned: true,
@@ -751,6 +782,7 @@ mod output_tests {
     fn counts_utf8_bytes_and_crlf() {
         let (tx, mut rx) = mpsc::channel(16);
         let wire = Wire {
+            history: None,
             id: "id".into(),
             binding: None,
             spawned: true,

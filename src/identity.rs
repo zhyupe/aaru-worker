@@ -11,7 +11,9 @@ use uuid::Uuid;
 
 mod edit;
 mod reports;
+mod triage;
 pub(crate) use edit::Edit;
+pub(crate) use triage::TriageHistory;
 mod coordinator;
 pub(crate) use coordinator::Coordinator;
 mod leases;

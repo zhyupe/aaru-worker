@@ -497,10 +497,16 @@ pub fn respond(
                     return Ok(None);
                 };
                 let code = match status {
+                    crate::execution::RESUME_DENIED => "WORKER_RESUME_DENIED",
                     409 => "WORKER_TURN_ALREADY_RESERVED",
                     429 => "WORKER_ADMISSION_BUSY",
                     403 => "WORKER_SCOPE_FORBIDDEN",
                     _ => "WORKER_START_FAILED",
+                };
+                let status = if status == crate::execution::RESUME_DENIED {
+                    403
+                } else {
+                    status
                 };
                 return encode(
                     serde_json::json!({"type":"session.error.v1","id":id,"status":status,"code":code,"message":"Worker admission failed","notDispatched":status!=409,"executionBinding":binding}),
@@ -514,6 +520,12 @@ pub fn respond(
                         status: 429,
                         code: "WORKER_ADMISSION_BUSY",
                         message: "Worker busy",
+                    },
+                    Err(crate::execution::RESUME_DENIED) => Reply::TaskError {
+                        id,
+                        status: 403,
+                        code: "WORKER_RESUME_DENIED",
+                        message: "Unknown triage history",
                     },
                     Err(403) => Reply::TaskError {
                         id,
