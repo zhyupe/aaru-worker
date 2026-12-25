@@ -159,10 +159,22 @@ pub fn probe_view(parent: &Path, edit: bool) -> io::Result<Value> {
     ] {
         fs::write(stage.root.join(name), &marker)?;
     }
-    if edit {
-        fs::write(stage.input().join(".aaru-edit"), &marker)?;
+    let edits = if edit {
+        let host = tempfile::tempdir_in(parent)?;
+        let source = host.path().join("source");
+        let staged = stage.input().join(".aaru-edit");
+        fs::write(&source, &marker)?;
+        fs::write(&staged, &marker)?;
         stage.view.grant_file(Path::new(".aaru-edit"))?;
-    }
+        Some((
+            crate::identity::Edit::capture(&source, marker.as_bytes())?,
+            crate::identity::Edit::capture(&staged, marker.as_bytes())?,
+            source,
+            host,
+        ))
+    } else {
+        None
+    };
     let root = stage.root.clone();
     let mut running = stage.launch(&["--internal-view-check".into()])?;
     let mut received = Vec::new();
@@ -215,8 +227,11 @@ pub fn probe_view(parent: &Path, edit: bool) -> io::Result<Value> {
                 None => thread::sleep(Duration::from_millis(5)),
             }
         }
-        if edit {
-            require(fs::read(root.join("input/.aaru-edit"))? == b"updated")?;
+        if let Some((target, copy, source, _host)) = edits {
+            let data = copy.contents()?;
+            require(data == b"updated")?;
+            target.publish(&data, || Ok(()))?;
+            require(fs::read(source)? == data)?;
         }
         require(acks == [0, 1] && received == b"readydone")?;
         require(fs::read_to_string(root.join("input/.git/config"))? == marker)?;

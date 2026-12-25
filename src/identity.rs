@@ -9,6 +9,8 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+mod edit;
+pub(crate) use edit::Edit;
 mod coordinator;
 pub(crate) use coordinator::Coordinator;
 mod leases;
@@ -385,6 +387,14 @@ impl Transaction {
         &mut self,
         write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
     ) -> io::Result<()> {
+        self.publish_checked(write, |_| Ok(()), None)
+    }
+    fn publish_checked(
+        &mut self,
+        write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+        check: impl FnOnce(&CheckedPath) -> io::Result<()>,
+        permissions: Option<std::fs::Permissions>,
+    ) -> io::Result<()> {
         self.verify()?;
         {
             let mut writer = BufWriter::new(self.output.take().unwrap());
@@ -392,9 +402,20 @@ impl Transaction {
             writer.flush()?;
             writer.get_ref().sync_all()?;
             require(Some(Entry::opened(writer.get_ref())?.checked(true)?) == self.temporary_id)?;
+            if let Some(mode) = &permissions {
+                writer.get_ref().set_permissions(mode.clone())?;
+                writer.get_ref().sync_all()?;
+            }
         }
-        // Close the writer first. Recheck both names immediately before the atomic rename.
-        self.verify()?;
+        check(&self.target)?;
+        require(
+            inspect(
+                &self.target.directory,
+                &self.temporary,
+                permissions.is_none(),
+            )? == self.temporary_id,
+        )?;
+        self.target.verify()?;
         let replacing = self.previous.is_some();
         #[cfg(windows)]
         drop(self.previous.take());
