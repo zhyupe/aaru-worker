@@ -180,6 +180,7 @@ impl Executor {
                 if views {proof["readViewVersion"]=json!(1);}
                 proof["resourceCoordinator"]=json!("node-v1");
                 proof["coordinationDomain"]=json!(coordinator.domain());
+                config.check_codex_tools(&mut response["inventory"]);
             }
             response["executionVersion"]=json!(2);
             response["executionCapabilities"]=proof;

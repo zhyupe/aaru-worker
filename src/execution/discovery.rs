@@ -115,6 +115,39 @@ fn trusted(path: &Path, name: &str, blocked: &[PathBuf]) -> Option<String> {
 }
 
 impl Config {
+    // Only probe a pinned, authorized CLI on an opted-in isolated connection.
+    // A PATH lookup alone must never run code on a node heartbeat.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn check_codex_tools(&self, inventory: &mut Value) {
+        if inventory["capabilities"]["codex"] != "pinned"
+            || inventory["discovery"]["codex"]["sessionTools"]["managedMcpStdio"] != "unknown"
+            || !self.current()
+        {
+            return;
+        }
+        let turn = serde_json::json!({"adapterKind":"codex"});
+        let Some(path) = self.runner(&turn, &Value::Null) else {
+            return;
+        };
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return;
+        };
+        let result = rt.block_on(crate::isolation::tool::codex_catalog(Path::new(&path)));
+        rt.shutdown_background();
+        if self.current() && self.runner(&turn, &Value::Null).as_ref() == Some(&path) {
+            let row = &mut inventory["discovery"]["codex"];
+            match result {
+                Ok(()) => row["sessionTools"]["managedMcpStdio"] = Value::from("supported"),
+                Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                    row["sessionTools"]["managedMcpStdio"] = Value::from("unsupported")
+                }
+                Err(_) => {}
+            }
+        }
+    }
     /// Only agent-bound nodes without a pin table may resolve a runner by name.
     /// A missing entry in an explicit table is a denial, never a PATH lookup.
     pub fn runner(&self, turn: &Value, exclusions: &Value) -> Option<String> {

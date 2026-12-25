@@ -205,12 +205,23 @@ pub async fn codex_catalog(binary: &Path) -> io::Result<()> {
     let name = format!("probe_{}", Uuid::new_v4().simple());
     let (endpoint, config) = stage.codex_relay(&[&name])?;
     let args = [
-        "app-server".into(),
-        "-c".into(),
-        config,
-        "-c".into(),
-        "features.apps=false".into(),
-    ];
+        "app-server",
+        "-c",
+        "mcp_servers={}",
+        "-c",
+        &config,
+        "-c",
+        "features.apps=false",
+        "-c",
+        "features.plugins=false",
+        "-c",
+        "features.hooks=false",
+        "-c",
+        r#"sandbox_mode="read-only""#,
+        "-c",
+        r#"approval_policy="never""#,
+    ]
+    .map(str::to_owned);
     let mut running = stage.launch(&args)?;
     let result =
         tokio::time::timeout(Duration::from_secs(12), list(&mut running, endpoint, &name)).await;
@@ -227,11 +238,14 @@ async fn list(running: &mut Running, endpoint: Endpoint, name: &str) -> io::Resu
         .channel
         .push(0, Some(&STANDARD.encode(payload)), Instant::now())
         .map_err(|_| io::ErrorKind::BrokenPipe)?;
-    let stream = endpoint.accept(&running.child).await?;
-    let (read, write) = tokio::io::split(stream);
     let listed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let client = Client::new(Catalog(name.to_owned(), listed.clone()), Mode::Mcp, 65536);
-    let session = client.mcp(tokio::io::BufReader::new(read), write);
+    // Drain adapter output concurrently, including startup failures before connect.
+    let session = async {
+        let stream = endpoint.accept(&running.child).await?;
+        let (read, write) = tokio::io::split(stream);
+        client.mcp(tokio::io::BufReader::new(read), write).await
+    };
     tokio::pin!(session);
     let mut seen = vec![];
     loop {
@@ -262,10 +276,13 @@ async fn list(running: &mut Running, endpoint: Endpoint, name: &str) -> io::Resu
                     let line = seen.drain(..=end).collect::<Vec<_>>();
                     let value: Value = serde_json::from_slice(&line)?;
                     if value["id"] == 2 {
-                        return require(
-                            listed.load(std::sync::atomic::Ordering::Acquire)
-                                && matches_catalog(&value, name),
-                        );
+                        return if listed.load(std::sync::atomic::Ordering::Acquire)
+                            && matches_catalog(&value, name)
+                        {
+                            Ok(())
+                        } else {
+                            Err(io::ErrorKind::Unsupported.into())
+                        };
                     }
                 }
             }
