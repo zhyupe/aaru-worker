@@ -288,6 +288,7 @@ pub fn respond(
                         probe["acpPipeVersions"] == serde_json::json!([1]),
                         probe["turnRecoveryVersions"] == serde_json::json!([1]),
                         probe["localQoderVersions"] == serde_json::json!([1]),
+                        probe["localProbeVersions"] == serde_json::json!([1]),
                     ),
                     local,
                 )?;
@@ -506,8 +507,13 @@ pub fn respond(
             let path = config
                 .filter(|c| !qoder || (executor.qoder_pipe && c.node_id == "stdio"))
                 .and_then(|c| c.runner(&req, &req["runnerExclusions"]));
-            if qoder && let Some(binary) = path.clone() {
-                executor.qoder_version(id, req, binary)?;
+            let local_version = executor.local_probe
+                && config.is_some_and(|c| c.node_id == "stdio")
+                && req["ompQuota"] != true;
+            if (qoder || local_version)
+                && let Some(binary) = path.clone()
+            {
+                executor.local_version(id, req, binary)?;
                 return Ok(None);
             }
             if req["ompQuota"] == true

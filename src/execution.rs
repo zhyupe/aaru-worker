@@ -158,6 +158,7 @@ pub struct Executor {
     pub read_views: bool,
     pub acp_pipe: bool,
     pub qoder_pipe: bool,
+    pub local_probe: bool,
     pub turn_recovery: bool,
     pub file_edits: bool,
     pub pty: bool,
@@ -189,6 +190,7 @@ impl Executor {
             read_views: false,
             acp_pipe: false,
             qoder_pipe: false,
+            local_probe: false,
             turn_recovery: false,
             file_edits: false,
             pty: false,
@@ -211,14 +213,14 @@ impl Executor {
         views: bool,
         edits: bool,
         pty: bool,
-        extensions: (bool, bool, bool),
+        extensions: (bool, bool, bool, bool),
         local: Option<Value>,
     ) -> Result<(), u16> {
         self.execution_v2 = false;
         let config = self.config.clone().ok_or(4008u16)?;
         let tx = self.tx.clone();
         self.pending_check=Some(thread::Builder::new().spawn(move||{
-            let (acp,recovery,qoder)=extensions;
+            let (acp,recovery,qoder,probe)=extensions;
             let write_proof=(views&&edits).then(||crate::isolation::probe_view(&config.records,true).ok()).flatten();
             let verified=write_proof.is_some();
             let mut proof=write_proof.map(Ok).unwrap_or_else(||crate::isolation::probe(&config.records)).ok().filter(|_|config.current()).unwrap_or_else(||json!({
@@ -229,6 +231,7 @@ impl Executor {
                 if verified {proof["protectedWrites"]=json!(true);proof["fileEditVersion"]=json!(1);}
                 if verified && pty && crate::isolation::terminal::probe(&config.records).is_ok() && config.current(){proof["pty"]=json!(true);}
                 if recovery {proof["turnRecoveryVersion"]=json!(1);}
+                if probe && config.node_id=="stdio" {proof["localProbeVersion"]=json!(1);}
                 if views && recovery && qoder && config.node_id=="stdio" {proof["localQoderVersion"]=json!(1);}
                 if views && acp {proof["acpPipeVersion"]=json!(1);}
                 if views {proof["readViewVersion"]=json!(1);}
@@ -284,6 +287,7 @@ impl Executor {
                     && proof["resourceCoordinator"] == "node-v1";
                 self.read_views = self.read_pipes && proof["readViewVersion"] == 1;
                 self.turn_recovery = self.read_pipes && proof["turnRecoveryVersion"] == 1;
+                self.local_probe = self.read_pipes && proof["localProbeVersion"] == 1;
                 self.qoder_pipe =
                     self.turn_recovery && self.read_views && proof["localQoderVersion"] == 1;
                 self.acp_pipe = self.read_views && proof["acpPipeVersion"] == 1;

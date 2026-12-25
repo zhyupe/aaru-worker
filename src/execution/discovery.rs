@@ -4,7 +4,7 @@ use std::{env, path::Path};
 
 #[cfg(any(windows, target_os = "linux"))]
 impl Executor {
-    pub(crate) fn qoder_version(
+    pub(crate) fn local_version(
         &mut self,
         id: &str,
         req: Value,
