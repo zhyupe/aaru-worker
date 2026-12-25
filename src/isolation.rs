@@ -153,6 +153,70 @@ pub fn child() -> io::Result<()> {
     Ok(())
 }
 
+// Only a pinned executable in an isolated, empty view receives this fixed
+// argument. Never supply a prompt or grant access to the task or account.
+pub(crate) fn version(parent: &Path, binary: &Path, deadline: Instant) -> io::Result<String> {
+    let stage = Stage::new(parent, binary, false)?;
+    let mut run = stage.launch(&["--version".to_owned()])?;
+    let result = (|| {
+        let mut output = Vec::new();
+        let mut total = 0;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            match run
+                .channel
+                .next_event(now)
+                .map_err(|_| io::ErrorKind::BrokenPipe)?
+            {
+                Some(Event::Output { stream, seq, data }) => {
+                    let bytes = STANDARD
+                        .decode(data)
+                        .map_err(|_| io::ErrorKind::InvalidData)?;
+                    total += bytes.len();
+                    require(total <= 16 * 1024)?;
+                    if stream == Stream::Stdout {
+                        output.extend(bytes);
+                    }
+                    run.channel
+                        .acknowledge(seq, now)
+                        .map_err(|_| io::ErrorKind::InvalidData)?;
+                }
+                Some(Event::Drained) => {
+                    if let Some(code) = run.child.poll()? {
+                        #[cfg(windows)]
+                        require(code == 0)?;
+                        #[cfg(target_os = "linux")]
+                        require(code.success())?;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                None => thread::sleep(Duration::from_millis(5)),
+                Some(Event::Ack(_)) => return Err(io::ErrorKind::InvalidData.into()),
+            }
+        }
+        let text = std::str::from_utf8(&output).map_err(|_| io::ErrorKind::InvalidData)?;
+        let line = text
+            .lines()
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .ok_or(io::ErrorKind::InvalidData)?;
+        require(
+            line.len() <= 200
+                && line
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b" ._+-()".contains(&c))
+                && line.contains(|c: char| c.is_ascii_digit()),
+        )?;
+        Ok(line.to_owned())
+    })();
+    run.close()?;
+    result
+}
+
 pub fn probe(parent: &Path) -> io::Result<Value> {
     probe_view(parent, false)
 }

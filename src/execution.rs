@@ -560,6 +560,21 @@ impl Submission {
         Ok(())
     }
 }
+fn legacy_fragment_end(line: &str) -> usize {
+    const UNITS: usize = 128 * 1024;
+    if line.len() <= UNITS {
+        return line.len();
+    }
+    let mut used = 0;
+    for (offset, ch) in line.char_indices() {
+        used += ch.len_utf16();
+        if used > UNITS {
+            return offset;
+        }
+    }
+    line.len()
+}
+
 fn lines(
     wire: &Wire,
     tx: Submission,
@@ -601,8 +616,9 @@ fn lines(
         }
         let mut rest = line.as_str();
         loop {
-            // At most 6 JSON bytes per input byte, even for control characters.
-            let end = rest.floor_char_boundary(rest.len().min(128 * 1024));
+            // Legacy session.line uses JavaScript UTF-16 code units. Keep
+            // scalar values whole; the output budget above remains byte-based.
+            let end = legacy_fragment_end(rest);
             let mut frame = json!({"line":&rest[..end]});
             rest = &rest[end..];
             if !rest.is_empty() {
@@ -702,6 +718,11 @@ fn run(
     let stderr = diagnostic.map_err(|_| io::ErrorKind::Other)??;
     if !written && (wire.binding.is_some() || status.success()) {
         return Err(io::ErrorKind::BrokenPipe.into());
+    }
+    if wire.binding.is_none() && cancel.load(Ordering::Acquire) {
+        // A legacy cancellation has no dedicated receipt. Report it only
+        // after reaping the process tree and joining both output readers.
+        return Err(io::ErrorKind::Interrupted.into());
     }
     Ok(exit_result(status, stderr))
 }
@@ -842,7 +863,13 @@ mod output_tests {
         while rx.try_recv().is_ok() {
             count += 1;
         }
-        assert_eq!(count, 6);
+        assert_eq!(count, 4);
+        let prefix = "x".repeat(128 * 1024 - 1);
+        assert_eq!(legacy_fragment_end(&format!("{prefix}😀a")), prefix.len());
+        assert_eq!(
+            legacy_fragment_end(&format!("{prefix}界a")),
+            prefix.len() + 3
+        );
         assert_eq!(
             lines(
                 &wire,

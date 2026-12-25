@@ -116,7 +116,8 @@ enum Reply<'a> {
         available: bool,
         #[serde(rename = "resolvedPath", skip_serializing_if = "Option::is_none")]
         path: Option<String>,
-        detail: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detail: Option<&'static str>,
     },
     #[serde(rename = "task.error")]
     TaskError {
@@ -283,6 +284,16 @@ pub fn respond(
                 return Ok(None);
             }
             let bytes = serde_json::to_vec(&reply).map_err(|_| PARSE_ERROR)?;
+            #[cfg(any(windows, target_os = "linux"))]
+            if probe == serde_json::json!({"type":"probe"})
+                && config.is_some_and(|cfg| {
+                    cfg.node_id != "stdio" && cfg.policy.pinned_runners.is_some()
+                })
+                && bytes.len() + 4096 <= MAX_CONTROL
+            {
+                executor.legacy_versions(serde_json::to_value(&reply).map_err(|_| PARSE_ERROR)?)?;
+                return Ok(None);
+            }
             if bytes.len() <= MAX_CONTROL {
                 return Ok(Some(bytes));
             }
@@ -453,15 +464,7 @@ pub fn respond(
             Reply::Adapter {
                 id,
                 available: path.is_some(),
-                detail: if path.is_some() {
-                    if config.is_some_and(|c| c.policy.pinned_runners.is_some()) {
-                        "pinned"
-                    } else {
-                        "discovered"
-                    }
-                } else {
-                    "Worker 所有者尚未启用执行"
-                },
+                detail: path.is_none().then_some("Worker 所有者尚未启用执行"),
                 path,
             }
         }

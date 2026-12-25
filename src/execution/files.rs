@@ -115,6 +115,11 @@ impl Config {
             Some(json!({"type":"handoff.data","id":id,"data":STANDARD.encode(data)}))
         } else {
             let bytes = STANDARD.decode(req["data"].as_str()?).ok()?;
+            if bytes.len() > 10 * 1024 * 1024 {
+                return Some(
+                    json!({"type":"task.error","id":id,"status":413,"code":"HANDOFF_FILE_TOO_LARGE","message":"Attachment exceeds 10 MiB"}),
+                );
+            }
             if upload && bytes.is_empty() {
                 return Some(
                     json!({"type":"task.error","id":id,"status":400,"code":"INVALID_REQUEST","message":"Empty upload"}),

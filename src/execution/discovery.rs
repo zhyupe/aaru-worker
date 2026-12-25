@@ -2,6 +2,49 @@ use super::*;
 use crate::identity::{absolute_node_path, canonical, contains};
 use std::{env, path::Path};
 
+#[cfg(any(windows, target_os = "linux"))]
+impl Executor {
+    pub(crate) fn legacy_versions(&mut self, mut response: Value) -> Result<(), u16> {
+        let config = self.config.clone().ok_or(4008u16)?;
+        let tx = self.tx.clone();
+        self.pending_check = Some(
+            thread::Builder::new()
+                .spawn(move || {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    for kind in ["codex", "claude", "omp"] {
+                        if response["inventory"]["capabilities"][kind] != "pinned"
+                            || std::time::Instant::now() >= deadline
+                            || !config.current()
+                        {
+                            continue;
+                        }
+                        let turn = json!({"adapterKind":kind});
+                        let Some(binary) = config.runner(&turn, &Value::Null) else {
+                            continue;
+                        };
+                        if let Ok(version) =
+                            crate::isolation::version(&config.records, Path::new(&binary), deadline)
+                            && config.current()
+                            && config.runner(&turn, &Value::Null).as_ref() == Some(&binary)
+                            && diagnostic(version.as_bytes(), false)
+                                .as_deref()
+                                .is_ok_and(|s| s == version)
+                        {
+                            response["inventory"]["capabilities"][kind] = json!(version);
+                        }
+                    }
+                    let _ = tx.blocking_send(Event(
+                        response.to_string().into_bytes(),
+                        Some("probe.result".into()),
+                    ));
+                    None
+                })
+                .map_err(|_| 4011u16)?,
+        );
+        Ok(())
+    }
+}
+
 fn executable(kind: &str) -> Option<String> {
     let stem = match kind {
         "codex" | "claude" | "omp" => kind,
