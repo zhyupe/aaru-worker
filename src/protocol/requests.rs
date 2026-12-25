@@ -264,6 +264,7 @@ fn run(v: &Json, managed: bool) -> bool {
             Some(prompt),
             additional,
             envelope,
+            evidence,
         ],
     ) = request(
         v,
@@ -275,6 +276,7 @@ fn run(v: &Json, managed: bool) -> bool {
             "prompt",
             "additional",
             "executionBinding",
+            "evidence",
         ],
     )
     else {
@@ -284,6 +286,7 @@ fn run(v: &Json, managed: bool) -> bool {
         && uuid_field(session)
         && paths.is_none_or(exclusions)
         && turn(settings)
+        && evidence.is_none_or(|id|strict(id,["version","nodeId","connectionId","scope","sessionId","turnId","requestId","attempt","dispatchSeq"]).is_some_and(|fields|fields.iter().all(Option::is_some)))
         && additional.is_none_or(|a| array(a, 1, 128, additional_repo))
         // For a Rust string, the UTF-8 byte limit also bounds its UTF-16 length.
         && text(prompt).is_some_and(|s| s.len() <= MIB)

@@ -96,6 +96,8 @@ enum Reply<'a> {
     },
     #[serde(rename = "probe.result")]
     Probe {
+        #[serde(rename = "turnEvidence", skip_serializing_if = "Option::is_none")]
+        evidence: Option<serde_json::Value>,
         inventory: Inventory,
         #[serde(rename = "ompQuota", skip_serializing_if = "Option::is_none")]
         quota: Option<bool>,
@@ -255,6 +257,7 @@ pub fn respond(
                 inventory.discovery = Some(discovery(&paths));
             }
             let mut reply = Reply::Probe {
+                evidence: executor.reports.negotiate(config, &probe)?,
                 workspace,
                 quota,
                 inventory,
@@ -490,7 +493,7 @@ pub fn respond(
             Refusal::Forbidden if kind == "session.run.v1" && executor.managed => {
                 let req = parse()?;
                 let binding = req["executionBinding"].clone();
-                let Err(status) = executor.start(id, req) else {
+                let Err(status) = executor.admit(id, req)? else {
                     return Ok(None);
                 };
                 let code = match status {
@@ -504,7 +507,7 @@ pub fn respond(
                 );
             }
             Refusal::Forbidden if kind == "session.run" && config.is_some() => {
-                match executor.start(id, parse()?) {
+                match executor.admit(id, parse()?)? {
                     Ok(()) => return Ok(None),
                     Err(429) => Reply::TaskError {
                         id,

@@ -139,6 +139,9 @@ async fn handshake(url: &str, credential: &str) -> Result<Socket, Error> {
         .insert("aaru-management-turn-protocol", "1".parse().unwrap());
     request
         .headers_mut()
+        .insert("aaru-turn-evidence-protocol", "2".parse().unwrap());
+    request
+        .headers_mut()
         .insert("aaru-discovery-protocol", "1".parse().unwrap());
     let config = WebSocketConfig::default()
         .max_frame_size(Some(MAX_FRAME))
@@ -188,47 +191,51 @@ async fn online(
             next_tick += TICK;
         }
         let deadline = session.negotiation.limit(next_tick);
-        let result = tokio::select! {
-            _ = time::sleep_until(deadline.into()) => continue,
-            Some(event) = session.executor.rx.recv() => Ok(Some(session.executor.output(event))),
-            message = socket.next() => match message {
-                Some(Ok(Message::Text(text))) => session.receive(text.as_bytes()),
-                Some(Ok(Message::Close(frame))) => {
-                    let _ = timeout(IO_LIMIT, socket.flush()).await;
-                    return frame.map_or(1005, |f| u16::from(f.code));
-                }
-                // Tungstenite queues the control pong; it is not an application heartbeat.
-                Some(Ok(Message::Ping(_))) => {
-                    let deadline = session.negotiation.limit(Instant::now() + IO_LIMIT);
-                    let result = time::timeout_at(deadline.into(), socket.flush()).await;
-                    if let Err(code) = session.negotiation.check(Instant::now()) {
-                        break code;
+        let result = if let Some(report) = session.executor.reports.pop() {
+            Ok(Some(report))
+        } else {
+            tokio::select! {
+                _ = time::sleep_until(deadline.into()) => continue,
+                Some(event) = session.executor.rx.recv() => Ok(Some(session.executor.output(event))),
+                message = socket.next() => match message {
+                    Some(Ok(Message::Text(text))) => session.receive(text.as_bytes()),
+                    Some(Ok(Message::Close(frame))) => {
+                        let _ = timeout(IO_LIMIT, socket.flush()).await;
+                        return frame.map_or(1005, |f| u16::from(f.code));
                     }
-                    if !matches!(result, Ok(Ok(()))) {
-                        return 1006;
-                    }
-                    continue;
-                }
-                Some(Ok(Message::Pong(_))) => continue,
-                Some(Err(Error::Capacity(_))) => {
-                    // The frame header alone can exceed the limit. Dropping TCP with
-                    // its payload unread resets the stream before the peer sees 4008.
-                    // Stop decoding, send the close and drain with constant memory.
-                    let _ = timeout(IO_LIMIT, async {
-                        let frame = CloseFrame {
-                            code: CloseCode::from(4008),
-                            reason: "".into(),
-                        };
-                        if socket.close(Some(frame)).await.is_ok() {
-                            let _ = tokio::io::copy(socket.get_mut(), &mut tokio::io::sink()).await;
+                    // Tungstenite queues the control pong; it is not an application heartbeat.
+                    Some(Ok(Message::Ping(_))) => {
+                        let deadline = session.negotiation.limit(Instant::now() + IO_LIMIT);
+                        let result = time::timeout_at(deadline.into(), socket.flush()).await;
+                        if let Err(code) = session.negotiation.check(Instant::now()) {
+                            break code;
                         }
-                    })
-                    .await;
-                    return 4008;
+                        if !matches!(result, Ok(Ok(()))) {
+                            return 1006;
+                        }
+                        continue;
+                    }
+                    Some(Ok(Message::Pong(_))) => continue,
+                    Some(Err(Error::Capacity(_))) => {
+                        // The frame header alone can exceed the limit. Dropping TCP with
+                        // its payload unread resets the stream before the peer sees 4008.
+                        // Stop decoding, send the close and drain with constant memory.
+                        let _ = timeout(IO_LIMIT, async {
+                            let frame = CloseFrame {
+                                code: CloseCode::from(4008),
+                                reason: "".into(),
+                            };
+                            if socket.close(Some(frame)).await.is_ok() {
+                                let _ = tokio::io::copy(socket.get_mut(), &mut tokio::io::sink()).await;
+                            }
+                        })
+                        .await;
+                        return 4008;
+                    }
+                    Some(Ok(_)) => Err(4008),
+                    Some(Err(Error::Utf8(_))) => Err(4011),
+                    _ => return 1006,
                 }
-                Some(Ok(_)) => Err(4008),
-                Some(Err(Error::Utf8(_))) => Err(4011),
-                _ => return 1006,
             }
         };
         let bytes = match result {
@@ -236,6 +243,8 @@ async fn online(
             Ok(Some(bytes)) => bytes,
             Err(code) => break code,
         };
+        let bytes = session.executor.reports.ordered(bytes);
+        session.executor.reports.sent(&bytes);
         let Ok(text) = String::from_utf8(bytes) else {
             break 4011;
         };

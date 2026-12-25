@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 mod edit;
+mod reports;
 pub(crate) use edit::Edit;
 mod coordinator;
 pub(crate) use coordinator::Coordinator;

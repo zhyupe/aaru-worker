@@ -3,6 +3,7 @@ mod files;
 #[cfg(any(windows, target_os = "linux"))]
 mod pipes;
 mod quota;
+mod reports;
 mod runner;
 mod terminal;
 #[cfg(unix)]
@@ -96,6 +97,8 @@ struct Wire {
     id: String,
     binding: Option<Value>,
     spawned: bool,
+    evidence: Option<Value>,
+    stopped: Option<Value>,
 }
 impl Wire {
     fn terminal(&self, outcome: io::Result<Value>) -> Event {
@@ -142,6 +145,7 @@ pub(crate) struct RunnerProof {
     when: std::time::Instant,
 }
 pub struct Executor {
+    pub reports: reports::Reports,
     pub discovery_offered: bool,
     pub execution_v2: bool,
     pub read_pipes: bool,
@@ -166,6 +170,7 @@ impl Executor {
         let (tx, rx) = mpsc::channel(16);
         Self {
             config,
+            reports: Default::default(),
             managed: false,
             discovery_offered: false,
             execution_v2: false,
@@ -306,7 +311,10 @@ impl Executor {
                 io::ErrorKind::WouldBlock => 429u16,
                 _ => 500,
             })?;
-        if let Some(binding) = request.get("executionBinding") {
+        if let Some(binding) = request
+            .get("executionBinding")
+            .or_else(|| request.get("evidence"))
+        {
             config.reserve_turn(binding).map_err(|e| {
                 if e.kind() == io::ErrorKind::AlreadyExists {
                     409u16
@@ -337,6 +345,8 @@ impl Executor {
             id: id.to_owned(),
             binding: request.get("executionBinding").cloned(),
             spawned: false,
+            evidence: request.get("evidence").cloned(),
+            stopped: None,
         };
         let handle = thread::Builder::new()
             .spawn(move || {
@@ -353,6 +363,7 @@ impl Executor {
                 drop(session_dir);
                 drop(workspace);
                 drop(pins);
+                wire.finish_report(&config, &tx, &result, stop.load(Ordering::Acquire));
                 let _ = tx.blocking_send(wire.terminal(result));
             })
             .map_err(|_| 500u16)?;
@@ -528,6 +539,7 @@ fn run(
     let mut writer = None;
     let monitor = (|| -> io::Result<()> {
         tree.start(&child, &mut lease, &record)?;
+        wire.started(tx)?;
         if wire.binding.is_some() {
             tx.blocking_send(wire.event("dispatched", json!({}), false))
                 .map_err(|_| io::ErrorKind::BrokenPipe)?;
@@ -585,6 +597,9 @@ fn run(
     let status = child.wait()?;
     stopped?;
     lease.clear()?;
+    if wire.evidence.is_some() {
+        wire.stopped = Some(exit_result(status, String::new()));
+    }
     monitor?;
     let drained = output.unwrap().join();
     let diagnostic = errors.unwrap().join();
@@ -673,6 +688,8 @@ mod output_tests {
             id: "id".into(),
             binding: None,
             spawned: true,
+            evidence: None,
+            stopped: None,
         };
         let exact = "é".repeat(LINE_BYTES / 2);
         lines(
