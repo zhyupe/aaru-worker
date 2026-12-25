@@ -154,6 +154,7 @@ pub struct Executor {
     pub execution_v2: bool,
     pub read_pipes: bool,
     pub read_views: bool,
+    pub acp_pipe: bool,
     pub file_edits: bool,
     pub pty: bool,
     pub codex_tools: Option<RunnerProof>,
@@ -181,6 +182,7 @@ impl Executor {
             execution_v2: false,
             read_pipes: false,
             read_views: false,
+            acp_pipe: false,
             file_edits: false,
             pty: false,
             codex_tools: None,
@@ -202,6 +204,7 @@ impl Executor {
         views: bool,
         edits: bool,
         pty: bool,
+        acp: bool,
         local: Option<Value>,
     ) -> Result<(), u16> {
         self.execution_v2 = false;
@@ -217,6 +220,7 @@ impl Executor {
             if proof["pipe"]==true&&let Ok(coordinator)=config.coordinator(){
                 if verified {proof["protectedWrites"]=json!(true);proof["fileEditVersion"]=json!(1);}
                 if verified && pty && config.terminal_file().is_ok() && crate::isolation::terminal::probe(&config.records).is_ok() && config.current(){proof["pty"]=json!(true);}
+                if views && acp {proof["acpPipeVersion"]=json!(1);}
                 if views {proof["readViewVersion"]=json!(1);}
                 proof["resourceCoordinator"]=json!("node-v1");
                 proof["coordinationDomain"]=json!(coordinator.domain());
@@ -269,6 +273,7 @@ impl Executor {
                     && proof["pipe"] == true
                     && proof["resourceCoordinator"] == "node-v1";
                 self.read_views = self.read_pipes && proof["readViewVersion"] == 1;
+                self.acp_pipe = self.read_views && proof["acpPipeVersion"] == 1;
                 self.file_edits = self.read_views
                     && proof["fileEditVersion"] == 1
                     && proof["protectedWrites"] == true;

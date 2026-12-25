@@ -367,6 +367,15 @@ fn execute(
             } else {
                 None
             };
+            let acp_cwd = if req["turn"]["adapterKind"] == "antigravity" {
+                Some(if cfg!(windows) {
+                    crate::identity::canonical(&stage.input())?
+                } else {
+                    PathBuf::from("/workspace")
+                })
+            } else {
+                None
+            };
             let mut running = if let Some(t) = template {
                 if stage
                     .runner_digest()?
@@ -393,7 +402,11 @@ fn execute(
                 stop,
                 started,
                 tx,
-                Inputs { rx, service },
+                Inputs {
+                    rx,
+                    service,
+                    acp_cwd,
+                },
             );
             started.store(false, Ordering::Release);
             let pending = running.finish(|| {
@@ -422,6 +435,7 @@ fn execute(
 }
 
 struct Inputs {
+    acp_cwd: Option<PathBuf>,
     rx: Receiver<Value>,
     service: Option<(
         tokio::runtime::Runtime,
@@ -436,7 +450,11 @@ fn pump(
     stop: &AtomicBool,
     started: &AtomicBool,
     tx: &Sender<Event>,
-    Inputs { rx, service }: Inputs,
+    Inputs {
+        rx,
+        service,
+        acp_cwd,
+    }: Inputs,
 ) -> io::Result<Value> {
     let send = |value: Value| -> io::Result<()> {
         tx.blocking_send(Event(value.to_string().into_bytes(), None))
@@ -463,7 +481,8 @@ fn pump(
         (runtime, Box::pin(task), bound.outbound)
     });
     started.store(true, Ordering::Release);
-    send(frame(req, "started", json!({})))?;
+    let start = acp_cwd.map_or_else(|| json!({}), |cwd| json!({"acpCwd":cwd}));
+    send(frame(req, "started", start))?;
     loop {
         if stop.load(Ordering::Acquire) {
             return Ok(error(req, 409, "WORKER_TURN_CANCELLED"));

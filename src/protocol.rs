@@ -277,6 +277,7 @@ pub fn respond(
                     probe["readViewVersions"] == serde_json::json!([1]),
                     probe["fileEditVersions"] == serde_json::json!([1]),
                     probe["terminalVersions"] == serde_json::json!([1]),
+                    probe["acpPipeVersions"] == serde_json::json!([1]),
                     local,
                 )?;
                 return Ok(None);
@@ -358,6 +359,8 @@ pub fn respond(
             } else {
                 #[cfg(any(windows, target_os = "linux"))]
                 if executor.read_pipes
+                    && (request["turn"]["adapterKind"] != "antigravity"
+                        || (executor.acp_pipe && request["plan"]["kind"] != "triage"))
                     && (request["mode"] != "pty" || executor.pty)
                     && match request["turn"]["writeMode"].as_str() {
                         Some("readonly") => request.get("edit").is_none(),

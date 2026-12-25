@@ -125,6 +125,17 @@ fn plan(v: &Json) -> bool {
     valid_kind && scope(task) && absolute(dir) && array(repos, 0, 128, repo)
 }
 
+fn acp_pipe(v: &Json) -> bool {
+    let Some([Some(kind), Some(mode), command]) =
+        strict(v, ["adapterKind", "writeMode", "command"])
+    else {
+        return false;
+    };
+    text(kind).as_deref() == Some("antigravity")
+        && text(mode).as_deref() == Some("readonly")
+        && command.is_none_or(bounded::<4096>)
+}
+
 fn turn(v: &Json) -> bool {
     static MODEL: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9._-]+)*$").unwrap());
@@ -236,7 +247,7 @@ pub(super) fn exec_start(v: &Json) -> bool {
         })
         && inputs.is_none_or(|a| array(a, 0, 128, view_input))
         && match text(mode).as_deref() {
-            Some("pipe") => turn(settings),
+            Some("pipe") => turn(settings) || acp_pipe(settings),
             Some("pty") => {
                 let Some([Some(template), Some(write), Some(cols), Some(rows)]) =
                     strict(settings, ["templateId", "writeMode", "cols", "rows"])

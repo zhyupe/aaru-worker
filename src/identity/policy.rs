@@ -52,7 +52,12 @@ fn device_name(stem: &str) -> bool {
 }
 
 fn runner(adapter: &str, path: &str) -> bool {
-    if !matches!(adapter, "codex" | "claude" | "omp") || !absolute_node_path(path) {
+    let adapter = match adapter {
+        "antigravity" => "agy",
+        "codex" | "claude" | "omp" => adapter,
+        _ => return false,
+    };
+    if !absolute_node_path(path) {
         return false;
     }
     let name = path.rsplit(['/', '\\']).next().unwrap();

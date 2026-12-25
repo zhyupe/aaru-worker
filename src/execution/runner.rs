@@ -51,10 +51,16 @@ impl Config {
         let plan = &req["plan"];
         let turn = &req["turn"];
         let dir = self.directory(plan)?;
-        if !matches!(
-            turn["adapterKind"].as_str(),
-            Some("omp" | "codex" | "claude")
-        ) {
+        let acp = turn["adapterKind"] == "antigravity"
+            && req["mode"] == "pipe"
+            && req["type"] == "exec.start"
+            && plan["kind"] != "triage";
+        if !acp
+            && !matches!(
+                turn["adapterKind"].as_str(),
+                Some("omp" | "codex" | "claude")
+            )
+        {
             return None;
         }
         let bin = self.runner(turn, &req["runnerExclusions"])?;
@@ -81,6 +87,15 @@ impl Config {
             .stderr(Stdio::piped())
             .env_remove("AARU_HOME")
             .env_remove("AARU_WORKER_POLICY");
+        if acp {
+            cmd.args([
+                "acp",
+                "--disable-telemetry",
+                "--sandbox",
+                "--include-default-customizations=false",
+            ]);
+            return Some((cmd, String::new(), dir));
+        }
         let prompt = req["prompt"].as_str()?;
         let speed = turn["speed"].as_str();
         // Work turns always start from the current workspace. Triage IDs are checked before spawn.
