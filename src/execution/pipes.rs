@@ -1,13 +1,122 @@
 //! Runtime for a single read-only, isolated execution. I/O never runs on the control thread.
 use super::*;
 use aaru_worker::duplex::{Event as PipeEvent, Fault, Stream};
+use aaru_worker::{
+    bindings::{Bindings, Endpoint},
+    tool_channel::Channel,
+};
 use std::{
     sync::mpsc::{Receiver, SyncSender, sync_channel},
     time::Instant,
 };
 use uuid::Uuid;
 
+struct Bound {
+    endpoint: Endpoint,
+    channel: Channel,
+    outbound: ReceiverBytes,
+}
+type ReceiverBytes = tokio::sync::mpsc::Receiver<Vec<u8>>;
+struct Link(Uuid, Channel);
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.1.close();
+    }
+}
+
+impl Executor {
+    pub(crate) fn withdraw_tools(&mut self) {
+        if let Some(bindings) = &mut self.tools {
+            bindings.withdraw();
+        }
+        for pipe in self.pipes.values() {
+            if let Some(link) = &pipe.link {
+                link.1.close();
+                pipe.cancel.store(true, Ordering::Release);
+            }
+        }
+    }
+    pub(crate) fn claim_tools(&mut self, id: &str, now: Instant) -> Result<Option<Endpoint>, ()> {
+        let Some(bindings) = &mut self.tools else {
+            return Ok(None);
+        };
+        bindings
+            .claim_core(Uuid::try_parse(id).map_err(|_| ())?, now)
+            .map_err(|_| ())
+    }
+    pub(crate) fn tool_frame(
+        &mut self,
+        kind: &str,
+        raw: &[u8],
+        now: Instant,
+        limit: usize,
+    ) -> Result<(), u16> {
+        const INVALID: u16 = 4008;
+        let bindings = match &mut self.tools {
+            Some(previous) => previous,
+            None => self.tools.insert(
+                Bindings::negotiated(
+                    2,
+                    &[
+                        "process.duplex.v1",
+                        "workspace.isolation.v1",
+                        "session.tools.v1",
+                        "session.tools.manifest.v1",
+                    ],
+                    limit,
+                )
+                .map_err(|_| INVALID)?,
+            ),
+        };
+        bindings.set_limit(limit);
+        if kind == "session.tools.bind" {
+            return bindings.bind(raw, now, |_| None).map_err(|_| INVALID);
+        }
+        let value: Value = serde_json::from_slice(raw).map_err(|_| INVALID)?;
+        let id = Uuid::try_parse(value["binding"].as_str().ok_or(INVALID)?).map_err(|_| INVALID)?;
+        let route = self
+            .pipes
+            .values()
+            .find(|p| p.link.as_ref().is_some_and(|link| link.0 == id));
+        match kind {
+            "session.tools.revoke" => {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields, rename_all = "camelCase")]
+                struct Revoke {
+                    r#type: String,
+                    version: u8,
+                    binding: String,
+                    request_id: String,
+                }
+                let revoke: Revoke = serde_json::from_slice(raw).map_err(|_| INVALID)?;
+                if revoke.r#type != kind
+                    || revoke.version != 1
+                    || revoke.binding != id.to_string()
+                    || Uuid::try_parse(&revoke.request_id).is_err()
+                {
+                    return Err(INVALID);
+                }
+                bindings.revoke(id).map_err(|_| INVALID)?;
+                if let Some(pipe) = route {
+                    if let Some(link) = &pipe.link {
+                        link.1.close();
+                    }
+                    pipe.cancel.store(true, Ordering::Release);
+                }
+            }
+            "session.tools.result" => {
+                if let Some(link) = route.and_then(|p| p.link.as_ref()) {
+                    link.1.receive(raw);
+                }
+            }
+            _ => return Err(INVALID),
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Route {
+    link: Option<Link>,
     session: String,
     turn: String,
     started: Arc<AtomicBool>,
@@ -88,7 +197,7 @@ impl Executor {
         }
         None
     }
-    pub(crate) fn open_pipe(&mut self, req: Value) -> Result<(), u16> {
+    pub(crate) fn open_pipe(&mut self, req: Value, endpoint: Option<Endpoint>) -> Result<(), u16> {
         if self.jobs.len() >= 8 {
             return Err(429);
         }
@@ -97,7 +206,19 @@ impl Executor {
         let cancel = Arc::new(AtomicBool::new(false));
         let started = Arc::new(AtomicBool::new(false));
         let (input, rx) = sync_channel(16);
+        let bound = endpoint.map(|endpoint| {
+            let (out, outbound) = tokio::sync::mpsc::channel(8);
+            let channel = Channel::new(&endpoint, true, None, out);
+            Bound {
+                endpoint,
+                channel,
+                outbound,
+            }
+        });
         let route = Route {
+            link: bound
+                .as_ref()
+                .map(|b| Link(b.endpoint.handle, b.channel.clone())),
             session: req["sessionId"].as_str().unwrap().to_string(),
             turn: req["turnId"].as_str().unwrap().to_string(),
             started: started.clone(),
@@ -109,7 +230,7 @@ impl Executor {
         let id = key.clone();
         let thread = thread::Builder::new()
             .spawn(move || {
-                let result = execute(&cfg, &req, &stop, &started, &tx, rx);
+                let result = execute(&cfg, &req, &stop, &started, &tx, rx, bound);
                 started.store(false, Ordering::Release);
                 let reply = result.unwrap_or_else(|_| error(&req, 502, "WORKER_TASK_FAILED"));
                 let _ = tx.blocking_send(Event(reply.to_string().into_bytes(), Some(id)));
@@ -128,6 +249,7 @@ fn execute(
     started: &AtomicBool,
     tx: &Sender<Event>,
     rx: Receiver<Value>,
+    bound: Option<Bound>,
 ) -> io::Result<Value> {
     let id =
         Uuid::try_parse(req["id"].as_str().unwrap()).map_err(|_| io::ErrorKind::InvalidInput)?;
@@ -191,8 +313,35 @@ fn execute(
             if stop.load(Ordering::Acquire) || !cfg.current() {
                 return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
             }
+            let service = if let Some(bound) = bound {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let names = bound
+                    .endpoint
+                    .tools()
+                    .map(|(name, _)| name)
+                    .collect::<Vec<_>>();
+                let (endpoint, config) = {
+                    let _guard = rt.enter();
+                    stage.codex_relay(&names)?
+                };
+                let index = args.len() - 3;
+                args.splice(index..index, ["-c".into(), config]);
+                Some((rt, endpoint, bound))
+            } else {
+                None
+            };
             let mut running = stage.launch(&args)?;
-            let result = pump(cfg, &mut running, req, stop, started, tx, rx);
+            let result = pump(
+                cfg,
+                &mut running,
+                req,
+                stop,
+                started,
+                tx,
+                Inputs { rx, service },
+            );
             started.store(false, Ordering::Release);
             running.close()?;
             result
@@ -200,6 +349,14 @@ fn execute(
     )
 }
 
+struct Inputs {
+    rx: Receiver<Value>,
+    service: Option<(
+        tokio::runtime::Runtime,
+        crate::isolation::tool::Endpoint,
+        Bound,
+    )>,
+}
 fn pump(
     cfg: &Config,
     run: &mut crate::isolation::Running,
@@ -207,7 +364,7 @@ fn pump(
     stop: &AtomicBool,
     started: &AtomicBool,
     tx: &Sender<Event>,
-    rx: Receiver<Value>,
+    Inputs { rx, service }: Inputs,
 ) -> io::Result<Value> {
     let send = |value: Value| -> io::Result<()> {
         tx.blocking_send(Event(value.to_string().into_bytes(), None))
@@ -217,6 +374,11 @@ fn pump(
         return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
     }
     let mut checked = Instant::now();
+    let mut used = service.is_none();
+    let mut dispatch = service.map(|(runtime, endpoint, bound)| {
+        let task = endpoint.dispatch(&run.child, bound.channel, bound.endpoint.max_bytes);
+        (runtime, Box::pin(task), bound.outbound)
+    });
     started.store(true, Ordering::Release);
     send(frame(req, "started", json!({})))?;
     loop {
@@ -232,6 +394,26 @@ fn pump(
                 return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
             }
             checked = now;
+        }
+        if let Some((runtime, task, outbound)) = &mut dispatch {
+            let finished = runtime.block_on(async {
+                tokio::select! {
+                    result=task.as_mut()=>Some(result),
+                    _=tokio::time::sleep(Duration::from_millis(1))=>None
+                }
+            });
+            while let Ok(raw) = outbound.try_recv() {
+                used = true;
+                if stop.load(Ordering::Acquire) || !cfg.current() {
+                    return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
+                }
+                tx.blocking_send(Event(raw, None))
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            }
+            if let Some(status) = finished {
+                status?;
+                dispatch = None;
+            }
         }
         if let Ok(input) = next {
             let seq = input["seq"].as_u64().unwrap();
@@ -259,19 +441,91 @@ fn pump(
                 json!({"seq":seq,"stream":if stream==Stream::Stdout{"stdout"}else{"stderr"},"data":data}),
             ))?,
             Ok(Some(PipeEvent::Drained)) => {
-                if let Some(status) = run.child.poll()? {
-                    #[cfg(windows)]
-                    let result = json!({"exitCode":status,"signal":null,"stderr":""});
-                    #[cfg(target_os = "linux")]
-                    let result = exit_result(status, String::new());
-                    return Ok(frame(req, "done", json!({"result":result})));
+                drop(dispatch);
+                if !used {
+                    return Ok(error(req, 409, "WORKER_CAPABILITY_UNAVAILABLE"));
                 }
-                thread::sleep(Duration::from_millis(5));
+                let mut last_check = Instant::now();
+                loop {
+                    if stop.load(Ordering::Acquire) {
+                        return Ok(error(req, 409, "WORKER_TURN_CANCELLED"));
+                    }
+                    if last_check.elapsed() >= Duration::from_millis(500) {
+                        if !cfg.current() {
+                            return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
+                        }
+                        last_check = Instant::now();
+                    }
+                    if let Some(status) = run.child.poll()? {
+                        #[cfg(windows)]
+                        let result = json!({"exitCode":status,"signal":null,"stderr":""});
+                        #[cfg(target_os = "linux")]
+                        let result = exit_result(status, String::new());
+                        return Ok(frame(req, "done", json!({"result":result})));
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
             }
             Ok(None) => thread::sleep(Duration::from_millis(5)),
             Err(Fault::Timeout) => return Ok(error(req, 504, "WORKER_TIMEOUT")),
             Err(Fault::OutputLimit) => return Ok(error(req, 413, "WORKER_OUTPUT_LIMIT")),
             Err(_) => return Ok(error(req, 502, "WORKER_TASK_FAILED")),
         }
+    }
+}
+#[test]
+fn bound_start_is_single_use_and_never_falls_back_to_a_plain_launch() {
+    for scenario in [
+        "start",
+        "revoked",
+        "withdrawn",
+        "cancelled",
+        "expired",
+        "write",
+        "cli",
+    ] {
+        let mut executor = Executor::new(None);
+        let now = Instant::now();
+        let handle = Uuid::new_v4().to_string();
+        let id = Uuid::new_v4().to_string();
+        let bind = json!({"type":"session.tools.bind","binding":handle,"executionRequestId":id,"requestId":Uuid::new_v4().to_string(),"version":1,"mode":if scenario=="cli"{"cli"}else{"mcp"},"maxBytes":4096,"tools":[{"name":"task_read","access":if scenario=="write"{"write"}else{"read"}}]});
+        executor
+            .tool_frame("session.tools.bind", bind.to_string().as_bytes(), now, 4096)
+            .unwrap();
+        let mut when = now;
+        match scenario {
+            "revoked" => {
+                let revoke = json!({"type":"session.tools.revoke","requestId":Uuid::new_v4().to_string(),"binding":handle,"version":1});
+                executor
+                    .tool_frame(
+                        "session.tools.revoke",
+                        revoke.to_string().as_bytes(),
+                        now,
+                        4096,
+                    )
+                    .unwrap();
+            }
+            "withdrawn" => executor.withdraw_tools(),
+            "cancelled" => executor
+                .tools
+                .as_mut()
+                .unwrap()
+                .cancel_pending(Uuid::try_parse(&id).unwrap()),
+            "expired" => when += Duration::from_secs(10),
+            _ => {}
+        }
+        let result = executor.claim_tools(&id, when);
+        if scenario == "start" {
+            assert_eq!(result.unwrap().unwrap().handle.to_string(), handle);
+        } else {
+            assert!(result.is_err());
+        }
+        assert!(executor.claim_tools(&id, when).is_err());
+        assert!(
+            executor
+                .claim_tools(&Uuid::new_v4().to_string(), when)
+                .unwrap()
+                .is_none()
+        );
     }
 }

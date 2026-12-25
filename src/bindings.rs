@@ -294,6 +294,35 @@ impl Bindings {
         self.active.insert(id, group.endpoints);
         Ok(())
     }
+    pub fn set_limit(&mut self, limit: usize) {
+        self.max_bytes = limit.min(1 << 20);
+    }
+    /// A new grant invalidates pending launches without forgetting spent ids.
+    pub fn withdraw(&mut self) {
+        self.spent.extend(self.pending.keys().copied());
+        self.pending.clear();
+        self.active.clear();
+        self.recovery.clear();
+    }
+    pub fn claim_core(&mut self, id: Uuid, now: Instant) -> Result<Option<Endpoint>, Error> {
+        self.expire(now);
+        if self.spent.contains(&id) {
+            return Err(Error::Expired);
+        }
+        if !self.pending.contains_key(&id) {
+            return Ok(None);
+        }
+        self.start(id, None, true, now)?;
+        let endpoint = self
+            .active
+            .remove(&id)
+            .and_then(|mut group| group.remove("aaru"))
+            .ok_or(Error::Conflict)?;
+        if endpoint.mode != Mode::Mcp {
+            return Err(Error::Forbidden);
+        }
+        Ok(Some(endpoint))
+    }
     pub fn endpoint(&self, id: Uuid, namespace: &str) -> Option<&Endpoint> {
         self.active.get(&id)?.get(namespace)
     }
@@ -320,6 +349,11 @@ impl Bindings {
             group.retain(|_, e| e.handle != handle)
         }
         Ok(())
+    }
+    pub fn cancel_pending(&mut self, id: Uuid) {
+        if self.pending.remove(&id).is_some() {
+            self.spent.insert(id);
+        }
     }
     pub fn close(&mut self, id: Uuid) {
         self.pending.remove(&id);

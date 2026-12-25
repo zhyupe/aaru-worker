@@ -34,6 +34,15 @@ impl Stage {
     }
 }
 impl Endpoint {
+    pub(crate) async fn dispatch(
+        self,
+        process: &Process,
+        channel: Channel,
+        limit: usize,
+    ) -> io::Result<()> {
+        let stream = self.accept(process).await?;
+        serve(stream, channel, limit).await
+    }
     pub fn args(&self) -> [String; 2] {
         ["--internal-mcp-relay".into(), self.id.to_string()]
     }
@@ -177,7 +186,7 @@ impl aaru_worker::PrivateChannel for Catalog {
 }
 
 impl Stage {
-    fn codex_relay(&self, tools: &[&str]) -> io::Result<(Endpoint, String)> {
+    pub(crate) fn codex_relay(&self, tools: &[&str]) -> io::Result<(Endpoint, String)> {
         let endpoint = self.endpoint()?;
         let filename = format!("aaru-session{}", std::env::consts::EXE_SUFFIX);
         let target = self.root.join("runtime").join(&filename);

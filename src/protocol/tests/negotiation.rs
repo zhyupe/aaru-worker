@@ -63,6 +63,56 @@ fn isolated_process_selection_requires_both_names_and_a_live_proof() {
         );
     }
 }
+#[test]
+fn tool_grant_requires_manifest_live_proof_and_successful_final_send() {
+    use crate::protocol::json::Json;
+    let now = Instant::now();
+    for (proof, manifest, limit, grant) in [
+        (true, true, 4096, true),
+        (false, true, 4096, false),
+        (true, false, 4096, false),
+        (true, true, 1023, false),
+    ] {
+        let mut n = Negotiation::default();
+        n.tool_proof = proof;
+        let mut request = offer(ID);
+        let mut caps = vec![
+            "session.tools.v1",
+            "workspace.isolation.v1",
+            "process.duplex.v1",
+        ];
+        if manifest {
+            caps.push("session.tools.manifest.v1");
+        }
+        request["negotiation"]["capabilities"] = json!(caps);
+        request["negotiation"]["maxBytes"] = json!(limit);
+        let raw = to_vec(&request["negotiation"]).unwrap();
+        let value: &Json = serde_json::from_slice(&raw).unwrap();
+        let answer = serde_json::to_value(n.ping(Some(value), now, true).unwrap()).unwrap();
+        let selected = &answer["negotiation"]["capabilities"];
+        assert_eq!(
+            *selected,
+            if grant {
+                json!(caps)
+            } else {
+                json!(["workspace.isolation.v1", "process.duplex.v1"])
+            }
+        );
+        n.sent(now).unwrap();
+        assert_eq!(n.tool_limit(), None);
+        let mut reply = confirm(ID);
+        reply["negotiation"]["capabilities"] = selected.clone();
+        reply["negotiation"]["maxBytes"] = json!(limit);
+        let raw = to_vec(&reply["negotiation"]).unwrap();
+        n.ping(Some(serde_json::from_slice(&raw).unwrap()), now, true)
+            .unwrap();
+        assert_eq!(n.tool_limit(), None);
+        n.sent(now).unwrap();
+        assert_eq!(n.tool_limit(), grant.then_some(limit));
+        n.invalidate();
+        assert_eq!(n.tool_limit(), None);
+    }
+}
 
 #[test]
 fn empty_intersection_still_confirms_the_minimum_and_never_authorizes() {

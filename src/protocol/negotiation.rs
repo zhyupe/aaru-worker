@@ -19,11 +19,14 @@ struct Round {
 enum Step {
     Sending(Option<Round>),
     AwaitingConfirm(Round),
+    Confirming(Round),
 }
 
 #[derive(Default)]
 pub(crate) struct Negotiation {
     rounds: HashSet<Id>,
+    confirmed: Option<Round>,
+    pub(super) tool_proof: bool,
     step: Option<(Instant, Step)>,
 }
 
@@ -43,8 +46,14 @@ fn positive(value: &Json) -> Option<u64> {
     (n.fract() == 0.0 && (1.0..=9_007_199_254_740_991.0).contains(&n)).then_some(n as u64)
 }
 
-fn offer(versions: &Json, capabilities: &Json, ready: bool) -> Option<(bool, Vec<&'static str>)> {
+fn offer(
+    versions: &Json,
+    capabilities: &Json,
+    ready: bool,
+    tools: bool,
+) -> Option<(bool, Vec<&'static str>)> {
     const PAIR: [&str; 2] = ["process.duplex.v1", "workspace.isolation.v1"];
+    const TOOLS: [&str; 2] = ["session.tools.v1", "session.tools.manifest.v1"];
     let mut selected = Vec::new();
     let mut numbers = HashSet::new();
     let mut names = HashSet::new();
@@ -52,7 +61,11 @@ fn offer(versions: &Json, capabilities: &Json, ready: bool) -> Option<(bool, Vec
         positive(v).is_some_and(|n| numbers.insert(n))
     }) || !array(capabilities, 0, 64, |v| {
         text(v).is_some_and(|s| {
-            if let Some(&name) = PAIR.iter().find(|name| **name == s.as_ref()) {
+            if let Some(&name) = PAIR
+                .iter()
+                .chain(TOOLS.iter())
+                .find(|name| **name == s.as_ref())
+            {
                 selected.push(name);
             }
             (1..=128).contains(&s.len()) && s.is_ascii() && names.insert(s)
@@ -60,13 +73,34 @@ fn offer(versions: &Json, capabilities: &Json, ready: bool) -> Option<(bool, Vec
     }) {
         return None;
     }
-    if !ready || selected.len() != PAIR.len() {
+    if !ready || !PAIR.iter().all(|p| selected.contains(p)) {
         selected.clear();
+    } else if !tools || !TOOLS.iter().all(|p| selected.contains(p)) {
+        selected.retain(|p| PAIR.contains(p));
     }
     Some((numbers.contains(&1), selected))
 }
 
 impl Negotiation {
+    pub(super) fn tool_limit(&self) -> Option<usize> {
+        let round = self.confirmed.as_ref()?;
+        round
+            .selected
+            .contains(&"session.tools.manifest.v1")
+            .then_some(round.max_bytes)
+    }
+    pub(super) fn invalidate(&mut self) {
+        self.confirmed = None;
+        self.tool_proof = false;
+        if let Some((
+            _,
+            Step::AwaitingConfirm(round) | Step::Confirming(round) | Step::Sending(Some(round)),
+        )) = &self.step
+            && round.selected.contains(&"session.tools.v1")
+        {
+            self.step = None;
+        }
+    }
     // The endpoint is inclusive. Also wake a silent socket or partial pipe read
     // immediately after it, independently of the normal heartbeat watchdog.
     pub(crate) fn limit(&self, fallback: Instant) -> Instant {
@@ -91,8 +125,12 @@ impl Negotiation {
 
     pub(crate) fn sent(&mut self, now: Instant) -> Result<(), u16> {
         self.check(now)?;
-        if let Some((_, Step::Sending(next))) = &mut self.step {
-            self.step = next.take().map(|round| (now, Step::AwaitingConfirm(round)));
+        match self.step.take() {
+            Some((_, Step::Sending(next))) => {
+                self.step = next.map(|round| (now, Step::AwaitingConfirm(round)))
+            }
+            Some((_, Step::Confirming(round))) => self.confirmed = Some(round),
+            other => self.step = other,
         }
         Ok(())
     }
@@ -138,7 +176,9 @@ impl Negotiation {
         let (phase, max_bytes, next, capabilities) =
             match (text(phase)?.as_ref(), versions, version) {
                 ("offer", Some(versions), None) => {
-                    let (supported, selected) = offer(versions, caps, ready)?;
+                    self.confirmed = None;
+                    let (supported, selected) =
+                        offer(versions, caps, ready, self.tool_proof && limit >= 1024)?;
                     if !self.rounds.insert(key) {
                         return None;
                     }
@@ -153,7 +193,7 @@ impl Negotiation {
                         selected: selected.clone(),
                         max_bytes: limit,
                     };
-                    ("answer", MAX_FRAME, Some(round), selected)
+                    ("answer", MAX_FRAME, Step::Sending(Some(round)), selected)
                 }
                 ("confirm", None, Some(version)) => {
                     let (_, Step::AwaitingConfirm(round)) = self.step.as_ref()? else {
@@ -170,11 +210,18 @@ impl Negotiation {
                     {
                         return None;
                     }
-                    ("confirm", limit, None, round.selected.clone())
+                    if round.selected.len() > 2 && !self.tool_proof {
+                        return None;
+                    }
+                    let selected = round.selected.clone();
+                    let (_, Step::AwaitingConfirm(round)) = self.step.take()? else {
+                        return None;
+                    };
+                    ("confirm", limit, Step::Confirming(round), selected)
                 }
                 _ => return None,
             };
-        self.step = Some((now, Step::Sending(next)));
+        self.step = Some((now, next));
         Some(Reply::Pong {
             negotiation: Some(Pong {
                 id,

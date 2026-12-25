@@ -158,6 +158,11 @@ pub fn respond(
             {
                 return Err(INVALID_MESSAGE);
             }
+            negotiation.tool_proof = executor.codex_tools;
+            #[cfg(any(windows, target_os = "linux"))]
+            if data.is_some() {
+                executor.withdraw_tools();
+            }
             return encode(
                 negotiation
                     .ping(
@@ -180,6 +185,10 @@ pub fn respond(
             if executor.probing() {
                 return Err(INVALID_MESSAGE);
             }
+            negotiation.invalidate();
+            executor.codex_tools = false;
+            #[cfg(any(windows, target_os = "linux"))]
+            executor.withdraw_tools();
             let mut inventory = inventory();
             let probe = parse()?;
             let selected = executor.discovery_offered && probe["discoveryProtocol"] == 1;
@@ -246,6 +255,15 @@ pub fn respond(
         }
         _ => {}
     }
+    #[cfg(any(windows, target_os = "linux"))]
+    if kind.starts_with("session.tools.") {
+        let limit = negotiation.tool_limit().ok_or(INVALID_MESSAGE)?;
+        if !executor.codex_tools || config.is_none() || raw.len() > limit.min(MAX_CONTROL) {
+            return Err(INVALID_MESSAGE);
+        }
+        executor.tool_frame(kind.as_ref(), raw, now, limit)?;
+        return Ok(None);
+    }
     let id = id
         .and_then(text)
         .filter(|s| requests::uuid(s))
@@ -264,6 +282,13 @@ pub fn respond(
             .all(|k| req[*k].as_str().is_some_and(requests::uuid))
         {
             return Err(INVALID_MESSAGE);
+        }
+        if kind == "exec.cancel"
+            && req.as_object().is_some_and(|m| m.len() == 4)
+            && let Some(bindings) = &mut executor.tools
+            && let Ok(key) = uuid::Uuid::try_parse(id)
+        {
+            bindings.cancel_pending(key);
         }
         return match executor.input(req) {
             Some(reply) => encode(reply),
@@ -284,6 +309,8 @@ pub fn respond(
                 .as_str()
                 .filter(|x| requests::uuid(x))
                 .ok_or(INVALID_MESSAGE)?;
+            #[cfg(any(windows, target_os = "linux"))]
+            let tool = executor.claim_tools(id, now);
             let (status, code) = if !requests::exec_start(value) {
                 (400, "INVALID_WORKER_TASK")
             } else if config.is_none_or(|cfg| {
@@ -304,7 +331,24 @@ pub fn respond(
                                 && request["plan"]["kind"] != "triage")
                     })
                 {
-                    let result = executor.open_pipe(request.clone());
+                    let Ok(tool) = tool.and_then(|t| {
+                        if t.is_none()
+                            || (executor.codex_tools
+                                && negotiation.tool_limit().is_some()
+                                && request["turn"]["adapterKind"] == "codex"
+                                && request["plan"]["kind"] != "triage"
+                                && config.is_some_and(|c| c.policy.pinned_runners.is_some()))
+                        {
+                            Ok(t)
+                        } else {
+                            Err(())
+                        }
+                    }) else {
+                        return encode(
+                            serde_json::json!({"type":"exec.error","id":id,"sessionId":session,"turnId":turn,"status":403,"code":"WORKER_SCOPE_FORBIDDEN","message":"Session tools unavailable"}),
+                        );
+                    };
+                    let result = executor.open_pipe(request.clone(), tool);
                     if result.is_ok() {
                         return Ok(None);
                     }

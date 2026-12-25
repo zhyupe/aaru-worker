@@ -138,6 +138,9 @@ pub struct Executor {
     pub execution_v2: bool,
     pub read_pipes: bool,
     pub read_views: bool,
+    pub codex_tools: bool,
+    #[cfg(any(windows, target_os = "linux"))]
+    pub tools: Option<aaru_worker::bindings::Bindings>,
     #[cfg(any(windows, target_os = "linux"))]
     pipes: HashMap<String, pipes::Route>,
     pending_check: Option<JoinHandle<()>>,
@@ -158,6 +161,9 @@ impl Executor {
             execution_v2: false,
             read_pipes: false,
             read_views: false,
+            codex_tools: false,
+            #[cfg(any(windows, target_os = "linux"))]
+            tools: None,
             #[cfg(any(windows, target_os = "linux"))]
             pipes: HashMap::new(),
             pending_check: None,
@@ -223,6 +229,9 @@ impl Executor {
                     && proof["pipe"] == true
                     && proof["resourceCoordinator"] == "node-v1";
                 self.read_views = self.read_pipes && proof["readViewVersion"] == 1;
+                self.codex_tools = self.read_pipes
+                    && result["inventory"]["discovery"]["codex"]["sessionTools"]["managedMcpStdio"]
+                        == "supported";
                 self.pending_check.take();
             } else {
                 #[cfg(any(windows, target_os = "linux"))]
