@@ -1,0 +1,4 @@
+//! Protocol components shared by the paired and private transports.
+pub mod bindings;
+#[cfg(target_os = "linux")]
+pub mod linux_view;
