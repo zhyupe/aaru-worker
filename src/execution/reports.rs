@@ -224,6 +224,15 @@ mod tests {
             cfg.complete_report(&req["evidence"], &json!({"kind":"not_started"}))
                 .is_err()
         );
+        let path = cfg.history.as_ref().unwrap().join("reports.json");
+        let bytes = std::fs::read(&path).unwrap();
+        for field in ["identity", "outcome"] {
+            let mut stored: Value = serde_json::from_slice(&bytes).unwrap();
+            stored[0][field]["prompt"] = json!("not report data");
+            std::fs::write(&path, stored.to_string()).unwrap();
+            assert!(cfg.recent_reports("later").is_err());
+        }
+        std::fs::write(&path, bytes).unwrap();
         let mut resumed = Reports::default();
         activate(&mut resumed, &second, &cfg);
         let row: Value = serde_json::from_slice(&resumed.pop().unwrap()).unwrap();

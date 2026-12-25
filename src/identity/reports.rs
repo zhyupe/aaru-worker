@@ -12,6 +12,63 @@ struct Row {
     outcome: Option<Value>,
 }
 
+fn valid_row(row: &Row) -> bool {
+    let id = &row.identity;
+    let scope = &id["scope"];
+    let bounded = |value: &Value| {
+        value
+            .as_u64()
+            .is_some_and(|n| (1..=9_007_199_254_740_991).contains(&n))
+    };
+    id.as_object().is_some_and(|o| o.len() == 9)
+        && id["version"] == 2
+        && ["nodeId", "sessionId", "requestId", "turnId", "connectionId"]
+            .iter()
+            .all(|k| {
+                id[*k]
+                    .as_str()
+                    .is_some_and(|s| s.len() == 36 && uuid::Uuid::try_parse(s).is_ok())
+            })
+        && bounded(&id["dispatchSeq"])
+        && bounded(&id["attempt"])
+        && scope.as_object().is_some_and(|o| o.len() == 3)
+        && ["projectId", "taskId", "profileId"].iter().all(|k| {
+            scope[*k].as_str().is_some_and(|s| {
+                (1..=128).contains(&s.len())
+                    && s.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+            })
+        })
+        && row.outcome.as_ref().is_none_or(|v| {
+            if v == &json!({"kind":"not_started"}) {
+                return true;
+            }
+            v.as_object().is_some_and(|o| {
+                o.len() == 3 && o.contains_key("exitCode") && o.contains_key("signal")
+            }) && matches!(
+                v["kind"].as_str(),
+                Some("cancelled" | "terminated" | "exited")
+            ) && ((v["exitCode"]
+                .as_i64()
+                .is_some_and(|n| i32::try_from(n).is_ok())
+                && v["signal"].is_null())
+                || (v["exitCode"].is_null()
+                    && matches!(
+                        v["signal"].as_str(),
+                        Some(
+                            "SIGHUP"
+                                | "SIGINT"
+                                | "SIGQUIT"
+                                | "SIGABRT"
+                                | "SIGKILL"
+                                | "SIGSEGV"
+                                | "SIGPIPE"
+                                | "SIGTERM"
+                        )
+                    )))
+        })
+}
+
 impl crate::execution::Config {
     // The parent is namespaced by the current pairing. No prompt or output
     // belongs in the report file. Old pairings are never enumerated.
@@ -49,12 +106,14 @@ impl crate::execution::Config {
         } else {
             Vec::new()
         };
+        require(rows.len() <= MAX && rows.iter().all(valid_row))?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?
             .as_secs();
         rows.retain(|r| now.saturating_sub(r.at) <= WEEK);
         let result = update(&mut rows, now)?;
+        require(rows.iter().all(valid_row))?;
         require(serde_json::to_vec(&rows)?.len() <= 4 * 1024 * 1024)?;
         while rows.len() > MAX {
             let pos = rows
