@@ -43,7 +43,7 @@ struct Inner {
     limit: usize,
     tools: HashMap<String, Access>,
     state: Mutex<State>,
-    journal: Option<Arc<Mutex<Journal>>>,
+    journal: std::sync::OnceLock<Arc<Mutex<Journal>>>,
     write: tokio::sync::Mutex<()>,
     outbound: mpsc::Sender<Vec<u8>>,
 }
@@ -71,9 +71,32 @@ impl Channel {
         journal: Option<Journal>,
         outbound: mpsc::Sender<Vec<u8>>,
     ) -> Self {
+        Self::prepare(endpoint, readonly || journal.is_none(), journal, outbound)
+    }
+    // A deferred journal cannot send a write until the supervisor has durably
+    // admitted this turn and attached its namespace-specific registration file.
+    pub fn for_edit(endpoint: &Endpoint, outbound: mpsc::Sender<Vec<u8>>) -> Self {
+        Self::prepare(endpoint, false, None, outbound)
+    }
+    pub fn attach(&self, journal: Journal) -> std::io::Result<()> {
+        self.0
+            .journal
+            .set(Arc::new(Mutex::new(journal)))
+            .map_err(|_| std::io::ErrorKind::AlreadyExists.into())
+    }
+    fn prepare(
+        endpoint: &Endpoint,
+        readonly: bool,
+        journal: Option<Journal>,
+        outbound: mpsc::Sender<Vec<u8>>,
+    ) -> Self {
+        let slot = std::sync::OnceLock::new();
+        if let Some(journal) = journal {
+            let _ = slot.set(Arc::new(Mutex::new(journal)));
+        }
         let tools = endpoint
             .tools()
-            .filter(|(_, access)| *access == Access::Read || (!readonly && journal.is_some()))
+            .filter(|(_, access)| *access == Access::Read || !readonly)
             .map(|(k, v)| (k.to_owned(), v))
             .collect();
         Self(Arc::new(Inner {
@@ -81,7 +104,7 @@ impl Channel {
             limit: endpoint.max_bytes,
             tools,
             state: Mutex::default(),
-            journal: journal.map(|j| Arc::new(Mutex::new(j))),
+            journal: slot,
             write: tokio::sync::Mutex::new(()),
             outbound,
         }))
@@ -226,7 +249,7 @@ impl PrivateChannel for Channel {
                     if encode(&msg, self.0.limit).is_err() {
                         return ToolResult::too_large(None);
                     }
-                    let Some(journal) = self.0.journal.clone() else {
+                    let Some(journal) = self.0.journal.get().cloned() else {
                         return failure("FORBIDDEN");
                     };
                     if self.0.state.lock().unwrap().closed {

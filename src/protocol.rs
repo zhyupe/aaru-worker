@@ -413,7 +413,14 @@ pub fn respond(
                 .filter(|x| requests::uuid(x))
                 .ok_or(INVALID_MESSAGE)?;
             #[cfg(any(windows, target_os = "linux"))]
-            let tool = executor.claim_tools(id, now, original.get("toolBindings"));
+            let edit_tools = negotiation.edit_tools()
+                && request["mode"] == "pipe"
+                && request["turn"]["writeMode"] == "write"
+                && request["turn"]["adapterKind"] == "codex"
+                && request.get("edit").is_some();
+            #[cfg(any(windows, target_os = "linux"))]
+            let tool =
+                executor.claim_pipe_tools(id, now, original.get("toolBindings"), !edit_tools);
             let (status, code) = if !requests::exec_start(value) {
                 (400, "INVALID_WORKER_TASK")
             } else if config.is_none_or(|cfg| cfg.directory(&request["plan"]).is_none()) {
@@ -457,7 +464,7 @@ pub fn respond(
                                         && request["edit"].is_array()))
                                 && request["inputs"].is_array()
                                 && request["plan"]["kind"] != "triage"
-                                && tool.as_ref().is_ok_and(Option::is_none)
+                                && (edit_tools || tool.as_ref().is_ok_and(Option::is_none))
                         }
                         _ => false,
                     }

@@ -310,6 +310,15 @@ impl Bindings {
         manifest: Option<&[(String, Uuid)]>,
         now: Instant,
     ) -> Result<Option<Endpoints>, Error> {
+        self.claim_pipe(id, manifest, true, now)
+    }
+    pub fn claim_pipe(
+        &mut self,
+        id: Uuid,
+        manifest: Option<&[(String, Uuid)]>,
+        readonly: bool,
+        now: Instant,
+    ) -> Result<Option<Endpoints>, Error> {
         self.expire(now);
         if self.spent.contains(&id) {
             return Err(Error::Expired);
@@ -317,7 +326,7 @@ impl Bindings {
         if manifest.is_none() && !self.pending.contains_key(&id) {
             return Ok(None);
         }
-        self.start(id, manifest, true, now)?;
+        self.start(id, manifest, readonly, now)?;
         let group = self.active.remove(&id).ok_or(Error::Conflict)?;
         if group.values().any(|e| e.mode != Mode::Mcp) {
             return Err(Error::Forbidden);

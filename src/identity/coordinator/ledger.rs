@@ -21,6 +21,7 @@ CREATE TABLE events(
 PRAGMA user_version=1;";
 
 pub(super) struct Ledger {
+    dir: PathBuf,
     owner: String,
     instance: String,
     file: CheckedPath,
@@ -168,6 +169,7 @@ impl Ledger {
             sync_dir(root)?;
         }
         Ok(Self {
+            dir,
             owner,
             instance,
             file,
@@ -400,6 +402,52 @@ impl Coordinator {
     }
 }
 impl Turn<'_> {
+    pub(crate) fn tool_journal(
+        &self,
+        node: &str,
+        req: &Value,
+        namespace: &str,
+    ) -> io::Result<aaru_worker::recovery::Journal> {
+        use aaru_worker::recovery::{Journal, Scope};
+        require(
+            req["mode"] == "pipe"
+                && req["turn"]["adapterKind"] == "codex"
+                && req["turn"]["writeMode"] == "write"
+                && req.get("edit").is_some(),
+        )?;
+        let uuid = |v: &Value| {
+            Uuid::try_parse(v.as_str().unwrap_or_default()).map_err(|_| io::ErrorKind::InvalidInput)
+        };
+        let scope = Scope {
+            node,
+            project: req["plan"]["scope"]["projectId"]
+                .as_str()
+                .ok_or(io::ErrorKind::InvalidInput)?,
+            task: req["plan"]["scope"]["taskId"]
+                .as_str()
+                .ok_or(io::ErrorKind::InvalidInput)?,
+            session: uuid(&req["sessionId"])?,
+            turn: uuid(&req["turnId"])?,
+            execution: uuid(&req["id"])?,
+            generation: self.generation,
+            namespace,
+        };
+        require(self.key == scope.turn.to_string())?;
+        let dir = &self.ledger.dir;
+        self.ledger.file.verify()?;
+        self.ledger.anchor.verify()?;
+        private_dir(dir)?;
+        let name = format!("tool-{}-{}", self.key, hash(namespace));
+        let file = self
+            .ledger
+            .file
+            .directory
+            .create_journal(OsStr::new(&name))?;
+        file.sync_all()?;
+        sync_dir(dir)?;
+        self.ledger.file.verify()?;
+        Journal::open(file, scope)
+    }
     /// Duplex input arrives after exec.start. Keep the ordered digest, never the prompt.
     pub(crate) fn input(&self, frame: &Value) -> io::Result<()> {
         let payload = serde_json::to_vec(&(

@@ -64,7 +64,7 @@ fn offer(
             if let Some(&name) = PAIR
                 .iter()
                 .chain(TOOLS.iter())
-                .chain(["session.tools.namespaces.v1"].iter())
+                .chain(["session.tools.namespaces.v1", "session.tools.edit.v1"].iter())
                 .find(|name| **name == s.as_ref())
             {
                 selected.push(name);
@@ -83,6 +83,11 @@ fn offer(
 }
 
 impl Negotiation {
+    pub(super) fn edit_tools(&self) -> bool {
+        self.confirmed
+            .as_ref()
+            .is_some_and(|r| r.selected.contains(&"session.tools.edit.v1"))
+    }
     pub(super) fn namespaces(&self) -> bool {
         self.confirmed
             .as_ref()

@@ -132,6 +132,18 @@ impl Directory {
             .open(self.path.join(name))
     }
 
+    pub(super) fn create_journal(&self, name: &OsStr) -> io::Result<File> {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .access_mode(
+                windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            )
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(self.path.join(name))
+    }
+
     pub(super) fn create(&self, name: &OsStr) -> io::Result<File> {
         OpenOptions::new()
             .write(true)

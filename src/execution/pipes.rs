@@ -19,7 +19,7 @@ struct Bound {
     outbound: ReceiverBytes,
 }
 type ReceiverBytes = tokio::sync::mpsc::Receiver<Vec<u8>>;
-struct Link(Uuid, Channel);
+struct Link(Uuid, Channel, bool);
 impl Drop for Link {
     fn drop(&mut self) {
         self.1.close();
@@ -38,11 +38,21 @@ impl Executor {
             }
         }
     }
+    #[cfg(test)]
     pub(crate) fn claim_tools(
         &mut self,
         id: &str,
         now: Instant,
         manifest: Option<&Value>,
+    ) -> Result<Option<Endpoints>, ()> {
+        self.claim_pipe_tools(id, now, manifest, true)
+    }
+    pub(crate) fn claim_pipe_tools(
+        &mut self,
+        id: &str,
+        now: Instant,
+        manifest: Option<&Value>,
+        readonly: bool,
     ) -> Result<Option<Endpoints>, ()> {
         let Some(bindings) = &mut self.tools else {
             return if manifest.is_none() {
@@ -75,7 +85,7 @@ impl Executor {
             None => None,
         };
         bindings
-            .claim_read(id, list.as_deref(), now)
+            .claim_pipe(id, list.as_deref(), readonly, now)
             .map_err(|_| ())
     }
     pub(crate) fn tool_frame(
@@ -142,10 +152,16 @@ impl Executor {
                 }
                 bindings.revoke(id).map_err(|_| INVALID)?;
                 if let Some(pipe) = route {
-                    for link in &pipe.links {
-                        link.1.close();
+                    // A plugin account can be withdrawn independently of the
+                    // session. Only core revocation terminates the entire pipe.
+                    if let Some(plugin) = pipe.links.iter().find(|link| link.0 == id && !link.2) {
+                        plugin.1.close();
+                    } else {
+                        for link in &pipe.links {
+                            link.1.close();
+                        }
+                        pipe.cancel.store(true, Ordering::Release);
                     }
-                    pipe.cancel.store(true, Ordering::Release);
                 }
             }
             "session.tools.result" => {
@@ -261,7 +277,13 @@ impl Executor {
             let (out, outbound) = tokio::sync::mpsc::channel(8);
             let channels = endpoints
                 .values()
-                .map(|e| Channel::new(e, true, None, out.clone()))
+                .map(|e| {
+                    if req["turn"]["writeMode"] == "write" {
+                        Channel::for_edit(e, out.clone())
+                    } else {
+                        Channel::new(e, true, None, out.clone())
+                    }
+                })
                 .collect();
             Some(Bound {
                 proof: self.codex_tools.clone().ok_or(403u16)?,
@@ -278,9 +300,9 @@ impl Executor {
                 .iter()
                 .flat_map(|b| {
                     b.endpoints
-                        .values()
+                        .iter()
                         .zip(&b.channels)
-                        .map(|(e, c)| Link(e.handle, c.clone()))
+                        .map(|((name, e), c)| Link(e.handle, c.clone(), name == "aaru"))
                 })
                 .collect(),
             session: req["sessionId"].as_str().unwrap().to_string(),
@@ -506,6 +528,24 @@ fn execute(
                 let reply = error(req, 409, "WORKER_TURN_CANCELLED");
                 ledger.finish(&reply, true)?;
                 return Ok(reply);
+            }
+            if let Some((_, _, bound)) = &service {
+                for ((namespace, endpoint), channel) in bound.endpoints.iter().zip(&bound.channels)
+                {
+                    if endpoint
+                        .tools()
+                        .any(|(_, a)| a == aaru_worker::bindings::Access::Write)
+                    {
+                        let ready = ledger
+                            .tool_journal(&cfg.node_id, req, namespace)
+                            .and_then(|journal| channel.attach(journal));
+                        if ready.is_err() {
+                            let reply = error(req, 409, "WORKER_RESULT_UNKNOWN");
+                            ledger.finish(&reply, true)?;
+                            return Ok(reply);
+                        }
+                    }
+                }
             }
             let mut running = if template.is_some() {
                 stage.launch_pty(
@@ -768,13 +808,14 @@ fn bound_start_is_single_use_and_never_falls_back_to_a_plain_launch() {
         "cancelled",
         "expired",
         "write",
+        "edit",
         "cli",
     ] {
         let mut executor = Executor::new(None);
         let now = Instant::now();
         let handle = Uuid::new_v4().to_string();
         let id = Uuid::new_v4().to_string();
-        let bind = json!({"type":"session.tools.bind","binding":handle,"executionRequestId":id,"requestId":Uuid::new_v4().to_string(),"version":1,"mode":if scenario=="cli"{"cli"}else{"mcp"},"maxBytes":4096,"tools":[{"name":"task_read","access":if scenario=="write"{"write"}else{"read"}}]});
+        let bind = json!({"type":"session.tools.bind","binding":handle,"executionRequestId":id,"requestId":Uuid::new_v4().to_string(),"version":1,"mode":if scenario=="cli"{"cli"}else{"mcp"},"maxBytes":4096,"tools":[{"name":"task_read","access":if matches!(scenario,"write"|"edit"){"write"}else{"read"}}]});
         executor
             .tool_frame(
                 "session.tools.bind",
@@ -807,8 +848,8 @@ fn bound_start_is_single_use_and_never_falls_back_to_a_plain_launch() {
             "expired" => when += Duration::from_secs(10),
             _ => {}
         }
-        let result = executor.claim_tools(&id, when, None);
-        if scenario == "start" {
+        let result = executor.claim_pipe_tools(&id, when, None, scenario != "edit");
+        if matches!(scenario, "start" | "edit") {
             assert_eq!(result.unwrap().unwrap()["aaru"].handle.to_string(), handle);
         } else {
             assert!(result.is_err());
