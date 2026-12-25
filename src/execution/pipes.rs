@@ -2,7 +2,7 @@
 use super::*;
 use aaru_worker::duplex::{Event as PipeEvent, Fault, Stream};
 use aaru_worker::{
-    bindings::{Bindings, Endpoint},
+    bindings::{Bindings, Endpoints},
     tool_channel::Channel,
 };
 use std::{
@@ -13,8 +13,8 @@ use uuid::Uuid;
 
 struct Bound {
     proof: RunnerProof,
-    endpoint: Endpoint,
-    channel: Channel,
+    endpoints: Endpoints,
+    channels: Vec<Channel>,
     outbound: ReceiverBytes,
 }
 type ReceiverBytes = tokio::sync::mpsc::Receiver<Vec<u8>>;
@@ -31,18 +31,50 @@ impl Executor {
             bindings.withdraw();
         }
         for pipe in self.pipes.values() {
-            if let Some(link) = &pipe.link {
+            for link in &pipe.links {
                 link.1.close();
                 pipe.cancel.store(true, Ordering::Release);
             }
         }
     }
-    pub(crate) fn claim_tools(&mut self, id: &str, now: Instant) -> Result<Option<Endpoint>, ()> {
+    pub(crate) fn claim_tools(
+        &mut self,
+        id: &str,
+        now: Instant,
+        manifest: Option<&Value>,
+    ) -> Result<Option<Endpoints>, ()> {
         let Some(bindings) = &mut self.tools else {
-            return Ok(None);
+            return if manifest.is_none() {
+                Ok(None)
+            } else {
+                Err(())
+            };
+        };
+        let id = Uuid::try_parse(id).map_err(|_| ())?;
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Entry {
+            namespace: String,
+            binding: String,
+        }
+        let list = match manifest {
+            Some(v) => match serde_json::from_value::<Vec<Entry>>(v.clone()) {
+                Ok(entries) if (1..=16).contains(&entries.len()) => Some(
+                    entries
+                        .into_iter()
+                        .map(|e| Uuid::try_parse(&e.binding).map(|handle| (e.namespace, handle)))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|_| bindings.cancel_pending(id))?,
+                ),
+                _ => {
+                    bindings.cancel_pending(id);
+                    return Err(());
+                }
+            },
+            None => None,
         };
         bindings
-            .claim_core(Uuid::try_parse(id).map_err(|_| ())?, now)
+            .claim_read(id, list.as_deref(), now)
             .map_err(|_| ())
     }
     pub(crate) fn tool_frame(
@@ -51,6 +83,7 @@ impl Executor {
         raw: &[u8],
         now: Instant,
         limit: usize,
+        namespaces: bool,
     ) -> Result<(), u16> {
         const INVALID: u16 = 4008;
         let bindings = match &mut self.tools {
@@ -63,6 +96,7 @@ impl Executor {
                         "workspace.isolation.v1",
                         "session.tools.v1",
                         "session.tools.manifest.v1",
+                        "session.tools.namespaces.v1",
                     ],
                     limit,
                 )
@@ -71,6 +105,14 @@ impl Executor {
         };
         bindings.set_limit(limit);
         if kind == "session.tools.bind" {
+            if !namespaces
+                && serde_json::from_slice::<Value>(raw)
+                    .map_err(|_| INVALID)?
+                    .get("namespace")
+                    .is_some()
+            {
+                return Err(INVALID);
+            }
             return bindings.bind(raw, now, |_| None).map_err(|_| INVALID);
         }
         let value: Value = serde_json::from_slice(raw).map_err(|_| INVALID)?;
@@ -78,7 +120,7 @@ impl Executor {
         let route = self
             .pipes
             .values()
-            .find(|p| p.link.as_ref().is_some_and(|link| link.0 == id));
+            .find(|p| p.links.iter().any(|link| link.0 == id));
         match kind {
             "session.tools.revoke" => {
                 #[derive(serde::Deserialize)]
@@ -99,14 +141,14 @@ impl Executor {
                 }
                 bindings.revoke(id).map_err(|_| INVALID)?;
                 if let Some(pipe) = route {
-                    if let Some(link) = &pipe.link {
+                    for link in &pipe.links {
                         link.1.close();
                     }
                     pipe.cancel.store(true, Ordering::Release);
                 }
             }
             "session.tools.result" => {
-                if let Some(link) = route.and_then(|p| p.link.as_ref()) {
+                if let Some(link) = route.and_then(|p| p.links.iter().find(|link| link.0 == id)) {
                     link.1.receive(raw);
                 }
             }
@@ -118,7 +160,7 @@ impl Executor {
 
 pub(super) struct Route {
     pty: bool,
-    link: Option<Link>,
+    links: Vec<Link>,
     session: String,
     turn: String,
     started: Arc<AtomicBool>,
@@ -205,7 +247,7 @@ impl Executor {
         }
         None
     }
-    pub(crate) fn open_pipe(&mut self, req: Value, endpoint: Option<Endpoint>) -> Result<(), u16> {
+    pub(crate) fn open_pipe(&mut self, req: Value, endpoint: Option<Endpoints>) -> Result<(), u16> {
         if self.jobs.len() >= 8 {
             return Err(429);
         }
@@ -214,13 +256,16 @@ impl Executor {
         let cancel = Arc::new(AtomicBool::new(false));
         let started = Arc::new(AtomicBool::new(false));
         let (input, rx) = sync_channel(16);
-        let bound = if let Some(endpoint) = endpoint {
+        let bound = if let Some(endpoints) = endpoint {
             let (out, outbound) = tokio::sync::mpsc::channel(8);
-            let channel = Channel::new(&endpoint, true, None, out);
+            let channels = endpoints
+                .values()
+                .map(|e| Channel::new(e, true, None, out.clone()))
+                .collect();
             Some(Bound {
                 proof: self.codex_tools.clone().ok_or(403u16)?,
-                endpoint,
-                channel,
+                endpoints,
+                channels,
                 outbound,
             })
         } else {
@@ -228,9 +273,15 @@ impl Executor {
         };
         let route = Route {
             pty: req["mode"] == "pty",
-            link: bound
-                .as_ref()
-                .map(|b| Link(b.endpoint.handle, b.channel.clone())),
+            links: bound
+                .iter()
+                .flat_map(|b| {
+                    b.endpoints
+                        .values()
+                        .zip(&b.channels)
+                        .map(|(e, c)| Link(e.handle, c.clone()))
+                })
+                .collect(),
             session: req["sessionId"].as_str().unwrap().to_string(),
             turn: req["turnId"].as_str().unwrap().to_string(),
             started: started.clone(),
@@ -352,18 +403,18 @@ fn execute(
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?;
-                let names = bound
-                    .endpoint
-                    .tools()
-                    .map(|(name, _)| name)
-                    .collect::<Vec<_>>();
-                let (endpoint, config) = {
-                    let _guard = rt.enter();
-                    stage.codex_relay(&names)?
-                };
-                let index = args.len() - 3;
-                args.splice(index..index, ["-c".into(), config]);
-                Some((rt, endpoint, bound))
+                let mut relays = Vec::new();
+                for (namespace, e) in &bound.endpoints {
+                    let names = e.tools().map(|(name, _)| name).collect::<Vec<_>>();
+                    let (endpoint, config) = {
+                        let _guard = rt.enter();
+                        stage.codex_relay(namespace, &names)?
+                    };
+                    let index = args.len() - 3;
+                    args.splice(index..index, ["-c".into(), config]);
+                    relays.push(endpoint);
+                }
+                Some((rt, relays, bound))
             } else {
                 None
             };
@@ -439,7 +490,7 @@ struct Inputs {
     rx: Receiver<Value>,
     service: Option<(
         tokio::runtime::Runtime,
-        crate::isolation::tool::Endpoint,
+        Vec<crate::isolation::tool::Endpoint>,
         Bound,
     )>,
 }
@@ -473,10 +524,13 @@ fn pump(
         (None, Some(&run.child))
     };
     let mut dispatch = service.map(|(runtime, endpoint, bound)| {
-        let task = endpoint.dispatch(
-            owner.expect("pipe-only relay"),
-            bound.channel,
-            bound.endpoint.max_bytes,
+        let process = owner.expect("pipe-only relay");
+        let task = futures_util::future::try_join_all(
+            endpoint
+                .into_iter()
+                .zip(bound.channels)
+                .zip(bound.endpoints.into_values())
+                .map(|((relay, channel), e)| relay.dispatch(process, channel, e.max_bytes)),
         );
         (runtime, Box::pin(task), bound.outbound)
     });
@@ -609,7 +663,13 @@ fn bound_start_is_single_use_and_never_falls_back_to_a_plain_launch() {
         let id = Uuid::new_v4().to_string();
         let bind = json!({"type":"session.tools.bind","binding":handle,"executionRequestId":id,"requestId":Uuid::new_v4().to_string(),"version":1,"mode":if scenario=="cli"{"cli"}else{"mcp"},"maxBytes":4096,"tools":[{"name":"task_read","access":if scenario=="write"{"write"}else{"read"}}]});
         executor
-            .tool_frame("session.tools.bind", bind.to_string().as_bytes(), now, 4096)
+            .tool_frame(
+                "session.tools.bind",
+                bind.to_string().as_bytes(),
+                now,
+                4096,
+                false,
+            )
             .unwrap();
         let mut when = now;
         match scenario {
@@ -621,6 +681,7 @@ fn bound_start_is_single_use_and_never_falls_back_to_a_plain_launch() {
                         revoke.to_string().as_bytes(),
                         now,
                         4096,
+                        false,
                     )
                     .unwrap();
             }
@@ -633,16 +694,16 @@ fn bound_start_is_single_use_and_never_falls_back_to_a_plain_launch() {
             "expired" => when += Duration::from_secs(10),
             _ => {}
         }
-        let result = executor.claim_tools(&id, when);
+        let result = executor.claim_tools(&id, when, None);
         if scenario == "start" {
-            assert_eq!(result.unwrap().unwrap().handle.to_string(), handle);
+            assert_eq!(result.unwrap().unwrap()["aaru"].handle.to_string(), handle);
         } else {
             assert!(result.is_err());
         }
-        assert!(executor.claim_tools(&id, when).is_err());
+        assert!(executor.claim_tools(&id, when, None).is_err());
         assert!(
             executor
-                .claim_tools(&Uuid::new_v4().to_string(), when)
+                .claim_tools(&Uuid::new_v4().to_string(), when, None)
                 .unwrap()
                 .is_none()
         );

@@ -97,7 +97,7 @@ impl Endpoint {
     }
 }
 
-type Endpoints = BTreeMap<String, Endpoint>;
+pub type Endpoints = BTreeMap<String, Endpoint>;
 struct Pending {
     created: Instant,
     multiple: bool,
@@ -304,24 +304,25 @@ impl Bindings {
         self.active.clear();
         self.recovery.clear();
     }
-    pub fn claim_core(&mut self, id: Uuid, now: Instant) -> Result<Option<Endpoint>, Error> {
+    pub fn claim_read(
+        &mut self,
+        id: Uuid,
+        manifest: Option<&[(String, Uuid)]>,
+        now: Instant,
+    ) -> Result<Option<Endpoints>, Error> {
         self.expire(now);
         if self.spent.contains(&id) {
             return Err(Error::Expired);
         }
-        if !self.pending.contains_key(&id) {
+        if manifest.is_none() && !self.pending.contains_key(&id) {
             return Ok(None);
         }
-        self.start(id, None, true, now)?;
-        let endpoint = self
-            .active
-            .remove(&id)
-            .and_then(|mut group| group.remove("aaru"))
-            .ok_or(Error::Conflict)?;
-        if endpoint.mode != Mode::Mcp {
+        self.start(id, manifest, true, now)?;
+        let group = self.active.remove(&id).ok_or(Error::Conflict)?;
+        if group.values().any(|e| e.mode != Mode::Mcp) {
             return Err(Error::Forbidden);
         }
-        Ok(Some(endpoint))
+        Ok(Some(group))
     }
     pub fn endpoint(&self, id: Uuid, namespace: &str) -> Option<&Endpoint> {
         self.active.get(&id)?.get(namespace)

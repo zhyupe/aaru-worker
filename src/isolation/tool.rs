@@ -205,11 +205,23 @@ impl Stage {
         io::copy(&mut file, &mut digest)?;
         Ok(digest.finalize().into())
     }
-    pub(crate) fn codex_relay(&self, tools: &[&str]) -> io::Result<(Endpoint, String)> {
+    pub(crate) fn codex_relay(
+        &self,
+        namespace: &str,
+        tools: &[&str],
+    ) -> io::Result<(Endpoint, String)> {
         let endpoint = self.endpoint()?;
         let filename = format!("aaru-session{}", std::env::consts::EXE_SUFFIX);
         let target = self.root.join("runtime").join(&filename);
-        fs::copy(std::env::current_exe()?, &target)?;
+        require(
+            !namespace.is_empty()
+                && namespace
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_-".contains(&c)),
+        )?;
+        if !target.try_exists()? {
+            fs::copy(std::env::current_exe()?, &target)?;
+        }
         #[cfg(windows)]
         let command = target
             .to_str()
@@ -219,7 +231,7 @@ impl Stage {
         #[cfg(target_os = "linux")]
         let command = format!("/runtime/{filename}");
         let config = format!(
-            "mcp_servers.aaru={{ command = {}, args = {}, enabled_tools = {} }}",
+            "mcp_servers.{namespace}={{ command = {}, args = {}, enabled_tools = {} }}",
             json!(command),
             json!(endpoint.args()),
             json!(tools)
@@ -232,7 +244,7 @@ pub async fn codex_catalog(binary: &Path) -> io::Result<[u8; 32]> {
     let stage = Stage::new(&std::env::temp_dir(), binary, false)?;
     let digest = stage.runner_digest()?;
     let name = format!("probe_{}", Uuid::new_v4().simple());
-    let (endpoint, config) = stage.codex_relay(&[&name])?;
+    let (endpoint, config) = stage.codex_relay("aaru", &[&name])?;
     let args = [
         "app-server",
         "-c",

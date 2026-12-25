@@ -219,6 +219,7 @@ pub(super) fn exec_start(v: &Json) -> bool {
             paths,
             inputs,
             edit,
+            bindings,
         ],
     ) = request(
         v,
@@ -231,6 +232,7 @@ pub(super) fn exec_start(v: &Json) -> bool {
             "runnerExclusions",
             "inputs",
             "edit",
+            "toolBindings",
         ],
     )
     else {
@@ -239,6 +241,7 @@ pub(super) fn exec_start(v: &Json) -> bool {
     plan(workspace)
         && uuid_field(session)
         && uuid_field(id)
+        && bindings.is_none_or(|items| array(items,1,16,|v| matches!(strict(v,["namespace","binding"]),Some([Some(ns),Some(handle)]) if text(ns).is_some() && uuid_field(handle))))
         && edit.is_none_or(|e| {
             let Some([Some(slug), Some(path)]) = strict(e, ["repoSlug", "path"]) else {
                 return false;

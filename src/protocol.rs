@@ -310,7 +310,7 @@ pub fn respond(
         if config.is_none() || raw.len() > limit.min(MAX_CONTROL) {
             return Err(INVALID_MESSAGE);
         }
-        executor.tool_frame(kind.as_ref(), raw, now, limit)?;
+        executor.tool_frame(kind.as_ref(), raw, now, limit, negotiation.namespaces())?;
         return Ok(None);
     }
     let id = id
@@ -360,7 +360,7 @@ pub fn respond(
                 .filter(|x| requests::uuid(x))
                 .ok_or(INVALID_MESSAGE)?;
             #[cfg(any(windows, target_os = "linux"))]
-            let tool = executor.claim_tools(id, now);
+            let tool = executor.claim_tools(id, now, original.get("toolBindings"));
             let (status, code) = if !requests::exec_start(value) {
                 (400, "INVALID_WORKER_TASK")
             } else if config.is_none_or(|cfg| cfg.directory(&request["plan"]).is_none()) {
