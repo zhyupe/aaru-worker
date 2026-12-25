@@ -176,6 +176,15 @@ fn binding(v: &Json, session: &Json) -> bool {
                 .is_ok_and(|v| (1..=9007199254740991).contains(&v)))
 }
 
+fn view_input(v: &Json) -> bool {
+    let Some([Some(slug), snapshot, paths]) = strict(v, ["repoSlug", "snapshot", "paths"]) else {
+        return false;
+    };
+    repository::repository_slug(slug)
+        && snapshot.is_none_or(repository::sha)
+        && paths.is_none_or(|a| array(a, 0, 250, repository::resource_path))
+}
+
 pub(super) fn exec_start(v: &Json) -> bool {
     let Some(
         [
@@ -185,6 +194,7 @@ pub(super) fn exec_start(v: &Json) -> bool {
             Some(mode),
             Some(settings),
             paths,
+            inputs,
         ],
     ) = request(
         v,
@@ -195,6 +205,7 @@ pub(super) fn exec_start(v: &Json) -> bool {
             "mode",
             "turn",
             "runnerExclusions",
+            "inputs",
         ],
     )
     else {
@@ -203,6 +214,7 @@ pub(super) fn exec_start(v: &Json) -> bool {
     plan(workspace)
         && uuid_field(session)
         && uuid_field(id)
+        && inputs.is_none_or(|a| array(a, 0, 128, view_input))
         && text(mode).as_deref() == Some("pipe")
         && turn(settings)
         && paths.is_none_or(exclusions)

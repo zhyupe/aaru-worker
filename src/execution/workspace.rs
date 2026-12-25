@@ -493,6 +493,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let source = canonical(root.path()).unwrap();
         git(&source, &["init", "-b", "main"]).unwrap();
+        std::fs::write(source.join("tracked"), "base").unwrap();
+        std::fs::write(source.join("omitted"), "other").unwrap();
+        git(&source, &["add", "tracked", "omitted"]).unwrap();
         git(
             &source,
             &[
@@ -532,18 +535,36 @@ mod tests {
         {
             let stop = AtomicBool::new(false);
             let dest = source.join("view");
+            let sha = snap["sha"].as_str().unwrap();
+            let selection = json!([{"repoSlug":"fixture","snapshot":sha,"paths":["tracked"]}]);
+            let isolated = source.join("isolated");
+            copy_inputs(&read, &selection, &work, &isolated, &stop).unwrap();
+            let snapshot_path = Path::new("snapshots/fixture").join(sha);
+            assert_eq!(
+                std::fs::read_to_string(isolated.join(&snapshot_path).join("tracked")).unwrap(),
+                "base"
+            );
+            assert!(!isolated.join(&snapshot_path).join("omitted").exists());
+            std::fs::write(work.join(&snapshot_path).join("tracked"), "tampered").unwrap();
+            assert!(
+                copy_inputs(&read, &selection, &work, &source.join("tampered"), &stop).is_err()
+            );
             std::fs::write(path.join(".gitignore"), "private\n").unwrap();
             std::fs::write(path.join("private"), "hidden").unwrap();
-            copy_inputs(&plan, &work, &dest, &stop).unwrap();
+            copy_inputs(&plan, &Value::Null, &work, &dest, &stop).unwrap();
             let copied = dest.join("repos/fixture");
             assert_eq!(
                 std::fs::read_to_string(copied.join("pending")).unwrap(),
                 "local"
             );
             assert!(!copied.join("private").exists() && !copied.join(".git").exists());
-            assert!(copy_inputs(&read, &work, &source.join("invalid"), &stop).is_err());
+            assert!(
+                copy_inputs(&read, &Value::Null, &work, &source.join("invalid"), &stop).is_err()
+            );
             std::fs::hard_link(path.join("private"), path.join("alias")).unwrap();
-            assert!(copy_inputs(&plan, &work, &source.join("linked"), &stop).is_err());
+            assert!(
+                copy_inputs(&plan, &Value::Null, &work, &source.join("linked"), &stop).is_err()
+            );
         }
         git(&path, &["switch", "-c", "different"]).unwrap();
         assert!(prepare(&plan, &work, true).is_err());

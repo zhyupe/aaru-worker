@@ -137,6 +137,7 @@ pub struct Executor {
     pub discovery_offered: bool,
     pub execution_v2: bool,
     pub read_pipes: bool,
+    pub read_views: bool,
     #[cfg(any(windows, target_os = "linux"))]
     pipes: HashMap<String, pipes::Route>,
     pending_check: Option<JoinHandle<()>>,
@@ -156,6 +157,7 @@ impl Executor {
             discovery_offered: false,
             execution_v2: false,
             read_pipes: false,
+            read_views: false,
             #[cfg(any(windows, target_os = "linux"))]
             pipes: HashMap::new(),
             pending_check: None,
@@ -166,7 +168,7 @@ impl Executor {
     }
 
     #[cfg(any(windows, target_os = "linux"))]
-    pub fn check_isolation(&mut self, mut response: Value) -> Result<(), u16> {
+    pub fn check_isolation(&mut self, mut response: Value, views: bool) -> Result<(), u16> {
         self.execution_v2 = false;
         if self
             .pending_check
@@ -182,6 +184,7 @@ impl Executor {
                 "pipe":false,"pty":false,"processTree":"none","fsIsolation":"none","protectedWrites":false,"resourceCoordinator":"none"
             }));
             if proof["pipe"]==true&&let Ok(coordinator)=config.coordinator(){
+                if views {proof["readViewVersion"]=json!(1);}
                 proof["resourceCoordinator"]=json!("node-v1");
                 proof["coordinationDomain"]=json!(coordinator.domain());
             }
@@ -214,6 +217,8 @@ impl Executor {
             if id == "probe.result" {
                 self.execution_v2 = serde_json::from_slice::<Value>(&data)
                     .is_ok_and(|v| v["executionVersion"] == 2);
+                self.read_views = serde_json::from_slice::<Value>(&data)
+                    .is_ok_and(|v| v["executionCapabilities"]["readViewVersion"] == 1);
                 self.read_pipes = serde_json::from_slice::<Value>(&data).is_ok_and(|v| {
                     v["executionCapabilities"]["pipe"] == true
                         && v["executionCapabilities"]["resourceCoordinator"] == "node-v1"

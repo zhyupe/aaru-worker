@@ -214,7 +214,10 @@ pub fn respond(
             executor.execution_v2 = false;
             #[cfg(any(windows, target_os = "linux"))]
             if config.is_some() && probe["executionVersions"] == serde_json::json!([2]) {
-                executor.check_isolation(serde_json::to_value(&reply).map_err(|_| PARSE_ERROR)?)?;
+                executor.check_isolation(
+                    serde_json::to_value(&reply).map_err(|_| PARSE_ERROR)?,
+                    probe["readViewVersions"] == serde_json::json!([1]),
+                )?;
                 return Ok(None);
             }
             let bytes = serde_json::to_vec(&reply).map_err(|_| PARSE_ERROR)?;
@@ -280,8 +283,10 @@ pub fn respond(
                 if executor.read_pipes
                     && request["turn"]["writeMode"] == "readonly"
                     && request["plan"]["repos"].as_array().is_some_and(|repos| {
-                        repos.iter().all(|repo| repo["read"] != true)
-                            && (repos.is_empty() || request["plan"]["kind"] != "triage")
+                        repos.is_empty()
+                            || (executor.read_views
+                                && request["inputs"].is_array()
+                                && request["plan"]["kind"] != "triage")
                     })
                 {
                     let result = executor.open_pipe(request.clone());

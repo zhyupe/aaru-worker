@@ -181,7 +181,13 @@ fn execute(
                 return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
             }
             let _pins = cfg.pin_work(&work, &req["plan"])?;
-            super::workspace::copy_inputs(&req["plan"], &work, &stage.input(), stop)?;
+            super::workspace::copy_inputs(
+                &req["plan"],
+                &req["inputs"],
+                &work,
+                &stage.input(),
+                stop,
+            )?;
             if stop.load(Ordering::Acquire) || !cfg.current() {
                 return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
             }

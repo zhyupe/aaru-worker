@@ -23,7 +23,7 @@ fn repo(v: &Json) -> bool {
     })
 }
 
-fn sha(v: &Json) -> bool {
+pub(super) fn sha(v: &Json) -> bool {
     text(v).is_some_and(|s| {
         matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     })
@@ -100,7 +100,7 @@ fn remote(v: &Json, preparation: bool) -> bool {
     valid_name && repository_url(url)
 }
 
-fn resource_path(v: &Json) -> bool {
+pub(super) fn resource_path(v: &Json) -> bool {
     text(v).is_some_and(|s| {
         s.encode_utf16().nth(1024).is_none()
             && !s.chars().any(|c| c.is_control() || matches!(c, '\\' | ':'))
