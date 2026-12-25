@@ -460,7 +460,9 @@ pub(crate) fn attachment(path: &Path, data: Option<&[u8]>) -> io::Result<Vec<u8>
     let mut bytes = Vec::new();
     target.open()?.take(LIMIT + 1).read_to_end(&mut bytes)?;
     target.verify()?;
-    require(bytes.len() <= LIMIT as usize)?;
+    if bytes.len() > LIMIT as usize {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
     if data.is_some_and(|d| d != bytes) {
         return Err(io::ErrorKind::AlreadyExists.into());
     }

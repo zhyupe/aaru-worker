@@ -80,7 +80,15 @@ impl Config {
         let path = dir.join(file);
         if read {
             let _pins = self.pin_work(&dir, plan).ok()?;
-            let data = identity::attachment(&path, None).ok()?;
+            let data = match identity::attachment(&path, None) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == io::ErrorKind::FileTooLarge => {
+                    return Some(
+                        json!({"type":"task.error","id":id,"status":413,"code":"HANDOFF_FILE_TOO_LARGE","message":"Handoff file exceeds 10 MiB"}),
+                    );
+                }
+                Err(_) => return None,
+            };
             Some(json!({"type":"handoff.data","id":id,"data":STANDARD.encode(data)}))
         } else {
             let bytes = STANDARD.decode(req["data"].as_str()?).ok()?;
