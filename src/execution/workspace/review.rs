@@ -1,5 +1,6 @@
 //! Read-only checks of previously captured candidates. Do not refresh refs or
 //! change the index, worktree or publication policy while inspecting a commit.
+mod graph;
 use super::*;
 use sha2::{Digest, Sha256};
 use std::{
@@ -29,7 +30,7 @@ fn canonical_url(raw: &str) -> io::Result<String> {
     Ok(url.into())
 }
 
-fn remote_digest(dir: &Path, item: &Value, remote: &str) -> io::Result<String> {
+fn remote_url(dir: &Path, item: &Value, remote: &str) -> io::Result<Option<String>> {
     let mut registered = item["remotes"]
         .as_array()
         .ok_or(io::ErrorKind::InvalidData)?
@@ -39,7 +40,7 @@ fn remote_digest(dir: &Path, item: &Value, remote: &str) -> io::Result<String> {
     require(registered.next().is_none() && (expected.is_some() || remote == "origin"))?;
     let names = git(dir, &["remote"])?;
     if remote == "origin" && expected.is_none() && !names.lines().any(|n| n == remote) {
-        return Ok(format!("{:x}", Sha256::digest([])));
+        return Ok(None);
     }
     let fetch = git(dir, &["remote", "get-url", "--all", "--", remote])?;
     let push = git(dir, &["remote", "get-url", "--push", "--all", "--", remote])?;
@@ -64,7 +65,7 @@ fn remote_digest(dir: &Path, item: &Value, remote: &str) -> io::Result<String> {
                 == canonical_url(expected["url"].as_str().ok_or(io::ErrorKind::InvalidData)?)?,
         )?;
     }
-    Ok(format!("{:x}", Sha256::digest(actual.as_bytes())))
+    Ok(Some(actual.to_owned()))
 }
 
 fn head(
@@ -131,12 +132,9 @@ fn inspect(plan: &Value, work: &Path, request: &Value, stop: &AtomicBool) -> io:
         let (_, sha) = head(work, get(&request["repo"])?, branch, &request["head"])?;
         return Ok(json!({"op":"verify","sha":sha}));
     }
-    require(
-        request["op"] == "review"
-            && request["capture"] == false
-            && request["items"][0]["repo"] == request["repo"],
-    )?;
+    require(request["op"] == "review" && request["items"][0]["repo"] == request["repo"])?;
     let mut items = vec![];
+    let mut locations = vec![];
     let mut seen = HashSet::new();
     for item in request["items"]
         .as_array()
@@ -160,8 +158,17 @@ fn inspect(plan: &Value, work: &Path, request: &Value, stop: &AtomicBool) -> io:
         let remote_ref = format!("refs/remotes/{remote}/{base}");
         git(&dir, &["check-ref-format", &base_ref])?;
         git(&dir, &["check-ref-format", &remote_ref])?;
+        let url = remote_url(&dir, item, remote)?;
+        if request["capture"] == true {
+            let origin = url
+                .as_deref()
+                .or_else(|| repo["sourceDir"].as_str())
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            locations.push(graph::Location::parse(origin, &dir, None)?);
+        }
+        let digest = format!("{:x}", Sha256::digest(url.unwrap_or_default().as_bytes()));
         let mut row = json!({"repo":item["repo"],"head":sha,"baseBranch":base,"baseHead":commit(&dir,&base_ref)?,
-            "dependsOnRepos":item["dependsOnRepos"],"remoteUrlDigest":remote_digest(&dir,item,remote)?});
+            "dependsOnRepos":item["dependsOnRepos"],"remoteUrlDigest":digest});
         if git(&dir, &["for-each-ref", "--format=%(refname)", &remote_ref])?
             .lines()
             .any(|r| r == remote_ref)
@@ -170,6 +177,9 @@ fn inspect(plan: &Value, work: &Path, request: &Value, stop: &AtomicBool) -> io:
             row["remoteBaseRef"] = json!(remote_ref);
         }
         items.push(row);
+    }
+    if request["capture"] == true {
+        graph::capture(work, &mut items, locations, stop)?;
     }
     Ok(json!({"op":"review","items":items}))
 }

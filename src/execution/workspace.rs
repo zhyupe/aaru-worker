@@ -49,14 +49,32 @@ fn git(dir: &Path, args: &[&str]) -> io::Result<String> {
                 "core.hooksPath=/dev/null"
             },
         ]);
-    if args.starts_with(&["worktree", "add"]) || args.starts_with(&["switch"]) {
+    let merge = args.starts_with(&["--no-replace-objects", "merge-tree"]);
+    // A merge simulation must not publish objects to either checkout.
+    let _scratch = if merge {
+        let scratch = tempfile::tempdir()?;
+        let store = common(dir)?.join("objects");
+        let entries = std::env::join_paths([store]).map_err(|_| io::ErrorKind::InvalidInput)?;
+        cmd.env("GIT_OBJECT_DIRECTORY", scratch.path())
+            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", entries);
+        Some(scratch)
+    } else {
+        None
+    };
+    if merge || args.starts_with(&["worktree", "add"]) || args.starts_with(&["switch"]) {
         let mut config = Command::new(cmd.get_program());
+        for (key, value) in cmd.get_envs() {
+            match value {
+                Some(value) => config.env(key, value),
+                None => config.env_remove(key),
+            };
+        }
         config.current_dir(dir).args([
             "config",
             "--null",
             "--name-only",
             "--get-regexp",
-            r"^filter\..*\.(smudge|process|clean)$",
+            r"^(filter\..*\.(smudge|process|clean|required)|merge\..*\.driver)$",
         ]);
         let result = config.output()?;
         require(result.status.success() || result.status.code() == Some(1))?;
@@ -66,7 +84,12 @@ fn git(dir: &Path, args: &[&str]) -> io::Result<String> {
                 key.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b)),
             )?;
-            cmd.arg("-c").arg(format!("{key}="));
+            let value = if key.ends_with(".required") || key.starts_with("merge.") {
+                "false"
+            } else {
+                ""
+            };
+            cmd.arg("-c").arg(format!("{key}={value}"));
         }
     }
     let result = cmd.args(args).output()?;
@@ -523,6 +546,9 @@ mod tests {
             let check = |req: &Value| review::check(&plan, &work, req, &stop);
             assert_eq!(check(&verify).unwrap()["sha"], head);
             let mut review = json!({"op":"review","repo":"fixture","branch":"task/t","capture":false,"items":[{"repo":"fixture","candidateSha":head,"remote":"origin","remotes":[],"dependsOnRepos":[]} ]});
+            review["capture"] = json!(true);
+            assert_eq!(check(&review).unwrap()["items"][0]["head"], head);
+            review["capture"] = json!(false);
             let local = check(&review).unwrap();
             assert_eq!(local["items"][0]["baseHead"], head);
             assert!(local["items"][0].get("remoteBaseHead").is_none());
