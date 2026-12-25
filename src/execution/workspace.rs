@@ -1,7 +1,11 @@
 use super::*;
 mod cleanup;
+#[cfg(any(windows, target_os = "linux"))]
+mod view;
 use crate::identity::{canonical, contains};
 use std::path::Path;
+#[cfg(any(windows, target_os = "linux"))]
+pub(super) use view::copy_inputs;
 
 fn require(ok: bool) -> io::Result<()> {
     if ok {
@@ -144,21 +148,26 @@ fn checkout(plan: &Value, dir: &Path, write: bool, start: Option<&str>) -> io::R
                 )?;
             }
         }
-        let _pin = identity::workspace(&path, &mut Command::new(""))?;
-        let listing = git(source, &["worktree", "list", "--porcelain", "-z"])?;
-        require(listing.split("\0\0").any(|row| {
-            let mut fields = row.split('\0');
-            fields
-                .next()
-                .and_then(|s| s.strip_prefix("worktree "))
-                .is_some_and(|p| same(Path::new(p), &path))
-                && fields.any(|s| s.strip_prefix("branch ") == Some(reference.as_str()))
-        }))?;
-        require(
-            same(&store, &common(&path)?)
-                && git(&path, &["symbolic-ref", "HEAD"])?.trim_end() == reference,
-        )?;
+        verify_checkout(source, &store, &path, &reference)?;
     }
+    Ok(())
+}
+
+fn verify_checkout(source: &Path, store: &Path, path: &Path, reference: &str) -> io::Result<()> {
+    let _pin = identity::workspace(path, &mut Command::new(""))?;
+    let listing = git(source, &["worktree", "list", "--porcelain", "-z"])?;
+    require(listing.split("\0\0").any(|row| {
+        let mut fields = row.split('\0');
+        fields
+            .next()
+            .and_then(|s| s.strip_prefix("worktree "))
+            .is_some_and(|p| same(Path::new(p), path))
+            && fields.any(|s| s.strip_prefix("branch ") == Some(reference))
+    }))?;
+    require(
+        same(store, &common(path)?)
+            && git(path, &["symbolic-ref", "HEAD"])?.trim_end() == reference,
+    )?;
     Ok(())
 }
 
@@ -519,6 +528,23 @@ mod tests {
             std::fs::read_to_string(path.join("pending")).unwrap(),
             "local"
         );
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let stop = AtomicBool::new(false);
+            let dest = source.join("view");
+            std::fs::write(path.join(".gitignore"), "private\n").unwrap();
+            std::fs::write(path.join("private"), "hidden").unwrap();
+            copy_inputs(&plan, &work, &dest, &stop).unwrap();
+            let copied = dest.join("repos/fixture");
+            assert_eq!(
+                std::fs::read_to_string(copied.join("pending")).unwrap(),
+                "local"
+            );
+            assert!(!copied.join("private").exists() && !copied.join(".git").exists());
+            assert!(copy_inputs(&read, &work, &source.join("invalid"), &stop).is_err());
+            std::fs::hard_link(path.join("private"), path.join("alias")).unwrap();
+            assert!(copy_inputs(&plan, &work, &source.join("linked"), &stop).is_err());
+        }
         git(&path, &["switch", "-c", "different"]).unwrap();
         assert!(prepare(&plan, &work, true).is_err());
     }

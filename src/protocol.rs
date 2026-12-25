@@ -279,9 +279,10 @@ pub fn respond(
                 #[cfg(any(windows, target_os = "linux"))]
                 if executor.read_pipes
                     && request["turn"]["writeMode"] == "readonly"
-                    && request["plan"]["repos"]
-                        .as_array()
-                        .is_some_and(Vec::is_empty)
+                    && request["plan"]["repos"].as_array().is_some_and(|repos| {
+                        repos.iter().all(|repo| repo["read"] != true)
+                            && (repos.is_empty() || request["plan"]["kind"] != "triage")
+                    })
                 {
                     let result = executor.open_pipe(request.clone());
                     if result.is_ok() {

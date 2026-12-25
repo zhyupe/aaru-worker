@@ -59,6 +59,9 @@ impl Stage {
             private,
         })
     }
+    pub fn input(&self) -> PathBuf {
+        self.root.join("input")
+    }
     pub fn launch(self, args: &[String]) -> io::Result<Running> {
         let mut child = self.view.launch(args)?;
         let (input, output, err) = child.pipes()?;
