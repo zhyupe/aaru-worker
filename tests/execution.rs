@@ -43,7 +43,8 @@ fn uuid() -> String {
 
 #[test]
 fn reconnect_workspace_cancellation_and_isolation() {
-    let temp = tempfile::tempdir().unwrap();
+    // Executables in the OS temporary directory are deliberately not trusted.
+    let temp = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
     let root = temp.path();
     let work = root.join("work/tasks/t");
     fs::create_dir_all(&work).unwrap();

@@ -3,50 +3,6 @@ use crate::identity::{absolute_node_path, canonical, contains};
 use std::path::Path;
 
 impl Config {
-    pub fn runner(&self, turn: &Value, exclusions: &Value) -> Option<String> {
-        if !cfg!(any(windows, target_os = "linux")) || turn["ompQuota"] == true {
-            return None;
-        }
-        let kind = turn["adapterKind"].as_str()?;
-        if !matches!(kind, "codex" | "claude" | "omp") {
-            return None;
-        }
-        let pin = self.policy.pinned_runners.as_ref()?.get(kind)?;
-        let path = Path::new(pin);
-        let real = canonical(path).ok()?;
-        if turn["command"].as_str().is_some_and(|c| c != pin)
-            || !path.is_absolute()
-            || !path.is_file()
-            || !contains(path, &real)
-            || !contains(&real, path)
-            || self
-                .policy
-                .allowed_roots
-                .iter()
-                .any(|root| contains(Path::new(root), path))
-            || exclusions
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .any(|root| {
-                    contains(Path::new(root), path)
-                        || canonical(Path::new(root)).is_ok_and(|r| contains(&r, path))
-                })
-        {
-            return None;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = path.metadata().ok()?.permissions().mode();
-            if mode & 0o111 == 0 || mode & 0o022 != 0 {
-                return None;
-            }
-        }
-        Some(pin.clone())
-    }
-
     pub fn directory(&self, plan: &Value) -> Option<PathBuf> {
         let scope = &plan["scope"];
         let policy = &self.policy;
@@ -95,6 +51,12 @@ impl Config {
         let plan = &req["plan"];
         let turn = &req["turn"];
         let dir = self.directory(plan)?;
+        if !matches!(
+            turn["adapterKind"].as_str(),
+            Some("omp" | "codex" | "claude")
+        ) {
+            return None;
+        }
         let bin = self.runner(turn, &req["runnerExclusions"])?;
         let readonly = turn["writeMode"] == "readonly";
         if req.get("additional").is_some() || (!readonly && plan["kind"] == "triage") {

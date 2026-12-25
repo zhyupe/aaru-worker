@@ -284,9 +284,8 @@ pub async fn run(options: Options) -> Result<(), &'static str> {
     let pairing = token.is_some();
     let prepare = spawn_blocking(move || {
         let prepared = identity::prepare(&origin, policy.as_deref(), home.as_deref(), pairing)?;
-        let config = policy
-            .as_deref()
-            .map(|p| identity::execution(p, &origin))
+        let config = (policy.is_some() || home.is_some())
+            .then(|| identity::execution(policy.as_deref(), home.as_deref(), &origin))
             .transpose()?
             .map(std::sync::Arc::new);
         Ok::<_, &'static str>((origin, prepared, config))

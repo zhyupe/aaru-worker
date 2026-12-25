@@ -96,7 +96,7 @@ pub fn run() -> Result<(), &'static str> {
     let policy = std::env::var_os("AARU_WORKER_POLICY").map(std::path::PathBuf::from);
     let config = policy
         .as_deref()
-        .map(|path| crate::identity::execution(path, "stdio"))
+        .map(|path| crate::identity::execution(Some(path), None, "stdio"))
         .transpose()?;
     let send = writer()?;
     send(

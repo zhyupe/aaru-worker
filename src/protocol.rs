@@ -136,7 +136,15 @@ pub fn respond(
                         )
                         .is_some()
                     {
-                        inventory.capabilities.insert(kind.into(), "pinned".into());
+                        inventory.capabilities.insert(
+                            kind.into(),
+                            if cfg.policy.pinned_runners.is_some() {
+                                "pinned"
+                            } else {
+                                "discovered"
+                            }
+                            .into(),
+                        );
                     }
                 }
             }
@@ -180,7 +188,7 @@ pub fn respond(
                 id,
                 available: path.is_some(),
                 detail: if path.is_some() {
-                    "pinned"
+                    if config.is_some_and(|c| c.policy.pinned_runners.is_some()) {"pinned"} else {"discovered"}
                 } else {
                     "Worker 所有者尚未启用执行"
                 },

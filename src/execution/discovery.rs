@@ -1,0 +1,196 @@
+use super::*;
+use crate::identity::{absolute_node_path, canonical, contains};
+use std::{env, path::Path};
+
+fn executable(kind: &str) -> Option<String> {
+    let stem = match kind {
+        "codex" | "claude" | "omp" => kind,
+        "antigravity" => "agy",
+        _ => return None,
+    };
+    Some(format!("{}{}", stem, env::consts::EXE_SUFFIX))
+}
+
+fn directories() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    let mut roots: Vec<_> = ["ProgramFiles", "ProgramFiles(x86)"]
+        .iter()
+        .filter_map(env::var_os)
+        .map(PathBuf::from)
+        .collect();
+    #[cfg(windows)]
+    if let Some(local) = env::var_os("LOCALAPPDATA") {
+        roots.push(PathBuf::from(local).join("Programs"))
+    }
+    #[cfg(unix)]
+    let mut roots: Vec<_> = [
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/opt/homebrew/bin",
+        "/opt/aaru/bin",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .collect();
+    if let Some(home) = env::home_dir() {
+        for dir in [".local/bin", ".volta/bin", ".bun/bin"] {
+            roots.push(home.join(dir))
+        }
+        #[cfg(unix)]
+        roots.push(home.join(".npm-global/bin"));
+    }
+    roots.retain(|p| p.is_absolute());
+    roots
+}
+
+fn matches_name(s: &str, name: &str) -> bool {
+    if cfg!(windows) {
+        s.eq_ignore_ascii_case(name)
+            || name
+                .strip_suffix(".exe")
+                .is_some_and(|n| n.eq_ignore_ascii_case(s))
+    } else {
+        s == name
+    }
+}
+
+fn trusted(path: &Path, name: &str, blocked: &[PathBuf]) -> Option<String> {
+    let value = path.to_str()?;
+    if !absolute_node_path(value)
+        || !path.is_absolute()
+        || !matches_name(path.file_name()?.to_str()?, name)
+        || (cfg!(windows) && !value.to_ascii_lowercase().ends_with(".exe"))
+    {
+        return None;
+    }
+    let real = canonical(path).ok()?;
+    if !contains(path, &real)
+        || !contains(&real, path)
+        || blocked
+            .iter()
+            .any(|root| contains(root, path) || canonical(root).is_ok_and(|p| contains(&p, &real)))
+    {
+        return None;
+    }
+    for ancestor in path.ancestors() {
+        let m = ancestor.symlink_metadata().ok()?;
+        if m.is_symlink()
+            || (if ancestor == path {
+                !m.is_file()
+            } else {
+                !m.is_dir()
+            })
+        {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if m.uid() != 0 && m.uid() != rustix::process::geteuid().as_raw()
+                || m.mode() & 0o022 != 0
+            {
+                return None;
+            }
+            if ancestor == path
+                && (m.nlink() != 1
+                    || rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_err())
+            {
+                return None;
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if m.file_attributes() & 0x400 != 0 {
+                return None;
+            }
+        }
+    }
+    #[cfg(windows)]
+    if !crate::identity::single_executable(path) {return None}
+    Some(value.to_owned())
+}
+
+impl Config {
+    /// Only agent-bound nodes without a pin table may resolve a runner by name.
+    /// A missing entry in an explicit table is a denial, never a PATH lookup.
+    pub fn runner(&self, turn: &Value, exclusions: &Value) -> Option<String> {
+        if self.policy.allowed_roots.is_empty() || turn["ompQuota"] == true {
+            return None;
+        }
+        let kind = turn["adapterKind"].as_str()?;
+        let name = executable(kind)?;
+        let command = turn.get("command").and_then(Value::as_str);
+        let mut blocked: Vec<PathBuf> = self
+            .policy
+            .allowed_roots
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        blocked.push(self.records.parent()?.to_owned());
+        for raw in exclusions.as_array().into_iter().flatten() {
+            let path = PathBuf::from(raw.as_str()?);
+            if !path.is_absolute() {
+                return None;
+            }
+            blocked.push(path)
+        }
+        blocked.push(env::temp_dir());
+        for key in ["TMP", "TEMP", "TMPDIR"] {
+            if let Some(raw) = env::var_os(key)
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+            {
+                blocked.push(raw)
+            }
+        }
+        #[cfg(unix)]
+        blocked.extend([PathBuf::from("/tmp"), PathBuf::from("/var/tmp")]);
+        let resolve = |p: &Path| trusted(p, &name, &blocked);
+        if let Some(table) = &self.policy.pinned_runners {
+            let pin = table.get(kind)?;
+            if command.is_some_and(|c| c != pin) {
+                return None;
+            }
+            return resolve(Path::new(pin));
+        }
+        if self.policy.scope_mode.as_deref() != Some("agent_bound") {
+            return None;
+        }
+        if let Some(cmd) = command.filter(|c| !matches_name(c, &name)) {
+            return resolve(Path::new(cmd));
+        }
+        directories().iter().find_map(|d| resolve(&d.join(&name)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn runner_names_are_not_shell_commands() {
+        assert_eq!(
+            executable("antigravity").unwrap(),
+            format!("agy{}", env::consts::EXE_SUFFIX)
+        );
+        assert_eq!(executable("agy"), None);
+        assert_eq!(executable("pty"), None);
+        assert!(!matches_name("codex --model", "codex"));
+        assert!(trusted(Path::new("./codex"), "codex", &[]).is_none());
+    }
+    #[test]
+    fn named_runner_respects_exclusions() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join(executable("codex").unwrap());
+        std::fs::write(&path, "test").unwrap();
+        assert!(
+            trusted(
+                &path,
+                path.file_name().unwrap().to_str().unwrap(),
+                &[d.path().to_owned()]
+            )
+            .is_none()
+        );
+    }
+}

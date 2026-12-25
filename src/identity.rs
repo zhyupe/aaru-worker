@@ -88,11 +88,12 @@ fn state_dir() -> Result<PathBuf, &'static str> {
 }
 
 pub(crate) fn execution(
-    file: &Path,
+    file: Option<&Path>,
+    home: Option<&Path>,
     origin: &str,
 ) -> Result<crate::execution::Config, &'static str> {
     let private = absolute(&state_dir()?.join("workers")).map_err(|_| STATE)?;
-    let policy = policy::check(Some(file), None, &private)
+    let policy = policy::check(file, home, &private)
         .map_err(|_| POLICY)?
         .ok_or(POLICY)?;
     let records = private.join(format!("{:x}.sessions", Sha256::digest(origin.as_bytes())));
@@ -220,6 +221,11 @@ impl Entry {
         require(self.single_file && (!private || self.private))?;
         Ok(self.id)
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn single_executable(path: &Path) -> bool {
+    File::open(path).and_then(|file| Entry::opened(&file)?.checked(false)).is_ok()
 }
 
 fn inspect(directory: &Directory, name: &OsStr, private: bool) -> io::Result<Option<FileId>> {

@@ -1,3 +1,4 @@
+mod discovery;
 mod runner;
 #[cfg(unix)]
 mod unix;
