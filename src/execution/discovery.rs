@@ -101,7 +101,7 @@ impl Executor {
                         response.to_string().into_bytes(),
                         Some("probe.result".into()),
                     ));
-                    None
+                    HashMap::new()
                 })
                 .map_err(|_| 4011u16)?,
         );
@@ -254,6 +254,7 @@ impl Config {
                 Ok(digest) => {
                     row["sessionTools"]["managedMcpStdio"] = Value::from("supported");
                     return Some(RunnerProof {
+                        cli: false,
                         binary: path.into(),
                         digest,
                         when: std::time::Instant::now(),
@@ -266,6 +267,91 @@ impl Config {
             }
         }
         None
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn adapter_tools(
+        &self,
+        kind: &str,
+        local: Option<&Value>,
+        deadline: std::time::Instant,
+    ) -> Option<RunnerProof> {
+        use crate::isolation::{Stage, query_stage};
+        let default = json!({"adapterKind":kind});
+        let turn = local.unwrap_or(&default);
+        let resolve = || {
+            self.runner(turn, &turn["runnerExclusions"])
+                .map(PathBuf::from)
+        };
+        if !self.current() || std::time::Instant::now() >= deadline {
+            return None;
+        }
+        let binary = resolve()?;
+        let stage = Stage::new(&self.records, &binary, false).ok()?;
+        let digest = stage.runner_digest().ok()?;
+        let help = query_stage(
+            stage,
+            &self.records,
+            &binary,
+            deadline.min(std::time::Instant::now() + Duration::from_secs(3)),
+            Some(if kind == "antigravity" {
+                "acp-init"
+            } else {
+                "runner-help"
+            }),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .ok()?;
+        let has = |flag: &str| {
+            help.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+                .any(|word| word == flag)
+        };
+        let cli = match kind {
+            "claude" | "qoder"
+                if has("--strict-mcp-config")
+                    && has("--mcp-config")
+                    && has("--tools")
+                    && has(if kind == "claude" {
+                        "--allowedTools"
+                    } else {
+                        "--allowed-tools"
+                    }) =>
+            {
+                false
+            }
+            "antigravity"
+                if help
+                    .lines()
+                    .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                    .any(|v| {
+                        v["id"] == 1
+                            && v["result"]["protocolVersion"] == 1
+                            && v["result"]["agentCapabilities"].is_object()
+                    }) =>
+            {
+                false
+            }
+            "omp" if has("--only-mcp") && has("--mode") => false,
+            "omp"
+                if cfg!(target_os = "linux")
+                    && has("--mode")
+                    && has("--tools")
+                    && has("bash")
+                    && has("--no-mcp")
+                    && !has("--only-mcp") =>
+            {
+                true
+            }
+            _ => return None,
+        };
+        if !self.current() || resolve()? != binary {
+            return None;
+        }
+        Some(RunnerProof {
+            binary,
+            digest,
+            cli,
+            when: std::time::Instant::now(),
+        })
     }
     /// Only agent-bound nodes without a pin table may resolve a runner by name.
     /// A missing entry in an explicit table is a denial, never a PATH lookup.

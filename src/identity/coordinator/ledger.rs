@@ -411,7 +411,10 @@ impl Turn<'_> {
         use aaru_worker::recovery::{Journal, Scope};
         require(
             req["mode"] == "pipe"
-                && req["turn"]["adapterKind"] == "codex"
+                && matches!(
+                    req["turn"]["adapterKind"].as_str(),
+                    Some("codex" | "claude" | "omp" | "antigravity" | "qoder")
+                )
                 && req["turn"]["writeMode"] == "write"
                 && req.get("edit").is_some(),
         )?;

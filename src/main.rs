@@ -42,6 +42,20 @@ impl Session {
 
 fn run() -> Result<(), &'static str> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if let Ok(exe) = std::env::current_exe()
+        && exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "aaru-session" || n.starts_with("aaru-session-"))
+        && exe.with_extension("binding").is_file()
+    {
+        let ok = isolation::tool::cli(&exe, &args).map_err(|_| "Session channel unavailable")?;
+        if !ok {
+            std::process::exit(1)
+        }
+        return Ok(());
+    }
     #[cfg(windows)]
     if args.first().is_some_and(|x| x == "--internal-pty-host") {
         return isolation::terminal::host(&args[1..]).map_err(|_| "Terminal host failed");

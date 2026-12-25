@@ -285,8 +285,20 @@ impl Executor {
                     }
                 })
                 .collect();
+            let proof = self
+                .tool_proofs
+                .get(req["turn"]["adapterKind"].as_str().ok_or(403u16)?)
+                .cloned()
+                .ok_or(403u16)?;
+            if (proof.cli && req["turn"]["writeMode"] != "write")
+                || endpoints
+                    .values()
+                    .any(|e| (e.mode == aaru_worker::bindings::Mode::Cli) != proof.cli)
+            {
+                return Err(403);
+            }
             Some(Bound {
-                proof: self.codex_tools.clone().ok_or(403u16)?,
+                proof,
                 endpoints,
                 channels,
                 outbound,
@@ -465,6 +477,8 @@ fn execute(
             } else {
                 None
             };
+            let mut acp_servers = Vec::new();
+            let mut omp_config = None;
             let service = if let Some(bound) = bound {
                 if bound.proof.binary != binary
                     || bound.proof.when.elapsed() >= TOOL_PROOF_TTL
@@ -475,17 +489,13 @@ fn execute(
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?;
-                let mut relays = Vec::new();
-                for (namespace, e) in &bound.endpoints {
-                    let names = e.tools().map(|(name, _)| name).collect::<Vec<_>>();
-                    let (endpoint, config) = {
-                        let _guard = rt.enter();
-                        stage.codex_relay(namespace, &names)?
-                    };
-                    let index = args.len() - 3;
-                    args.splice(index..index, ["-c".into(), config]);
-                    relays.push(endpoint);
-                }
+                let kind = req["turn"]["adapterKind"]
+                    .as_str()
+                    .ok_or(io::ErrorKind::InvalidInput)?;
+                let injected = inject_tools(&stage, &rt, &bound, kind, &mut args)?;
+                acp_servers = injected.acp;
+                omp_config = injected.omp;
+                let relays = injected.relays;
                 Some((rt, relays, bound))
             } else {
                 None
@@ -514,6 +524,9 @@ fn execute(
                 Ok(state) => state,
                 Err(_) => return Ok(error(req, 409, "WORKER_HISTORY_MISMATCH")),
             };
+            if let Some(config) = omp_config {
+                stage.omp_config(&config)?;
+            }
             let ledger = match cfg
                 .coordinator()?
                 .begin_turn(&cfg.records, &cfg.node_id, req)
@@ -567,6 +580,7 @@ fn execute(
                     ledger: &ledger,
                     rx,
                     service,
+                    acp_servers,
                     acp_cwd,
                 },
             );
@@ -631,8 +645,105 @@ fn execute(
     )
 }
 
+struct ToolLaunch {
+    relays: Vec<crate::isolation::tool::Endpoint>,
+    acp: Vec<Value>,
+    omp: Option<Value>,
+}
+fn inject_tools(
+    stage: &crate::isolation::Stage,
+    rt: &tokio::runtime::Runtime,
+    bound: &Bound,
+    kind: &str,
+    args: &mut Vec<String>,
+) -> io::Result<ToolLaunch> {
+    let mut relays = Vec::new();
+    let mut acp_servers = Vec::new();
+    let mut omp_config = None;
+    let mut servers = json!({});
+    let mut allowed = Vec::new();
+    for (namespace, e) in &bound.endpoints {
+        let names = e.tools().map(|(name, _)| name).collect::<Vec<_>>();
+        let _guard = rt.enter();
+        if kind == "codex" {
+            let (endpoint, config) = stage.codex_relay(namespace, &names)?;
+            let index = args.len() - 3;
+            args.splice(index..index, ["-c".into(), config]);
+            relays.push(endpoint);
+            continue;
+        }
+        let (endpoint, command) = stage.runner_relay(namespace, bound.proof.cli)?;
+        if !bound.proof.cli {
+            if kind == "antigravity" {
+                acp_servers.push(
+                    json!({"name":namespace,"command":command,"args":endpoint.args(),"env":[]}),
+                );
+            } else {
+                // Keep project-level OMP definitions from shadowing a bound name.
+                let key = if kind == "omp" {
+                    format!(
+                        "{namespace}__{}",
+                        &Uuid::new_v4().simple().to_string()[..16]
+                    )
+                } else {
+                    namespace.clone()
+                };
+                servers[key] = json!({"command":command,"args":endpoint.args()});
+                allowed.extend(names.iter().map(|n| format!("mcp__{namespace}__{n}")));
+            }
+        }
+        relays.push(endpoint);
+    }
+    let config = json!({"mcpServers":servers});
+    match kind {
+        "claude" | "qoder" => {
+            let option = if kind == "claude" {
+                "--allowedTools"
+            } else {
+                "--allowed-tools"
+            };
+            let index = args
+                .iter()
+                .position(|a| a == option)
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            args[index + 1].push_str(&format!(",{}", allowed.join(",")));
+            if kind == "claude" {
+                let i = args
+                    .iter()
+                    .position(|a| a == "--mcp-config")
+                    .ok_or(io::ErrorKind::InvalidInput)?;
+                args[i + 1] = config.to_string();
+            } else {
+                args.extend(["--mcp-config".into(), config.to_string()]);
+            }
+        }
+        "omp" if bound.proof.cli => args.push("--no-mcp".into()),
+        "omp" => {
+            args.extend([
+                "--only-mcp".into(),
+                config["mcpServers"]
+                    .as_object()
+                    .ok_or(io::ErrorKind::InvalidData)?
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ]);
+            omp_config = Some(config);
+        }
+        "codex" | "antigravity" => {}
+        _ => return Err(io::ErrorKind::Unsupported.into()),
+    }
+    Ok(ToolLaunch {
+        relays,
+        acp: acp_servers,
+        omp: omp_config,
+    })
+}
+
 struct Inputs<'a> {
     ledger: &'a identity::Turn<'a>,
+    acp_servers: Vec<Value>,
     acp_cwd: Option<PathBuf>,
     rx: Receiver<Value>,
     service: Option<(
@@ -652,6 +763,7 @@ fn pump(
         ledger,
         rx,
         service,
+        acp_servers,
         acp_cwd,
     }: Inputs<'_>,
 ) -> io::Result<Value> {
@@ -664,7 +776,7 @@ fn pump(
         return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
     }
     let mut checked = Instant::now();
-    let mut used = service.is_none();
+    let mut used = service.as_ref().is_none_or(|(_, _, b)| b.proof.cli);
     let pty = req["mode"] == "pty";
     let mut exited = None;
     let (mut terminal, owner) = if pty {
@@ -674,12 +786,15 @@ fn pump(
     };
     let mut dispatch = service.map(|(runtime, endpoint, bound)| {
         let process = owner.expect("pipe-only relay");
+        let cli = bound.proof.cli;
         let task = futures_util::future::try_join_all(
             endpoint
                 .into_iter()
                 .zip(bound.channels)
                 .zip(bound.endpoints.into_values())
-                .map(|((relay, channel), e)| relay.dispatch(process, channel, e.max_bytes)),
+                .map(move |((relay, channel), e)| {
+                    relay.dispatch(process, channel, e.max_bytes, cli)
+                }),
         );
         (runtime, Box::pin(task), bound.outbound)
     });
@@ -738,7 +853,32 @@ fn pump(
                     )?;
                 run.channel.resize(seq, change, now)
             } else {
-                run.channel.push(seq, input["data"].as_str(), now)
+                let data = input["data"].as_str();
+                let injected = if !acp_servers.is_empty()
+                    && let Some(raw) = data
+                {
+                    use base64::{Engine, engine::general_purpose::STANDARD};
+                    let bytes = STANDARD
+                        .decode(raw)
+                        .map_err(|_| io::ErrorKind::InvalidData)?;
+                    if let Ok(mut frame) = serde_json::from_slice::<Value>(&bytes)
+                        && matches!(
+                            frame["method"].as_str(),
+                            Some("session/new" | "session/load" | "session/resume")
+                        )
+                    {
+                        if frame["params"]["mcpServers"] != json!([]) {
+                            return Err(io::ErrorKind::PermissionDenied.into());
+                        }
+                        frame["params"]["mcpServers"] = json!(acp_servers);
+                        Some(STANDARD.encode(format!("{frame}\n")))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                run.channel.push(seq, injected.as_deref().or(data), now)
             };
             match result {
                 Ok(()) => (),

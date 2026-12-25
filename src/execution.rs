@@ -144,6 +144,7 @@ impl Wire {
 const TOOL_PROOF_TTL: Duration = Duration::from_secs(300);
 #[derive(Clone)]
 pub(crate) struct RunnerProof {
+    cli: bool,
     binary: PathBuf,
     digest: [u8; 32],
     when: std::time::Instant,
@@ -167,12 +168,12 @@ pub struct Executor {
     pub model_probe: bool,
     pub local_pty: bool,
     pub native_history: bool,
-    pub codex_tools: Option<RunnerProof>,
+    pub tool_proofs: HashMap<String, RunnerProof>,
     #[cfg(any(windows, target_os = "linux"))]
     pub tools: Option<aaru_worker::bindings::Bindings>,
     #[cfg(any(windows, target_os = "linux"))]
     pipes: HashMap<String, pipes::Route>,
-    pending_check: Option<JoinHandle<Option<RunnerProof>>>,
+    pending_check: Option<JoinHandle<HashMap<String, RunnerProof>>>,
     pub managed: bool,
     pub config: Option<Arc<Config>>,
     jobs: HashMap<String, Job>,
@@ -204,7 +205,7 @@ impl Executor {
             model_probe: false,
             local_pty: false,
             native_history: false,
-            codex_tools: None,
+            tool_proofs: HashMap::new(),
             #[cfg(any(windows, target_os = "linux"))]
             tools: None,
             #[cfg(any(windows, target_os = "linux"))]
@@ -224,6 +225,7 @@ impl Executor {
         edits: bool,
         pty: bool,
         extensions: (bool, bool, bool, bool, bool, bool, bool, bool),
+        adapters: bool,
         local: Option<Value>,
     ) -> Result<(), u16> {
         self.execution_v2 = false;
@@ -236,7 +238,7 @@ impl Executor {
             let mut proof=write_proof.map(Ok).unwrap_or_else(||crate::isolation::probe(&config.records)).ok().filter(|_|config.current()).unwrap_or_else(||json!({
                 "pipe":false,"pty":false,"processTree":"none","fsIsolation":"none","protectedWrites":false,"resourceCoordinator":"none"
             }));
-            let mut tools=None;
+            let mut tools=HashMap::new();
             if proof["pipe"]==true&&let Ok(coordinator)=config.coordinator(){
                 if verified {proof["protectedWrites"]=json!(true);proof["fileEditVersion"]=json!(1);}
                 if verified && pty && crate::isolation::terminal::probe(&config.records).is_ok() && config.current(){proof["pty"]=json!(true);}
@@ -249,12 +251,28 @@ impl Executor {
                 if views {proof["readViewVersion"]=json!(1);}
                 proof["resourceCoordinator"]=json!("node-v1");
                 proof["coordinationDomain"]=json!(coordinator.domain());
-                tools=config.check_codex_tools(&mut response["inventory"],local);
+                if local.as_ref().is_none_or(|t|t["adapterKind"]=="codex") && let Some(p)=config.check_codex_tools(&mut response["inventory"],local.clone()){tools.insert("codex".into(),p);}
+                if adapters && views && response["inventory"]["discovery"].is_object(){
+                    let deadline=std::time::Instant::now()+Duration::from_secs(8);
+                    for kind in ["claude","omp","antigravity","qoder"] {
+                        if local.as_ref().is_some_and(|t|t["adapterKind"]!=kind) || (local.is_none() && (kind=="qoder" || config.policy.pinned_runners.is_none())) || (kind=="antigravity" && !acp) || (kind=="qoder" && !qoder) {continue;}
+                        if let Some(p)=config.adapter_tools(kind,local.as_ref(),deadline){
+                            proof["toolModes"][kind]=json!(if p.cli{"cli"}else{"mcp"});
+                            if kind!="qoder"{
+                                let row=&mut response["inventory"]["discovery"][kind]["sessionTools"];
+                                row["managedMcpStdio"]=json!(if p.cli{"unsupported"}else{"supported"});
+                                if p.cli {row["scopedCli"]=json!("supported");}
+                            }
+                            tools.insert(kind.into(),p);
+                        }
+                    }
+                }
             }
             response["executionVersion"]=json!(2);
             response["executionCapabilities"]=proof;
             if response.to_string().len()>crate::protocol::MAX_CONTROL{
                 response["inventory"].as_object_mut().unwrap().remove("discovery");
+                response["executionCapabilities"].as_object_mut().unwrap().remove("toolModes");
             }
             if response.to_string().len()>crate::protocol::MAX_CONTROL{
                 let map=response.as_object_mut().unwrap();
@@ -268,9 +286,9 @@ impl Executor {
     }
 
     pub fn tools_current(&self) -> bool {
-        self.codex_tools
-            .as_ref()
-            .is_some_and(|p| p.when.elapsed() < TOOL_PROOF_TTL)
+        self.tool_proofs
+            .values()
+            .any(|p| p.when.elapsed() < TOOL_PROOF_TTL)
     }
     pub fn probing(&self) -> bool {
         self.pending_check.is_some()
@@ -309,7 +327,8 @@ impl Executor {
                 let tools = self
                     .pending_check
                     .take()
-                    .and_then(|check| check.join().ok().flatten());
+                    .and_then(|check| check.join().ok())
+                    .unwrap_or_default();
                 let discovery = &result["inventory"]["discovery"]["codex"]["sessionTools"];
                 self.edit_sets =
                     self.file_edits && self.turn_recovery && proof["editSetVersion"] == 1;
@@ -317,8 +336,17 @@ impl Executor {
                 self.native_history = self.turn_recovery && proof["nativeHistoryVersion"] == 1;
                 self.model_probe = self.local_probe && proof["modelProbeVersion"] == 1;
                 self.local_pty = self.pty && self.turn_recovery && proof["localPtyVersion"] == 1;
-                self.codex_tools = tools
-                    .filter(|_| self.read_pipes && discovery["managedMcpStdio"] == "supported");
+                self.tool_proofs = tools
+                    .into_iter()
+                    .filter(|(k, p)| {
+                        self.read_pipes
+                            && if k == "codex" {
+                                discovery["managedMcpStdio"] == "supported"
+                            } else {
+                                proof["toolModes"][k] == if p.cli { "cli" } else { "mcp" }
+                            }
+                    })
+                    .collect();
             } else {
                 #[cfg(any(windows, target_os = "linux"))]
                 self.pipes.remove(&id);
@@ -793,7 +821,7 @@ mod output_tests {
     #[test]
     fn a_finished_probe_remains_pending_until_its_reply_is_consumed() {
         let mut executor = Executor::new(None);
-        executor.pending_check = Some(thread::spawn(|| None));
+        executor.pending_check = Some(thread::spawn(HashMap::new));
         while !executor.pending_check.as_ref().unwrap().is_finished() {
             thread::yield_now();
         }

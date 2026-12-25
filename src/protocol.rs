@@ -195,12 +195,15 @@ pub fn respond(
                 return Err(INVALID_MESSAGE);
             }
             negotiation.invalidate();
-            executor.codex_tools = None;
+            executor.tool_proofs.clear();
             #[cfg(any(windows, target_os = "linux"))]
             executor.withdraw_tools();
             let mut inventory = inventory();
             let probe = parse()?;
-            let local = if let Some(context) = probe.get("localDiscovery") {
+            let local = if let Some(context) = probe
+                .get("localDiscovery")
+                .or_else(|| probe.get("localToolContext"))
+            {
                 if executor.discovery_offered
                     || config.is_none_or(|cfg| cfg.node_id != "stdio")
                     || probe["discoveryProtocol"] != 1
@@ -224,7 +227,7 @@ pub fn respond(
                         continue;
                     }
                     if let Some(context) = &local {
-                        if kind == "codex"
+                        if context["adapterKind"] == kind
                             && cfg.runner(context, &context["runnerExclusions"]).is_some()
                         {
                             inventory
@@ -298,6 +301,7 @@ pub fn respond(
                         probe["nativeHistoryVersions"] == serde_json::json!([1]),
                         probe["modelProbeVersions"] == serde_json::json!([1]),
                     ),
+                    probe["toolAdapterVersions"] == serde_json::json!([1]),
                     local,
                 )?;
                 return Ok(None);
@@ -416,7 +420,9 @@ pub fn respond(
             let edit_tools = negotiation.edit_tools()
                 && request["mode"] == "pipe"
                 && request["turn"]["writeMode"] == "write"
-                && request["turn"]["adapterKind"] == "codex"
+                && executor
+                    .tool_proofs
+                    .contains_key(request["turn"]["adapterKind"].as_str().unwrap_or(""))
                 && request.get("edit").is_some();
             #[cfg(any(windows, target_os = "linux"))]
             let tool =
@@ -479,7 +485,9 @@ pub fn respond(
                         if t.is_none()
                             || (executor.tools_current()
                                 && negotiation.tool_limit().is_some()
-                                && request["turn"]["adapterKind"] == "codex"
+                                && executor.tool_proofs.contains_key(
+                                    request["turn"]["adapterKind"].as_str().unwrap_or(""),
+                                )
                                 && request["plan"]["kind"] != "triage"
                                 && config.is_some_and(|c| {
                                     c.policy.pinned_runners.is_some() || c.node_id == "stdio"

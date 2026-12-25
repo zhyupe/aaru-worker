@@ -32,15 +32,28 @@ fn exclusions(v: &Json) -> bool {
 }
 
 pub(super) fn local_discovery(v: &Json) -> bool {
-    let Some([Some(context)]) = super::json::loose(v, ["localDiscovery"]) else {
+    let Some(fields) = super::json::loose(v, ["localDiscovery", "localToolContext"]) else {
         return false;
     };
-    let Some([Some(kind), Some(command), Some(paths)]) =
+    let (context, legacy) = match fields {
+        [Some(c), None] => (c, true),
+        [None, Some(c)] => (c, false),
+        _ => return false,
+    };
+    let Some([Some(kind), command, Some(paths)]) =
         super::json::unique(context, ["adapterKind", "command", "runnerExclusions"])
     else {
         return false;
     };
-    text(kind).as_deref() == Some("codex") && absolute(command) && array(paths, 1, 129, absolute)
+    array(paths, 1, 129, absolute)
+        && if legacy {
+            text(kind).as_deref() == Some("codex") && command.is_some_and(absolute)
+        } else {
+            matches!(
+                text(kind).as_deref(),
+                Some("omp" | "claude" | "antigravity" | "qoder")
+            ) && command.is_none_or(|c| text(c).is_some())
+        }
 }
 
 fn adapter(v: &Json) -> bool {

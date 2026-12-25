@@ -191,6 +191,17 @@ pub(crate) fn query(
     stop: &std::sync::atomic::AtomicBool,
 ) -> io::Result<String> {
     let stage = Stage::new(parent, binary, false)?;
+    query_stage(stage, parent, binary, deadline, models, stop)
+}
+
+pub(crate) fn query_stage(
+    stage: Stage,
+    parent: &Path,
+    binary: &Path,
+    deadline: Instant,
+    models: Option<&str>,
+    stop: &std::sync::atomic::AtomicBool,
+) -> io::Result<String> {
     let (args, frames) = match models {
         None => (vec!["--version".to_owned()], vec![]),
         Some("omp-usage") => (
@@ -202,7 +213,18 @@ pub(crate) fn query(
             ],
             vec![],
         ),
-        Some("antigravity-help") => (vec!["--help".into()], vec![]),
+        Some("acp-init") => (
+            vec![
+                "acp".into(),
+                "--disable-telemetry".into(),
+                "--sandbox".into(),
+                "--include-default-customizations=false".into(),
+            ],
+            vec![
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}),
+            ],
+        ),
+        Some("antigravity-help" | "runner-help") => (vec!["--help".into()], vec![]),
         Some("antigravity-usage") => {
             let help = query(parent, binary, deadline, Some("antigravity-help"), stop)?;
             require(help.lines().any(|s| {
@@ -243,7 +265,7 @@ pub(crate) fn query(
             }
             run.channel
                 .push(
-                    if matches!(models, Some("qoder" | "qoder-usage" | "omp")) {
+                    if matches!(models, Some("qoder" | "qoder-usage" | "omp" | "acp-init")) {
                         1
                     } else {
                         0

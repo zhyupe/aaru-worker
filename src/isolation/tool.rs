@@ -1,4 +1,4 @@
-//! A private MCP relay with a single connection per endpoint and per view.
+//! Single-connection MCP or sequential scoped CLI calls, bound to a private view.
 use super::*;
 use aaru_worker::duplex::Stream as StreamKind;
 use tokio::io::AsyncWriteExt;
@@ -39,7 +39,18 @@ impl Endpoint {
         process: &Process,
         channel: Channel,
         limit: usize,
+        cli: bool,
     ) -> io::Result<()> {
+        if cli {
+            #[cfg(windows)]
+            return Err(io::ErrorKind::Unsupported.into());
+            #[cfg(target_os = "linux")]
+            loop {
+                let socket = self.accept(process).await?;
+                // A malformed client cannot change the binding or trigger a replay.
+                let _ = serve_cli(socket, channel.clone(), limit).await;
+            }
+        }
         let stream = self.accept(process).await?;
         serve(stream, channel, limit).await
     }
@@ -53,7 +64,7 @@ impl Endpoint {
         Ok(self.listener)
     }
     #[cfg(target_os = "linux")]
-    async fn accept(self, process: &Process) -> io::Result<Stream> {
+    async fn accept(&self, process: &Process) -> io::Result<Stream> {
         let (socket, _) = self.listener.accept().await?;
         let peer = socket.peer_cred()?;
         require(peer.uid() == rustix::process::geteuid().as_raw())?;
@@ -210,8 +221,37 @@ impl Stage {
         namespace: &str,
         tools: &[&str],
     ) -> io::Result<(Endpoint, String)> {
+        let (endpoint, command) = self.runner_relay(namespace, false)?;
+        let config = format!(
+            "mcp_servers.{namespace}={{ command = {}, args = {}, enabled_tools = {} }}",
+            json!(command),
+            json!(endpoint.args()),
+            json!(tools)
+        );
+        Ok((endpoint, config))
+    }
+    pub(crate) fn omp_config(&self, config: &Value) -> io::Result<()> {
+        use std::io::Write;
+        let home = self.root.join("temp");
+        if !home.try_exists()? {
+            self.history_home()?;
+        }
+        let dir = home.join(".omp").join("agent");
+        fs::create_dir_all(&dir)?;
+        fs::File::create_new(dir.join("mcp.json"))?.write_all(&serde_json::to_vec(config)?)
+    }
+    pub(crate) fn runner_relay(
+        &self,
+        namespace: &str,
+        cli: bool,
+    ) -> io::Result<(Endpoint, String)> {
         let endpoint = self.endpoint()?;
-        let filename = format!("aaru-session{}", std::env::consts::EXE_SUFFIX);
+        let suffix = if cli && namespace != "aaru" {
+            format!("-{namespace}")
+        } else {
+            String::new()
+        };
+        let filename = format!("aaru-session{suffix}{}", std::env::consts::EXE_SUFFIX);
         let target = self.root.join("runtime").join(&filename);
         require(
             !namespace.is_empty()
@@ -230,13 +270,13 @@ impl Stage {
             .to_owned();
         #[cfg(target_os = "linux")]
         let command = format!("/runtime/{filename}");
-        let config = format!(
-            "mcp_servers.{namespace}={{ command = {}, args = {}, enabled_tools = {} }}",
-            json!(command),
-            json!(endpoint.args()),
-            json!(tools)
-        );
-        Ok((endpoint, config))
+        if cli {
+            fs::write(
+                target.with_extension("binding"),
+                endpoint.id.simple().to_string(),
+            )?;
+        }
+        Ok((endpoint, command))
     }
 }
 pub async fn codex_catalog(binary: &Path) -> io::Result<[u8; 32]> {
@@ -404,4 +444,77 @@ fn catalog_rejects_unfiltered_foreign_or_incomplete_results() {
         invalid.pointer_mut(parent).unwrap()[key] = field;
         assert!(!matches_catalog(&invalid, "abc"));
     }
+}
+
+#[cfg(target_os = "linux")]
+async fn read_cli_frame(socket: &mut Stream, limit: usize) -> io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let n = socket.read_u32().await? as usize;
+    require(n <= limit)?;
+    let mut bytes = vec![0; n];
+    socket.read_exact(&mut bytes).await?;
+    Ok(bytes)
+}
+#[cfg(target_os = "linux")]
+async fn serve_cli(mut socket: Stream, channel: Channel, limit: usize) -> io::Result<()> {
+    let (args, input) = tokio::time::timeout(Duration::from_secs(5), async {
+        let args: Vec<String> = serde_json::from_slice(&read_cli_frame(&mut socket, 1024).await?)?;
+        let input = read_cli_frame(&mut socket, limit.min(1 << 20)).await?;
+        Ok::<_, io::Error>((
+            args.into_iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>(),
+            input,
+        ))
+    })
+    .await
+    .map_err(|_| io::ErrorKind::TimedOut)??;
+    let mut response = Vec::new();
+    let _ = Client::new(channel, Mode::Cli, limit)
+        .cli(&args, &input[..], &mut response)
+        .await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        socket.write_u32(response.len() as u32).await?;
+        socket.write_all(&response).await
+    })
+    .await
+    .map_err(|_| io::ErrorKind::TimedOut)?
+}
+
+#[cfg(target_os = "linux")]
+pub fn cli(exe: &Path, args: &[std::ffi::OsString]) -> io::Result<bool> {
+    use std::io::{Read, Write};
+    require(exe.parent() == Some(Path::new("/runtime")))?;
+    let id = Uuid::try_parse(&fs::read_to_string(exe.with_extension("binding"))?)
+        .map_err(|_| io::ErrorKind::InvalidData)?;
+    let argv = serde_json::to_vec(
+        &args
+            .iter()
+            .map(|a| a.to_str().ok_or(io::ErrorKind::InvalidInput))
+            .collect::<Result<Vec<_>, _>>()?,
+    )?;
+    require(argv.len() <= 1024)?;
+    let mut input = Vec::new();
+    std::io::stdin()
+        .take((1 << 20) + 1)
+        .read_to_end(&mut input)?;
+    require(input.len() <= 1 << 20)?;
+    let mut stream = std::os::unix::net::UnixStream::connect(
+        Path::new("/runtime").join(id.simple().to_string()),
+    )?;
+    stream.set_read_timeout(Some(Duration::from_secs(120)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    for part in [argv, input] {
+        stream.write_all(&(part.len() as u32).to_be_bytes())?;
+        stream.write_all(&part)?;
+    }
+    let mut size = [0; 4];
+    stream.read_exact(&mut size)?;
+    let size = u32::from_be_bytes(size) as usize;
+    require(size <= (1 << 20) + 1)?;
+    let mut output = vec![0; size];
+    stream.read_exact(&mut output)?;
+    let result: Value = serde_json::from_slice(&output)?;
+    std::io::stdout().write_all(&output)?;
+    Ok(result["ok"] == true)
 }

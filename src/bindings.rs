@@ -214,7 +214,7 @@ impl Bindings {
             return Err(Error::Expired);
         }
         let multiple = frame.namespace.is_some();
-        if multiple && (!self.namespaces || frame.mode != Mode::Mcp) {
+        if multiple && !self.namespaces {
             return Err(Error::Forbidden);
         }
         let namespace = frame.namespace.unwrap_or_else(|| "aaru".into());
@@ -328,7 +328,11 @@ impl Bindings {
         }
         self.start(id, manifest, readonly, now)?;
         let group = self.active.remove(&id).ok_or(Error::Conflict)?;
-        if group.values().any(|e| e.mode != Mode::Mcp) {
+        if group.values().any(|e| {
+            e.mode == Mode::Reconcile
+                || group.get("aaru").is_none_or(|core| core.mode != e.mode)
+                || (readonly && e.mode == Mode::Cli)
+        }) {
             return Err(Error::Forbidden);
         }
         Ok(Some(group))
