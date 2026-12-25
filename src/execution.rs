@@ -458,8 +458,11 @@ fn diagnostic(mut reader: impl Read, omp: bool) -> io::Result<String> {
     use std::sync::LazyLock;
     static SENSITIVE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
-        r"(?i)aaru_m1_|bearer\s|gh[pousr]_|github_pat_|sk-|AIza|\d{7,12}:|api[_-]?key|secret|token|password|localhost|::1|\d+\.\d+\.\d+\.\d+|[/\\]|@"
+        r"(?i)aaru_m1_|bearer\s|gh[pousr]_|github_pat_|sk-|AIza|\d{7,12}:|api[_-]?key|secret|token|password|\\|@"
     ).unwrap()
+    });
+    static WEB_URL: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)\b(?:https?|wss?)://[^\s/"'<>]+(?:/[^\s"'<>]*)?"#).unwrap()
     });
     let mut data = Vec::new();
     reader
@@ -482,6 +485,7 @@ fn diagnostic(mut reader: impl Read, omp: bool) -> io::Result<String> {
     if omp
         || text.contains("PRIVATE KEY-----")
         || SENSITIVE.is_match(last)
+        || WEB_URL.replace_all(last, "").contains('/')
         || last.chars().any(char::is_control)
     {
         return Ok("UNKNOWN".to_owned());
@@ -734,6 +738,25 @@ mod output_tests {
         executor.output(Event(br#"{"executionVersion":2,"executionCapabilities":{"pipe":true,"readViewVersion":1,"resourceCoordinator":"none"}}"#.to_vec(),Some("probe.result".into())));
         assert!(!executor.probing() && !executor.read_pipes && !executor.read_views);
     }
+    #[test]
+    fn diagnostics_keep_hosts_and_guard_paths_and_credentials() {
+        for line in [
+            "connect 127.0.0.1:8080 localhost ::1 [::1]:1234 192.168.224.21",
+            "failed https://10.1.2.3:443/api/health ws://[::1]:9000/ http://localhost:3000",
+            "https://git.example.org/team/app 203.0.113.42",
+        ] {
+            assert_eq!(diagnostic(line.as_bytes(), false).unwrap(), line);
+        }
+        for line in [
+            "https://name:pass@localhost/api",
+            "https://localhost/?token=example",
+            "https://localhost/api /home/test/private",
+            r"localhost C:\Users\test",
+        ] {
+            assert_eq!(diagnostic(line.as_bytes(), false).unwrap(), "UNKNOWN");
+        }
+    }
+
     #[test]
     fn bounded_redacted_last_line() {
         assert_eq!(
