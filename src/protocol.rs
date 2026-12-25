@@ -266,6 +266,7 @@ pub fn respond(
                 executor.check_isolation(
                     serde_json::to_value(&reply).map_err(|_| PARSE_ERROR)?,
                     probe["readViewVersions"] == serde_json::json!([1]),
+                    probe["fileEditVersions"] == serde_json::json!([1]),
                     local,
                 )?;
                 return Ok(None);
@@ -349,7 +350,17 @@ pub fn respond(
             } else {
                 #[cfg(any(windows, target_os = "linux"))]
                 if executor.read_pipes
-                    && request["turn"]["writeMode"] == "readonly"
+                    && match request["turn"]["writeMode"].as_str() {
+                        Some("readonly") => request.get("edit").is_none(),
+                        Some("write") => {
+                            executor.file_edits
+                                && request["edit"].is_object()
+                                && request["inputs"].is_array()
+                                && request["plan"]["kind"] != "triage"
+                                && tool.as_ref().is_ok_and(Option::is_none)
+                        }
+                        _ => false,
+                    }
                     && request["plan"]["repos"].as_array().is_some_and(|repos| {
                         repos.is_empty()
                             || (executor.read_views

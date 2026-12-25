@@ -145,6 +145,7 @@ pub struct Executor {
     pub execution_v2: bool,
     pub read_pipes: bool,
     pub read_views: bool,
+    pub file_edits: bool,
     pub codex_tools: Option<RunnerProof>,
     #[cfg(any(windows, target_os = "linux"))]
     pub tools: Option<aaru_worker::bindings::Bindings>,
@@ -168,6 +169,7 @@ impl Executor {
             execution_v2: false,
             read_pipes: false,
             read_views: false,
+            file_edits: false,
             codex_tools: None,
             #[cfg(any(windows, target_os = "linux"))]
             tools: None,
@@ -185,17 +187,21 @@ impl Executor {
         &mut self,
         mut response: Value,
         views: bool,
+        edits: bool,
         local: Option<Value>,
     ) -> Result<(), u16> {
         self.execution_v2 = false;
         let config = self.config.clone().ok_or(4008u16)?;
         let tx = self.tx.clone();
         self.pending_check=Some(thread::Builder::new().spawn(move||{
-            let mut proof=crate::isolation::probe(&config.records).ok().filter(|_|config.current()).unwrap_or_else(||json!({
+            let write_proof=(views&&edits).then(||crate::isolation::probe_view(&config.records,true).ok()).flatten();
+            let verified=write_proof.is_some();
+            let mut proof=write_proof.map(Ok).unwrap_or_else(||crate::isolation::probe(&config.records)).ok().filter(|_|config.current()).unwrap_or_else(||json!({
                 "pipe":false,"pty":false,"processTree":"none","fsIsolation":"none","protectedWrites":false,"resourceCoordinator":"none"
             }));
             let mut tools=None;
             if proof["pipe"]==true&&let Ok(coordinator)=config.coordinator(){
+                if verified {proof["protectedWrites"]=json!(true);proof["fileEditVersion"]=json!(1);}
                 if views {proof["readViewVersion"]=json!(1);}
                 proof["resourceCoordinator"]=json!("node-v1");
                 proof["coordinationDomain"]=json!(coordinator.domain());
@@ -248,6 +254,9 @@ impl Executor {
                     && proof["pipe"] == true
                     && proof["resourceCoordinator"] == "node-v1";
                 self.read_views = self.read_pipes && proof["readViewVersion"] == 1;
+                self.file_edits = self.read_views
+                    && proof["fileEditVersion"] == 1
+                    && proof["protectedWrites"] == true;
                 let tools = self
                     .pending_check
                     .take()

@@ -207,6 +207,7 @@ pub(super) fn exec_start(v: &Json) -> bool {
             Some(settings),
             paths,
             inputs,
+            edit,
         ],
     ) = request(
         v,
@@ -218,6 +219,7 @@ pub(super) fn exec_start(v: &Json) -> bool {
             "turn",
             "runnerExclusions",
             "inputs",
+            "edit",
         ],
     )
     else {
@@ -226,6 +228,12 @@ pub(super) fn exec_start(v: &Json) -> bool {
     plan(workspace)
         && uuid_field(session)
         && uuid_field(id)
+        && edit.is_none_or(|e| {
+            let Some([Some(slug), Some(path)]) = strict(e, ["repoSlug", "path"]) else {
+                return false;
+            };
+            repository::repository_slug(slug) && repository::resource_path(path)
+        })
         && inputs.is_none_or(|a| array(a, 0, 128, view_input))
         && text(mode).as_deref() == Some("pipe")
         && turn(settings)

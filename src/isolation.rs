@@ -60,6 +60,9 @@ impl Stage {
             private,
         })
     }
+    pub fn grant_file(&mut self, path: &Path) -> io::Result<()> {
+        self.view.grant_file(path)
+    }
     pub fn input(&self) -> PathBuf {
         self.root.join("input")
     }
@@ -80,10 +83,14 @@ pub struct Running {
     private: tempfile::TempDir,
 }
 impl Running {
-    pub fn close(mut self) -> io::Result<()> {
+    pub fn close(self) -> io::Result<()> {
+        self.finish(|| Ok(()))
+    }
+    pub fn finish<T>(mut self, inspect: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         self.child.terminate()?;
         drop(self.child);
         drop(self.channel);
+        let result = inspect();
         #[cfg(windows)]
         {
             // Windows can hold a mapped image briefly after job drain. Only retry
@@ -104,10 +111,10 @@ impl Running {
                 }
             }
             let _ = self.private.keep();
-            Ok(())
         }
         #[cfg(not(windows))]
-        self.private.close()
+        self.private.close()?;
+        result
     }
 }
 

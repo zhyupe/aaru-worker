@@ -1,4 +1,4 @@
-//! Runtime for a single read-only, isolated execution. I/O never runs on the control thread.
+//! Runtime for a single isolated execution. I/O never runs on the control thread.
 use super::*;
 use aaru_worker::duplex::{Event as PipeEvent, Fault, Stream};
 use aaru_worker::{
@@ -302,12 +302,12 @@ fn execute(
             Ok(vec![cfg.records.join("executions").join(id.to_string())])
         },
         || {
-            let stage = crate::isolation::Stage::new(&cfg.records, &binary, false)?;
+            let mut stage = crate::isolation::Stage::new(&cfg.records, &binary, false)?;
             if stop.load(Ordering::Acquire) || !cfg.current() {
                 return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
             }
             let _pins = cfg.pin_work(&work, &req["plan"])?;
-            super::workspace::copy_inputs(
+            let baseline = super::workspace::copy_inputs(
                 &req["plan"],
                 &req["inputs"],
                 &work,
@@ -317,6 +317,13 @@ fn execute(
             if stop.load(Ordering::Acquire) || !cfg.current() {
                 return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
             }
+            let edit = if req["edit"].is_object() {
+                Some(super::workspace::FileEdit::prepare(
+                    req, &work, &mut stage, baseline,
+                )?)
+            } else {
+                None
+            };
             let service = if let Some(bound) = bound {
                 if bound.proof.binary != binary
                     || bound.proof.when.elapsed() >= TOOL_PROOF_TTL
@@ -353,7 +360,26 @@ fn execute(
                 Inputs { rx, service },
             );
             started.store(false, Ordering::Release);
-            running.close()?;
+            let pending = running.finish(|| {
+                if let Some((edit, copy)) = edit
+                    && result.as_ref().is_ok_and(|r| {
+                        r["type"] == "exec.done"
+                            && r["result"]["exitCode"] == 0
+                            && r["result"]["signal"].is_null()
+                    })
+                {
+                    return Ok(Some((edit, copy.contents()?)));
+                }
+                Ok(None)
+            })?;
+            if let Some((edit, data)) = pending
+                && let Err(e) = edit.publish(cfg, req, &work, stop, &data)
+            {
+                return Ok(match e.kind() {
+                    io::ErrorKind::PermissionDenied => error(req, 409, "TARGET_CHANGED"),
+                    _ => error(req, 409, "WORKER_RESULT_UNKNOWN"),
+                });
+            }
             result
         },
     )

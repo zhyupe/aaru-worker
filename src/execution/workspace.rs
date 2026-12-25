@@ -6,7 +6,7 @@ mod view;
 use crate::identity::{canonical, contains};
 use std::path::Path;
 #[cfg(any(windows, target_os = "linux"))]
-pub(super) use view::copy_inputs;
+pub(super) use view::{FileEdit, copy_inputs};
 
 fn require(ok: bool) -> io::Result<()> {
     if ok {
