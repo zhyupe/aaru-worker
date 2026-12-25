@@ -54,16 +54,21 @@ fn run() -> Result<(), &'static str> {
         return isolation::child().map_err(|_| "Worker view check failed");
     }
     #[cfg(any(windows, target_os = "linux"))]
-    if args
-        .first()
-        .is_some_and(|s| s == "--internal-mcp-relay" || s == "--self-test-tool-pipe")
-    {
+    if args.first().is_some_and(|s| {
+        s == "--internal-mcp-relay" || s == "--self-test-tool-pipe" || s == "--self-test-codex-mcp"
+    }) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|_| "runtime unavailable")?;
         let result = if args.len() == 1 && args[0] == "--self-test-tool-pipe" {
             runtime.block_on(isolation::tool::probe())
+        } else if args.len() == 2 && args[0] == "--self-test-codex-mcp" {
+            return runtime
+                .block_on(isolation::tool::codex_catalog(std::path::Path::new(
+                    &args[1],
+                )))
+                .map_err(|_| "Codex managed MCP unavailable");
         } else if args.len() == 2 && args[0] == "--internal-mcp-relay" {
             let id = args[1]
                 .to_str()

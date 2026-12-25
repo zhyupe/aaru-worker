@@ -140,6 +140,15 @@ fn descendant() {
 #[test]
 #[ignore = "only in an isolated child"]
 fn parent() {
+    std::io::pipe().expect("pipe");
+    let mut piped = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--list")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    assert!(piped.wait().unwrap().success());
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "descendant", "--ignored", "--nocapture"])
         .status()

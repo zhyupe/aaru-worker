@@ -149,3 +149,160 @@ pub async fn probe() -> io::Result<()> {
     running.close()?;
     result.map_err(|_| io::ErrorKind::TimedOut)?
 }
+
+// Offline adapter check. An isolated CLI must fetch the unpredictable catalogue
+// and honor enabled_tools. Never start a thread or submit a model turn.
+struct Catalog(String, std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl aaru_worker::PrivateChannel for Catalog {
+    async fn request(&self, _: Uuid, request: aaru_worker::Request) -> aaru_worker::ToolResult {
+        let mut tools = vec![];
+        if matches!(request, aaru_worker::Request::List) {
+            self.1.store(true, std::sync::atomic::Ordering::Release);
+            for name in [self.0.as_str(), "unlisted"] {
+                tools.push(json!({"name":name,"description":"Read fixture","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
+            }
+        }
+        aaru_worker::ToolResult {
+            ok: true,
+            operation_id: None,
+            state: None,
+            error: None,
+            data: Some(serde_json::Map::from_iter([(
+                "tools".into(),
+                Value::Array(tools),
+            )])),
+        }
+    }
+    fn cancel(&self, _: Uuid) {}
+}
+
+impl Stage {
+    fn codex_relay(&self, tools: &[&str]) -> io::Result<(Endpoint, String)> {
+        let endpoint = self.endpoint()?;
+        let filename = format!("aaru-session{}", std::env::consts::EXE_SUFFIX);
+        let target = self.root.join("runtime").join(&filename);
+        fs::copy(std::env::current_exe()?, &target)?;
+        #[cfg(windows)]
+        let command = target
+            .to_str()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .trim_start_matches(r"\\?\")
+            .to_owned();
+        #[cfg(target_os = "linux")]
+        let command = format!("/runtime/{filename}");
+        let config = format!(
+            "mcp_servers.aaru={{ command = {}, args = {}, enabled_tools = {} }}",
+            json!(command),
+            json!(endpoint.args()),
+            json!(tools)
+        );
+        Ok((endpoint, config))
+    }
+}
+pub async fn codex_catalog(binary: &Path) -> io::Result<()> {
+    require(binary.is_absolute())?;
+    let stage = Stage::new(&std::env::temp_dir(), binary, false)?;
+    let name = format!("probe_{}", Uuid::new_v4().simple());
+    let (endpoint, config) = stage.codex_relay(&[&name])?;
+    let args = [
+        "app-server".into(),
+        "-c".into(),
+        config,
+        "-c".into(),
+        "features.apps=false".into(),
+    ];
+    let mut running = stage.launch(&args)?;
+    let result =
+        tokio::time::timeout(Duration::from_secs(12), list(&mut running, endpoint, &name)).await;
+    running.close()?;
+    result.map_err(|_| io::ErrorKind::TimedOut)?
+}
+
+async fn list(running: &mut Running, endpoint: Endpoint, name: &str) -> io::Result<()> {
+    let init = json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"worker_probe","version":"1.0.0"}}});
+    let ready = json!({"method":"initialized"});
+    let list = json!({"id":2,"method":"mcpServerStatus/list","params":{"serverName":"aaru"}});
+    let payload = format!("{init}\n{ready}\n{list}\n");
+    running
+        .channel
+        .push(0, Some(&STANDARD.encode(payload)), Instant::now())
+        .map_err(|_| io::ErrorKind::BrokenPipe)?;
+    let stream = endpoint.accept(&running.child).await?;
+    let (read, write) = tokio::io::split(stream);
+    let listed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let client = Client::new(Catalog(name.to_owned(), listed.clone()), Mode::Mcp, 65536);
+    let session = client.mcp(tokio::io::BufReader::new(read), write);
+    tokio::pin!(session);
+    let mut seen = vec![];
+    loop {
+        tokio::select! {
+            _=&mut session=>return Err(io::ErrorKind::BrokenPipe.into()),
+            _=tokio::time::sleep(Duration::from_millis(5))=>{}
+        }
+        match running
+            .channel
+            .next_event(Instant::now())
+            .map_err(|_| io::ErrorKind::BrokenPipe)?
+        {
+            Some(Event::Output { stream, data, seq }) => {
+                running
+                    .channel
+                    .acknowledge(seq, Instant::now())
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                if !matches!(stream, StreamKind::Stdout) {
+                    continue;
+                }
+                seen.extend(
+                    STANDARD
+                        .decode(data)
+                        .map_err(|_| io::ErrorKind::InvalidData)?,
+                );
+                require(seen.len() <= 262144)?;
+                while let Some(end) = seen.iter().position(|b| *b == b'\n') {
+                    let line = seen.drain(..=end).collect::<Vec<_>>();
+                    let value: Value = serde_json::from_slice(&line)?;
+                    if value["id"] == 2 {
+                        return require(
+                            listed.load(std::sync::atomic::Ordering::Acquire)
+                                && matches_catalog(&value, name),
+                        );
+                    }
+                }
+            }
+            Some(Event::Drained) => return Err(io::ErrorKind::BrokenPipe.into()),
+            _ => {}
+        }
+    }
+}
+fn matches_catalog(value: &Value, name: &str) -> bool {
+    let result = &value["result"];
+    let server = &result["data"][0];
+    value["error"].is_null()
+        && result["nextCursor"].is_null()
+        && result["data"].as_array().is_some_and(|d| d.len() == 1)
+        && server["name"] == "aaru"
+        && server["toolsError"].is_null()
+        && server["tools"]
+            .as_object()
+            .is_some_and(|t| t.len() == 1 && t.get(name).is_some_and(|tool| tool["name"] == name))
+}
+#[test]
+fn catalog_rejects_unfiltered_foreign_or_incomplete_results() {
+    let v = json!({"result":{"data":[{"name":"aaru","tools":{"abc":{"name":"abc"}}}]}});
+    assert!(matches_catalog(&v, "abc"));
+    assert!(!matches_catalog(&v, "xyz"));
+    for (ptr, field) in [
+        ("/result/data/0/name", json!("other")),
+        ("/result/data/0/toolsError", json!("failure")),
+        (
+            "/result/data/0/tools",
+            json!({"abc":{"name":"abc"},"unlisted":{}}),
+        ),
+        ("/result/nextCursor", json!("more")),
+    ] {
+        let mut invalid = v.clone();
+        let (parent, key) = ptr.rsplit_once('/').unwrap();
+        invalid.pointer_mut(parent).unwrap()[key] = field;
+        assert!(!matches_catalog(&invalid, "abc"));
+    }
+}

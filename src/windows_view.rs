@@ -267,6 +267,8 @@ impl View {
         let mut environment = Vec::new();
         for var in [
             "APPDATA",
+            "CODEX_HOME",
+            "HOME",
             "LOCALAPPDATA",
             "SystemRoot",
             "TEMP",
