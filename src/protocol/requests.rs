@@ -235,8 +235,22 @@ pub(super) fn exec_start(v: &Json) -> bool {
             repository::repository_slug(slug) && repository::resource_path(path)
         })
         && inputs.is_none_or(|a| array(a, 0, 128, view_input))
-        && text(mode).as_deref() == Some("pipe")
-        && turn(settings)
+        && match text(mode).as_deref() {
+            Some("pipe") => turn(settings),
+            Some("pty") => {
+                let Some([Some(template), Some(write), Some(cols), Some(rows)]) =
+                    strict(settings, ["templateId", "writeMode", "cols", "rows"])
+                else {
+                    return false;
+                };
+                bounded::<128>(template)
+                    && text(write).as_deref() == Some("write")
+                    && [cols, rows]
+                        .iter()
+                        .all(|d| d.get().parse::<u16>().is_ok_and(|n| (1..=500).contains(&n)))
+            }
+            _ => false,
+        }
         && paths.is_none_or(exclusions)
 }
 

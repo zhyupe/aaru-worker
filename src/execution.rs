@@ -4,6 +4,7 @@ mod files;
 mod pipes;
 mod quota;
 mod runner;
+mod terminal;
 #[cfg(unix)]
 mod unix;
 mod workspace;
@@ -146,6 +147,7 @@ pub struct Executor {
     pub read_pipes: bool,
     pub read_views: bool,
     pub file_edits: bool,
+    pub pty: bool,
     pub codex_tools: Option<RunnerProof>,
     #[cfg(any(windows, target_os = "linux"))]
     pub tools: Option<aaru_worker::bindings::Bindings>,
@@ -170,6 +172,7 @@ impl Executor {
             read_pipes: false,
             read_views: false,
             file_edits: false,
+            pty: false,
             codex_tools: None,
             #[cfg(any(windows, target_os = "linux"))]
             tools: None,
@@ -188,6 +191,7 @@ impl Executor {
         mut response: Value,
         views: bool,
         edits: bool,
+        pty: bool,
         local: Option<Value>,
     ) -> Result<(), u16> {
         self.execution_v2 = false;
@@ -202,6 +206,7 @@ impl Executor {
             let mut tools=None;
             if proof["pipe"]==true&&let Ok(coordinator)=config.coordinator(){
                 if verified {proof["protectedWrites"]=json!(true);proof["fileEditVersion"]=json!(1);}
+                if verified && pty && config.terminal_file().is_ok() && crate::isolation::terminal::probe(&config.records).is_ok() && config.current(){proof["pty"]=json!(true);}
                 if views {proof["readViewVersion"]=json!(1);}
                 proof["resourceCoordinator"]=json!("node-v1");
                 proof["coordinationDomain"]=json!(coordinator.domain());
@@ -262,6 +267,7 @@ impl Executor {
                     .take()
                     .and_then(|check| check.join().ok().flatten());
                 let discovery = &result["inventory"]["discovery"]["codex"]["sessionTools"];
+                self.pty = self.file_edits && proof["pty"] == true;
                 self.codex_tools = tools
                     .filter(|_| self.read_pipes && discovery["managedMcpStdio"] == "supported");
             } else {

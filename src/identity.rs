@@ -123,6 +123,16 @@ pub(crate) fn execution_in(
 }
 
 impl crate::execution::Config {
+    pub(crate) fn terminal_file(&self) -> io::Result<String> {
+        let dir = Directory::open(
+            self.records
+                .parent()
+                .ok_or(io::ErrorKind::InvalidInput)?
+                .into(),
+            false,
+        )?;
+        CheckedPath::inspect(dir, "terminal.json".into(), true)?.read(65536)
+    }
     pub(crate) fn discard_history(&self, key: &str) -> io::Result<()> {
         require(key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))?;
         let Some(root) = &self.history else {

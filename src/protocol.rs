@@ -267,6 +267,7 @@ pub fn respond(
                     serde_json::to_value(&reply).map_err(|_| PARSE_ERROR)?,
                     probe["readViewVersions"] == serde_json::json!([1]),
                     probe["fileEditVersions"] == serde_json::json!([1]),
+                    probe["terminalVersions"] == serde_json::json!([1]),
                     local,
                 )?;
                 return Ok(None);
@@ -327,12 +328,13 @@ pub fn respond(
     }
     let reply = match kind.as_ref() {
         "exec.start" if executor.execution_v2 => {
-            let request = parse()?;
-            let session = request["sessionId"]
+            let mut request = parse()?;
+            let original = request.clone();
+            let session = original["sessionId"]
                 .as_str()
                 .filter(|x| requests::uuid(x))
                 .ok_or(INVALID_MESSAGE)?;
-            let turn = request["turnId"]
+            let turn = original["turnId"]
                 .as_str()
                 .filter(|x| requests::uuid(x))
                 .ok_or(INVALID_MESSAGE)?;
@@ -341,15 +343,13 @@ pub fn respond(
             let (status, code) = if !requests::exec_start(value) {
                 (400, "INVALID_WORKER_TASK")
             } else if config.is_none_or(|cfg| {
-                cfg.directory(&request["plan"]).is_none()
-                    || cfg
-                        .runner(&request["turn"], &request["runnerExclusions"])
-                        .is_none()
+                cfg.directory(&request["plan"]).is_none() || !cfg.authorize_start(&mut request)
             }) {
                 (403, "WORKER_SCOPE_FORBIDDEN")
             } else {
                 #[cfg(any(windows, target_os = "linux"))]
                 if executor.read_pipes
+                    && (request["mode"] != "pty" || executor.pty)
                     && match request["turn"]["writeMode"].as_str() {
                         Some("readonly") => request.get("edit").is_none(),
                         Some("write") => {

@@ -117,6 +117,7 @@ impl Executor {
 }
 
 pub(super) struct Route {
+    pty: bool,
     link: Option<Link>,
     session: String,
     turn: String,
@@ -179,6 +180,12 @@ impl Executor {
             "exec.input" => len == 6 && req["data"].is_string(),
             "exec.end" => len == 5,
             "exec.ack" => len == 6 && req["direction"] == "output",
+            "exec.resize" if route.pty => {
+                len == 7
+                    && ["cols", "rows"]
+                        .iter()
+                        .all(|k| req[*k].as_u64().is_some_and(|n| (1..=500).contains(&n)))
+            }
             "exec.resize" => return Some(reject(&req, 409, "WORKER_INPUT_STATE")),
             _ => false,
         };
@@ -220,6 +227,7 @@ impl Executor {
             None
         };
         let route = Route {
+            pty: req["mode"] == "pty",
             link: bound
                 .as_ref()
                 .map(|b| Link(b.endpoint.handle, b.channel.clone())),
@@ -260,42 +268,52 @@ fn execute(
     let scope = cfg.operation_scope(req)?;
     let mut request = req.clone();
     request["prompt"] = json!("");
-    let (cmd, _, work) = cfg
-        .invocation(&request)
-        .ok_or(io::ErrorKind::PermissionDenied)?;
-    let binary = PathBuf::from(cmd.get_program());
-    let mut args = cmd
-        .get_args()
-        .map(|s| {
-            s.to_str()
-                .map(ToOwned::to_owned)
-                .ok_or(io::ErrorKind::InvalidInput)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    // Never pass a host workspace name to the private process.
-    if req["turn"]["adapterKind"] == "codex" {
-        let index = args.len() - 2;
-        args[index] = ".".into();
-    } else if req["turn"]["adapterKind"] == "omp" {
-        // No host session path crosses into a private view.
-        let logs = if cfg!(windows) {
-            "../temp/logs/omp-sessions"
-        } else {
-            "/tmp/logs/omp-sessions"
-        };
-        args.extend(["--session-dir".to_owned(), logs.to_owned()]);
-    }
+    let template = (req["mode"] == "pty")
+        .then(|| cfg.template(req).ok_or(io::ErrorKind::PermissionDenied))
+        .transpose()?;
+    let (binary, mut args, work) = if let Some(t) = &template {
+        (
+            t.binary.clone(),
+            t.args.clone(),
+            cfg.directory(&req["plan"])
+                .ok_or(io::ErrorKind::PermissionDenied)?,
+        )
+    } else {
+        let (cmd, _, work) = cfg
+            .invocation(&request)
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        let binary = PathBuf::from(cmd.get_program());
+        let mut args = cmd
+            .get_args()
+            .map(|s| {
+                s.to_str()
+                    .map(ToOwned::to_owned)
+                    .ok_or(io::ErrorKind::InvalidInput)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // Never pass a host workspace name to the private process.
+        if req["turn"]["adapterKind"] == "codex" {
+            let index = args.len() - 2;
+            args[index] = ".".into();
+        } else if req["turn"]["adapterKind"] == "omp" {
+            // No host session path crosses into a private view.
+            let logs = if cfg!(windows) {
+                "../temp/logs/omp-sessions"
+            } else {
+                "/tmp/logs/omp-sessions"
+            };
+            args.extend(["--session-dir".to_owned(), logs.to_owned()]);
+        }
+        (binary, args, work)
+    };
     cfg.coordinator()?.workspace(
         id,
         scope,
         stop,
         || {
-            if !cfg.current()
+            if !cfg.live(req)
                 || cfg.directory(&req["plan"]) != Some(work.clone())
-                || cfg
-                    .runner(&req["turn"], &req["runnerExclusions"])
-                    .map(PathBuf::from)
-                    != Some(binary.clone())
+                || cfg.execution_runner(req) != Some(binary.clone())
             {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
@@ -303,7 +321,7 @@ fn execute(
         },
         || {
             let mut stage = crate::isolation::Stage::new(&cfg.records, &binary, false)?;
-            if stop.load(Ordering::Acquire) || !cfg.current() {
+            if stop.load(Ordering::Acquire) || !cfg.live(req) {
                 return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
             }
             let _pins = cfg.pin_work(&work, &req["plan"])?;
@@ -314,7 +332,7 @@ fn execute(
                 &stage.input(),
                 stop,
             )?;
-            if stop.load(Ordering::Acquire) || !cfg.current() {
+            if stop.load(Ordering::Acquire) || !cfg.live(req) {
                 return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
             }
             let edit = if req["edit"].is_object() {
@@ -349,7 +367,25 @@ fn execute(
             } else {
                 None
             };
-            let mut running = stage.launch(&args)?;
+            let mut running = if let Some(t) = template {
+                if stage
+                    .runner_digest()?
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+                    != t.sha256
+                    || !cfg.live(req)
+                {
+                    return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
+                }
+                stage.launch_pty(
+                    &args,
+                    req["turn"]["cols"].as_u64().unwrap() as u16,
+                    req["turn"]["rows"].as_u64().unwrap() as u16,
+                )?
+            } else {
+                stage.launch(&args)?
+            };
             let result = pump(
                 cfg,
                 &mut running,
@@ -406,13 +442,24 @@ fn pump(
         tx.blocking_send(Event(value.to_string().into_bytes(), None))
             .map_err(|_| io::ErrorKind::BrokenPipe.into())
     };
-    if !cfg.current() {
+    if !cfg.live(req) {
         return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
     }
     let mut checked = Instant::now();
     let mut used = service.is_none();
+    let pty = req["mode"] == "pty";
+    let mut exited = None;
+    let (mut terminal, owner) = if pty {
+        (Some(&mut run.child), None)
+    } else {
+        (None, Some(&run.child))
+    };
     let mut dispatch = service.map(|(runtime, endpoint, bound)| {
-        let task = endpoint.dispatch(&run.child, bound.channel, bound.endpoint.max_bytes);
+        let task = endpoint.dispatch(
+            owner.expect("pipe-only relay"),
+            bound.channel,
+            bound.endpoint.max_bytes,
+        );
         (runtime, Box::pin(task), bound.outbound)
     });
     started.store(true, Ordering::Release);
@@ -426,7 +473,7 @@ fn pump(
         if checked.elapsed() >= Duration::from_millis(500)
             || next.as_ref().is_ok_and(|frame| frame["type"] != "exec.ack")
         {
-            if !cfg.current() {
+            if !cfg.live(req) {
                 return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
             }
             checked = now;
@@ -440,7 +487,7 @@ fn pump(
             });
             while let Ok(raw) = outbound.try_recv() {
                 used = true;
-                if stop.load(Ordering::Acquire) || !cfg.current() {
+                if stop.load(Ordering::Acquire) || !cfg.live(req) {
                     return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
                 }
                 tx.blocking_send(Event(raw, None))
@@ -455,6 +502,15 @@ fn pump(
             let seq = input["seq"].as_u64().unwrap();
             let result = if input["type"] == "exec.ack" {
                 run.channel.acknowledge(seq, now).map(|_| ())
+            } else if input["type"] == "exec.resize" {
+                let change = terminal
+                    .as_ref()
+                    .ok_or(io::ErrorKind::InvalidInput)?
+                    .resize(
+                        input["cols"].as_u64().unwrap() as u16,
+                        input["rows"].as_u64().unwrap() as u16,
+                    )?;
+                run.channel.resize(seq, change, now)
             } else {
                 run.channel.push(seq, input["data"].as_str(), now)
             };
@@ -467,6 +523,11 @@ fn pump(
                 Err(_) => return Ok(error(req, 502, "WORKER_TASK_FAILED")),
             }
         }
+        if let Some(child) = terminal.as_mut()
+            && exited.is_none()
+        {
+            exited = child.poll()?;
+        }
         match run.channel.next_event(now) {
             Ok(Some(PipeEvent::Ack(seq))) => {
                 send(frame(req, "ack", json!({"seq":seq,"direction":"input"})))?
@@ -474,7 +535,7 @@ fn pump(
             Ok(Some(PipeEvent::Output { seq, stream, data })) => send(frame(
                 req,
                 "output",
-                json!({"seq":seq,"stream":if stream==Stream::Stdout{"stdout"}else{"stderr"},"data":data}),
+                json!({"seq":seq,"stream":if pty{"pty"}else if stream==Stream::Stdout{"stdout"}else{"stderr"},"data":data}),
             ))?,
             Ok(Some(PipeEvent::Drained)) => {
                 drop(dispatch);
@@ -487,12 +548,15 @@ fn pump(
                         return Ok(error(req, 409, "WORKER_TURN_CANCELLED"));
                     }
                     if last_check.elapsed() >= Duration::from_millis(500) {
-                        if !cfg.current() {
+                        if !cfg.live(req) {
                             return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
                         }
                         last_check = Instant::now();
                     }
-                    if let Some(status) = run.child.poll()? {
+                    if let Some(status) = match exited.take() {
+                        Some(status) => Some(status),
+                        None => run.child.poll()?,
+                    } {
                         #[cfg(windows)]
                         let result = json!({"exitCode":status,"signal":null,"stderr":""});
                         #[cfg(target_os = "linux")]

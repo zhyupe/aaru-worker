@@ -245,7 +245,7 @@ impl FileEdit {
                 !stop.load(Ordering::Acquire)
                     && cfg.current()
                     && cfg.directory(&req["plan"]).as_deref() == Some(work)
-                    && cfg.runner(&req["turn"], &req["runnerExclusions"]).is_some(),
+                    && cfg.execution_runner(req).is_some(),
             )
         };
         let scope = cfg.operation_scope(req)?;

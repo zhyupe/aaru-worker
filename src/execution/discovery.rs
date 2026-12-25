@@ -169,6 +169,25 @@ impl Config {
         let kind = turn["adapterKind"].as_str()?;
         let name = executable(kind)?;
         let command = turn.get("command").and_then(Value::as_str);
+        let blocked = self.exclusions(exclusions)?;
+        let resolve = |p: &Path| trusted(p, &name, &blocked);
+        if let Some(table) = &self.policy.pinned_runners {
+            let pin = table.get(kind)?;
+            if command.is_some_and(|c| c != pin) {
+                return None;
+            }
+            return resolve(Path::new(pin));
+        }
+        if self.policy.scope_mode.as_deref() != Some("agent_bound") {
+            return None;
+        }
+        if let Some(cmd) = command.filter(|c| !matches_name(c, &name)) {
+            return resolve(Path::new(cmd));
+        }
+        directories().iter().find_map(|d| resolve(&d.join(&name)))
+    }
+
+    fn exclusions(&self, exclusions: &Value) -> Option<Vec<PathBuf>> {
         let mut blocked: Vec<PathBuf> = self
             .policy
             .allowed_roots
@@ -194,21 +213,22 @@ impl Config {
         }
         #[cfg(unix)]
         blocked.extend([PathBuf::from("/tmp"), PathBuf::from("/var/tmp")]);
-        let resolve = |p: &Path| trusted(p, &name, &blocked);
-        if let Some(table) = &self.policy.pinned_runners {
-            let pin = table.get(kind)?;
-            if command.is_some_and(|c| c != pin) {
-                return None;
-            }
-            return resolve(Path::new(pin));
+        Some(blocked)
+    }
+    pub(super) fn interactive(&self, path: &Path, req: &Value) -> Option<String> {
+        let mut blocked = self.exclusions(&req["runnerExclusions"])?;
+        for repo in req["plan"]["repos"].as_array()? {
+            blocked.push(PathBuf::from(repo["sourceDir"].as_str()?));
         }
-        if self.policy.scope_mode.as_deref() != Some("agent_bound") {
+        let name = path.file_name()?.to_str()?;
+        let stem = path.file_stem()?.to_str()?.to_ascii_lowercase();
+        if !matches!(
+            stem.as_str(),
+            "codex" | "claude" | "omp" | "agy" | "qoder" | "qodercli"
+        ) {
             return None;
         }
-        if let Some(cmd) = command.filter(|c| !matches_name(c, &name)) {
-            return resolve(Path::new(cmd));
-        }
-        directories().iter().find_map(|d| resolve(&d.join(&name)))
+        trusted(path, name, &blocked)
     }
 }
 
