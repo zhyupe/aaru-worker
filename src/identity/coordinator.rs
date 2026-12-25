@@ -2,7 +2,7 @@
 //! Only pending operations block paths after restart. Never repeat an uncertain write.
 use super::*;
 mod ledger;
-pub(crate) use ledger::Turn;
+pub(crate) use ledger::{Recovery, Turn};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{

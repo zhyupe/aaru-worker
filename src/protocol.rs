@@ -278,7 +278,10 @@ pub fn respond(
                     probe["readViewVersions"] == serde_json::json!([1]),
                     probe["fileEditVersions"] == serde_json::json!([1]),
                     probe["terminalVersions"] == serde_json::json!([1]),
-                    probe["acpPipeVersions"] == serde_json::json!([1]),
+                    (
+                        probe["acpPipeVersions"] == serde_json::json!([1]),
+                        probe["turnRecoveryVersions"] == serde_json::json!([1]),
+                    ),
                     local,
                 )?;
                 return Ok(None);
@@ -318,6 +321,40 @@ pub fn respond(
         .filter(|s| requests::uuid(s))
         .ok_or(INVALID_MESSAGE)?;
     let id = id.as_ref();
+    #[cfg(any(windows, target_os = "linux"))]
+    if kind == "turn.recover" {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Query {
+            r#type: String,
+            id: String,
+            lookup: crate::identity::Recovery,
+        }
+        if !executor.execution_v2 || !executor.turn_recovery || raw.len() > 4096 {
+            return Err(INVALID_MESSAGE);
+        }
+        let q: Query = serde_json::from_slice(raw).map_err(|_| INVALID_MESSAGE)?;
+        let lookup = &q.lookup;
+        if q.r#type != kind
+            || q.id != id
+            || !requests::uuid(&lookup.session_id)
+            || !requests::uuid(&lookup.turn_id)
+            || (lookup.ack.is_some() && lookup.after.is_some())
+        {
+            return Err(INVALID_MESSAGE);
+        }
+        let cfg = config.ok_or(INVALID_MESSAGE)?;
+        let status = cfg
+            .coordinator()
+            .and_then(|c| c.recover(&cfg.records, &cfg.node_id, lookup));
+        let payload = match status {
+            Ok(Some(status)) if cfg.current() => status,
+            _ => serde_json::Value::Null,
+        };
+        return encode(
+            serde_json::json!({"type":"turn.recovered","id":id,"turnId":lookup.turn_id,"sessionId":lookup.session_id,"status":payload}),
+        );
+    }
     #[cfg(any(windows, target_os = "linux"))]
     if (executor.execution_v2 || executor.has_pipe(id))
         && matches!(

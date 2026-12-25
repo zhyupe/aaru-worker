@@ -46,7 +46,7 @@ pub struct Config {
 }
 
 impl Config {
-    fn coordinator(&self) -> io::Result<&identity::Coordinator> {
+    pub(crate) fn coordinator(&self) -> io::Result<&identity::Coordinator> {
         let root = self
             .records
             .parent()
@@ -156,6 +156,7 @@ pub struct Executor {
     pub read_pipes: bool,
     pub read_views: bool,
     pub acp_pipe: bool,
+    pub turn_recovery: bool,
     pub file_edits: bool,
     pub pty: bool,
     pub codex_tools: Option<RunnerProof>,
@@ -184,6 +185,7 @@ impl Executor {
             read_pipes: false,
             read_views: false,
             acp_pipe: false,
+            turn_recovery: false,
             file_edits: false,
             pty: false,
             codex_tools: None,
@@ -205,13 +207,14 @@ impl Executor {
         views: bool,
         edits: bool,
         pty: bool,
-        acp: bool,
+        extensions: (bool, bool),
         local: Option<Value>,
     ) -> Result<(), u16> {
         self.execution_v2 = false;
         let config = self.config.clone().ok_or(4008u16)?;
         let tx = self.tx.clone();
         self.pending_check=Some(thread::Builder::new().spawn(move||{
+            let (acp,recovery)=extensions;
             let write_proof=(views&&edits).then(||crate::isolation::probe_view(&config.records,true).ok()).flatten();
             let verified=write_proof.is_some();
             let mut proof=write_proof.map(Ok).unwrap_or_else(||crate::isolation::probe(&config.records)).ok().filter(|_|config.current()).unwrap_or_else(||json!({
@@ -221,6 +224,7 @@ impl Executor {
             if proof["pipe"]==true&&let Ok(coordinator)=config.coordinator(){
                 if verified {proof["protectedWrites"]=json!(true);proof["fileEditVersion"]=json!(1);}
                 if verified && pty && crate::isolation::terminal::probe(&config.records).is_ok() && config.current(){proof["pty"]=json!(true);}
+                if recovery {proof["turnRecoveryVersion"]=json!(1);}
                 if views && acp {proof["acpPipeVersion"]=json!(1);}
                 if views {proof["readViewVersion"]=json!(1);}
                 proof["resourceCoordinator"]=json!("node-v1");
@@ -274,6 +278,7 @@ impl Executor {
                     && proof["pipe"] == true
                     && proof["resourceCoordinator"] == "node-v1";
                 self.read_views = self.read_pipes && proof["readViewVersion"] == 1;
+                self.turn_recovery = self.read_pipes && proof["turnRecoveryVersion"] == 1;
                 self.acp_pipe = self.read_views && proof["acpPipeVersion"] == 1;
                 self.file_edits = self.read_views
                     && proof["fileEditVersion"] == 1

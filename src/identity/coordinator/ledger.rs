@@ -36,6 +36,9 @@ pub(crate) struct Turn<'a> {
 fn hash(bytes: impl AsRef<[u8]>) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
+fn decode(raw: &[u8]) -> rusqlite::Result<Value> {
+    serde_json::from_slice(raw).map_err(|_| rusqlite::Error::InvalidQuery)
+}
 fn db_err(_: rusqlite::Error) -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
@@ -196,12 +199,7 @@ impl Ledger {
 }
 
 impl Coordinator {
-    pub(crate) fn begin_turn(
-        &self,
-        records: &Path,
-        node: &str,
-        req: &Value,
-    ) -> io::Result<Turn<'_>> {
+    fn store_for(&self, records: &Path, node: &str) -> io::Result<&Ledger> {
         let origin = records
             .file_name()
             .and_then(OsStr::to_str)
@@ -213,6 +211,84 @@ impl Coordinator {
             .as_ref()
             .map_err(|_| io::ErrorKind::InvalidData)?;
         require(ledger.owner == owner)?;
+        Ok(ledger)
+    }
+    /// Query one durable event at a time. The new wire id never enters the lookup.
+    pub(crate) fn recover(
+        &self,
+        records: &Path,
+        node: &str,
+        lookup: &Recovery,
+    ) -> io::Result<Option<Value>> {
+        let ledger = self.store_for(records, node)?;
+        let owner = &ledger.owner;
+        let turn = lookup.turn_id.to_ascii_lowercase();
+        let session = lookup.session_id.to_ascii_lowercase();
+        ledger.transaction(|tx| {
+            let mut stmt=tx.prepare_cached(
+                "SELECT generation,seq,digest,input_digest,cancelled,result_digest,reaped,acknowledged,result
+                 FROM turns WHERE owner=? AND turn=? AND session=?")?;
+            let mut rows=stmt.query(params![owner,turn,session])?;
+            let Some(row)=rows.next()? else {return Ok(None)};
+            let generation:u64=row.get(0)?;
+            let seq:u64=row.get(1)?;
+            let digest:String=row.get(2)?;
+            let input:String=row.get(3)?;
+            let cancelled:bool=row.get(4)?;
+            let result_digest:Option<String>=row.get(5)?;
+            let reaped:Option<String>=row.get(6)?;
+            let mut acked:bool=row.get(7)?;
+            let bytes:Option<Vec<u8>>=row.get(8)?;
+            drop(rows);
+            if !acked && (bytes.as_ref().map(hash)!=result_digest || reaped.is_some()!=result_digest.is_some()) {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let result=bytes.as_deref().map(decode).transpose()?;
+            let summary=result.as_ref().map(|v|if acked{v.clone()}else{
+                serde_json::json!({"type":v["type"],"code":v["code"],"exitCode":v["result"]["exitCode"],"signal":v["result"]["signal"]})
+            });
+            if let Some(ack)=&lookup.ack {
+                if ack.instance!=ledger.instance || ack.generation!=generation || ack.last_seq!=seq
+                    || Some(&ack.result_digest)!=result_digest.as_ref() || Some(&ack.reaped)!=reaped.as_ref() {
+                    return Ok(None);
+                }
+                if !acked {
+                    let count=tx.execute("DELETE FROM events WHERE owner=? AND turn=?",params![owner,turn])?;
+                    if count as u64!=seq {return Err(rusqlite::Error::InvalidQuery);}
+                    let compact=serde_json::to_vec(&summary).map_err(|_|rusqlite::Error::InvalidQuery)?;
+                    tx.execute("UPDATE turns SET acknowledged=1,result=? WHERE owner=? AND turn=?",params![compact,owner,turn])?;
+                    acked=true;
+                }
+            }
+            let mut status=serde_json::json!({
+                "instance":ledger.instance, "generation":generation,"lastSeq":seq,
+                "digest":digest,"inputDigest":input,"cancelled":cancelled,
+                "resultDigest":result_digest,"reaped":reaped,"acknowledged":acked,"summary":summary
+            });
+            if !acked {
+                if let Some(after)=lookup.after {
+                    if after>seq{return Ok(None);}
+                    if after<seq{
+                        let raw:Vec<u8>=tx.query_row(
+                            "SELECT body FROM events WHERE owner=? AND turn=? AND seq=?",
+                            params![owner,turn,after+1],|r|r.get(0))?;
+                        status["event"]=decode(&raw)?;
+                        status["seq"]=Value::from(after+1);
+                    }
+                }
+                if let Some(value)=result {status["result"]=value;}
+            }
+            Ok(Some(status))
+        })
+    }
+    pub(crate) fn begin_turn(
+        &self,
+        records: &Path,
+        node: &str,
+        req: &Value,
+    ) -> io::Result<Turn<'_>> {
+        let ledger = self.store_for(records, node)?;
+        let owner = &ledger.owner;
         let key = Uuid::try_parse(req["turnId"].as_str().ok_or(io::ErrorKind::InvalidData)?)
             .map_err(|_| io::ErrorKind::InvalidInput)?
             .to_string();
@@ -463,6 +539,62 @@ mod tests {
         assert!(c.begin_turn(&records, "node", &req).is_err());
     }
     #[test]
+    fn recover_original_generation_and_only_compact_on_exact_ack() {
+        let (_tmp, root, records, req) = fixture();
+        let c = Coordinator::open(root.clone()).unwrap();
+        let t = c.begin_turn(&records, "node", &req).unwrap();
+        t.event(&json!({"type":"exec.started"})).unwrap();
+        t.event(&json!({"type":"exec.output","data":"sample"}))
+            .unwrap();
+        t.finish(&json!({"type":"exec.done","result":{"exitCode":0}}), false)
+            .unwrap();
+        drop(c);
+        let c = Coordinator::open(root.clone()).unwrap();
+        let mut lookup = Recovery {
+            session_id: req["sessionId"].as_str().unwrap().into(),
+            turn_id: req["turnId"].as_str().unwrap().into(),
+            ack: None,
+            after: Some(1),
+        };
+        let query = |c: &Coordinator, q: &Recovery| c.recover(&records, "node", q).unwrap();
+        let before = query(&c, &lookup).unwrap();
+        assert_eq!(before["generation"], 1);
+        assert_eq!(before["event"]["data"], "sample");
+        assert_eq!(before["seq"], 2);
+        assert_eq!(before["result"]["result"]["exitCode"], 0);
+        let mut proof = json!({"instance":before["instance"],"generation":1,"lastSeq":2,"resultDigest":before["resultDigest"],"reaped":before["reaped"]});
+        lookup.after = None;
+        for (key, value) in [
+            ("instance", json!("foreign")),
+            ("generation", json!(2)),
+            ("lastSeq", json!(1)),
+            ("resultDigest", json!("wrong")),
+            ("reaped", json!("stale")),
+        ] {
+            let old = proof[key].take();
+            proof[key] = value;
+            lookup.ack = Some(serde_json::from_value(proof.clone()).unwrap());
+            assert!(query(&c, &lookup).is_none());
+            proof[key] = old;
+        }
+        lookup.ack = None;
+        lookup.after = Some(1);
+        assert_eq!(query(&c, &lookup).unwrap(), before);
+        lookup.ack = Some(serde_json::from_value(proof).unwrap());
+        lookup.after = None;
+        let summary = query(&c, &lookup).unwrap();
+        assert_eq!(summary["acknowledged"], true);
+        assert_eq!(summary["summary"]["exitCode"], 0);
+        assert!(summary.get("result").is_none());
+        drop(c);
+        let next = Coordinator::open(root).unwrap();
+        assert_eq!(query(&next, &lookup).unwrap(), summary);
+        lookup.ack = None;
+        lookup.after = Some(0);
+        assert_eq!(query(&next, &lookup).unwrap(), summary);
+        assert!(next.begin_turn(&records, "node", &req).is_err());
+    }
+    #[test]
     fn parallel_reservations_start_only_once() {
         let (_tmp, root, records, req) = fixture();
         let c = Coordinator::open(root).unwrap();
@@ -480,4 +612,21 @@ mod tests {
             );
         });
     }
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Recovery {
+    pub turn_id: String,
+    pub session_id: String,
+    pub after: Option<u64>,
+    pub ack: Option<ReceiptAck>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ReceiptAck {
+    instance: String,
+    generation: u64,
+    last_seq: u64,
+    result_digest: String,
+    reaped: String,
 }
