@@ -544,7 +544,7 @@ mod tests {
             let head = commit(&path, "HEAD").unwrap();
             let verify = json!({"op":"verify","repo":"fixture","branch":"task/t","head":head});
             let check = |req: &Value| review::check(&plan, &work, req, &stop);
-            assert_eq!(check(&verify).unwrap()["sha"], head);
+            assert_eq!(check(&verify).unwrap(), json!({"op":"verify","sha":head}));
             let mut review = json!({"op":"review","repo":"fixture","branch":"task/t","capture":false,"items":[{"repo":"fixture","candidateSha":head,"remote":"origin","remotes":[],"dependsOnRepos":[]} ]});
             review["capture"] = json!(true);
             assert_eq!(check(&review).unwrap()["items"][0]["head"], head);
@@ -566,6 +566,10 @@ mod tests {
             review["items"][0]["remotes"] =
                 json!([{"name":"origin","url":"https://example.invalid/group/repo/"}]);
             assert_eq!(check(&review).unwrap()["items"][0]["remoteBaseHead"], head);
+            let endpoint = json!({"op":"endpoint","repo":"fixture","branch":"task/t","head":head,"remoteName":"origin"});
+            let response = check(&endpoint).unwrap();
+            assert!(response.get("items").is_none());
+            assert_eq!(response["endpoint"], "https://example.invalid/group/repo");
             git(
                 &source,
                 &[
@@ -578,6 +582,7 @@ mod tests {
             )
             .unwrap();
             assert!(check(&review).is_err());
+            assert!(check(&endpoint).is_err());
             git(&source, &["remote", "remove", "origin"]).unwrap();
             let marker = std::path::PathBuf::from(
                 git(&path, &["rev-parse", "--absolute-git-dir"])

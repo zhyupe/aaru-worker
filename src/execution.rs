@@ -150,6 +150,7 @@ pub(crate) struct RunnerProof {
 pub struct Executor {
     pub reports: reports::Reports,
     pub discovery_offered: bool,
+    pub endpoint_inspection: bool,
     pub execution_v2: bool,
     pub read_pipes: bool,
     pub read_views: bool,
@@ -176,6 +177,7 @@ impl Executor {
             reports: Default::default(),
             managed: false,
             discovery_offered: false,
+            endpoint_inspection: false,
             execution_v2: false,
             read_pipes: false,
             read_views: false,

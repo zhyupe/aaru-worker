@@ -103,6 +103,8 @@ enum Reply<'a> {
         quota: Option<bool>,
         #[serde(rename = "workspaceResources", skip_serializing_if = "Option::is_none")]
         workspace: Option<bool>,
+        #[serde(rename = "endpointInspection", skip_serializing_if = "Option::is_none")]
+        endpoint: Option<bool>,
         #[serde(rename = "ownerPolicy", skip_serializing_if = "Option::is_none")]
         owner: Option<&'a crate::identity::Policy>,
     },
@@ -256,7 +258,11 @@ pub fn respond(
                 inventory.capabilities.remove("antigravity");
                 inventory.discovery = Some(discovery(&paths));
             }
+            executor.endpoint_inspection = workspace == Some(true)
+                && probe["endpointInspection"] == 1
+                && config.is_some_and(|cfg| cfg.history.is_some());
             let mut reply = Reply::Probe {
+                endpoint: executor.endpoint_inspection.then_some(true),
                 evidence: executor.reports.negotiate(config, &probe)?,
                 workspace,
                 quota,
@@ -459,6 +465,9 @@ pub fn respond(
             Refusal::Forbidden
                 if config.is_some()
                     && (kind == "task.prepare"
+                        || (kind == "task.git"
+                            && executor.endpoint_inspection
+                            && parse()?["command"]["op"] == "endpoint")
                         || (kind == "task.git"
                             && matches!(
                                 parse()?["command"]["op"].as_str(),

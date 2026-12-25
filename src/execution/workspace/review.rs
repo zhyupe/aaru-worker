@@ -42,6 +42,17 @@ fn remote_url(dir: &Path, item: &Value, remote: &str) -> io::Result<Option<Strin
     if remote == "origin" && expected.is_none() && !names.lines().any(|n| n == remote) {
         return Ok(None);
     }
+    let actual = literal_remote(dir, remote)?;
+    if let Some(expected) = expected {
+        require(
+            canonical_url(&actual)?
+                == canonical_url(expected["url"].as_str().ok_or(io::ErrorKind::InvalidData)?)?,
+        )?;
+    }
+    Ok(Some(actual))
+}
+
+fn literal_remote(dir: &Path, remote: &str) -> io::Result<String> {
     let fetch = git(dir, &["remote", "get-url", "--all", "--", remote])?;
     let push = git(dir, &["remote", "get-url", "--push", "--all", "--", remote])?;
     let actual = fetch.lines().next().ok_or(io::ErrorKind::InvalidData)?;
@@ -59,13 +70,58 @@ fn remote_url(dir: &Path, item: &Value, remote: &str) -> io::Result<Option<Strin
                 ],
             )? == format!("{actual}\0"),
     )?;
-    if let Some(expected) = expected {
-        require(
-            canonical_url(actual)?
-                == canonical_url(expected["url"].as_str().ok_or(io::ErrorKind::InvalidData)?)?,
-        )?;
+    Ok(actual.to_owned())
+}
+
+// This display key is never passed to Git. Keep SCP relative paths distinct
+// from absolute SSH paths and remove HTTPS userinfo before serialization.
+fn display_endpoint(raw: &str) -> io::Result<String> {
+    require(
+        !raw.chars().any(|c| c.is_control() || c.is_whitespace())
+            && !raw.contains(['?', '#', '\\']),
+    )?;
+    let stripped = if let Some(rest) = raw.strip_prefix("https://") {
+        let (authority, path) = rest.split_once('/').ok_or(io::ErrorKind::InvalidInput)?;
+        let host = if let Some((login, host)) = authority.split_once('@') {
+            require(!login.is_empty() && !host.contains('@'))?;
+            host
+        } else {
+            authority
+        };
+        format!("https://{host}/{path}")
+    } else {
+        raw.to_owned()
+    };
+    require(crate::protocol::repository::valid_url(&stripped))?;
+    if let Some(rest) = stripped.strip_prefix("git@") {
+        let (host, path) = rest.split_once(':').ok_or(io::ErrorKind::InvalidInput)?;
+        return Ok(format!("git@{}:{path}", host.to_ascii_lowercase()));
     }
-    Ok(Some(actual.to_owned()))
+    let mut value = canonical_url(&stripped)?;
+    if stripped.ends_with('/') {
+        value.push('/');
+    }
+    Ok(value)
+}
+#[test]
+fn display_never_returns_userinfo_or_reinterprets_scp() {
+    assert_eq!(
+        display_endpoint("https://user:private@GIT.example:443/Team/App.git").unwrap(),
+        "https://git.example/Team/App.git"
+    );
+    assert_eq!(
+        display_endpoint("git@Host:repo.git").unwrap(),
+        "git@host:repo.git"
+    );
+    for invalid in [
+        "https://a@b@c/r",
+        "https://host/a/../b",
+        "https://host/a?token=bad",
+        "file:///private",
+        "ssh://user:private@host/r",
+    ] {
+        assert!(display_endpoint(invalid).is_err());
+    }
 }
 
 fn head(
@@ -128,6 +184,19 @@ fn inspect(plan: &Value, work: &Path, request: &Value, stop: &AtomicBool) -> io:
             .copied()
             .ok_or(io::ErrorKind::InvalidInput)
     };
+    if request["op"] == "endpoint" {
+        require(repos.len() == 1)?;
+        let (dir, sha) = head(work, get(&request["repo"])?, branch, &request["head"])?;
+        let name = request["remoteName"]
+            .as_str()
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let raw = literal_remote(&dir, name)?;
+        let endpoint = display_endpoint(&raw)?;
+        let digest = format!("{:x}", Sha256::digest(raw.as_bytes()));
+        return Ok(
+            json!({"op":"endpoint","sha":sha,"remoteName":name,"endpoint":endpoint,"remoteUrlDigest":digest}),
+        );
+    }
     if request["op"] == "verify" {
         let (_, sha) = head(work, get(&request["repo"])?, branch, &request["head"])?;
         return Ok(json!({"op":"verify","sha":sha}));
@@ -192,7 +261,7 @@ pub(super) fn check(
 ) -> io::Result<Value> {
     let mut result = inspect(plan, work, request, stop)?;
     require(result == inspect(plan, work, request, stop)?)?;
-    if let Some(items) = result["items"].as_array_mut() {
+    if let Some(items) = result.get_mut("items").and_then(Value::as_array_mut) {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?
