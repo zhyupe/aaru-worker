@@ -102,6 +102,18 @@ fn extension_gates_and_expiry() {
 use aaru_worker::{PrivateChannel, Request, recovery::Journal, tool_channel::Channel};
 use tokio::sync::mpsc;
 
+fn journal_scope(turn: Uuid) -> aaru_worker::recovery::Scope<'static> {
+    aaru_worker::recovery::Scope {
+        node: "local",
+        project: "project",
+        task: "task",
+        session: Uuid::from_u128(3),
+        generation: 2,
+        turn,
+        execution: Uuid::from_u128(4),
+        namespace: "aaru",
+    }
+}
 fn channel(writes: bool) -> (Channel, mpsc::Receiver<Vec<u8>>) {
     let now = Instant::now();
     let mut b = Bindings::negotiated(2, CAPS, 4096).unwrap();
@@ -118,7 +130,7 @@ fn channel(writes: bool) -> (Channel, mpsc::Receiver<Vec<u8>>) {
     let (tx, rx) = mpsc::channel(16);
     let journal = writes.then(|| {
         let file = tempfile::NamedTempFile::new().unwrap();
-        Journal::open(file.reopen().unwrap(), id).unwrap()
+        Journal::open(file.reopen().unwrap(), journal_scope(id)).unwrap()
     });
     (
         Channel::new(b.endpoint(id, "aaru").unwrap(), !writes, journal, tx),

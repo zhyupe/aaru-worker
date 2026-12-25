@@ -107,7 +107,7 @@ impl Channel {
         {
             return false;
         }
-        let mut result = reply.result;
+        let result = reply.result;
         if result.ok == result.error.is_some()
             || (!result.ok && result.data.is_some())
             || result
@@ -139,15 +139,9 @@ impl Channel {
             return false;
         };
         if let Some(id) = pending.operation {
-            if result
-                .operation_id
-                .as_deref()
-                .is_some_and(|s| s != id.to_string())
-                || (result.ok && result.operation_id.is_none())
-            {
+            if result.operation_id.as_deref() != Some(id.to_string().as_str()) {
                 return false;
             }
-            result.operation_id = Some(id.to_string());
         } else if result.operation_id.is_some() {
             return false;
         }

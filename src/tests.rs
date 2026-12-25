@@ -278,6 +278,18 @@ async fn cli_requires_one_bounded_object_and_cannot_change_channels() {
     assert!(bridge.channel.requests.lock().unwrap().is_empty());
 }
 
+fn journal_scope(turn: Uuid) -> crate::recovery::Scope<'static> {
+    crate::recovery::Scope {
+        node: "local",
+        project: "project",
+        task: "task",
+        session: Uuid::from_u128(3),
+        generation: 2,
+        turn,
+        execution: Uuid::from_u128(4),
+        namespace: "aaru",
+    }
+}
 #[test]
 fn recovery_survives_reopen_but_rejects_foreign_torn_or_conflicting_records() {
     let file = tempfile::NamedTempFile::new().unwrap();
@@ -288,16 +300,33 @@ fn recovery_survives_reopen_but_rejects_foreign_torn_or_conflicting_records() {
         arguments: Map::from_iter([("goal".into(), Value::from(goal))]),
     };
     let write = request("private goal content");
-    let mut journal = Journal::open(file.reopen().unwrap(), turn).unwrap();
+    let mut journal = Journal::open(file.reopen().unwrap(), journal_scope(turn)).unwrap();
     let Registration::New(id) = journal.register(call, &write).unwrap() else {
         panic!()
     };
     assert_ne!(id, call);
     drop(journal);
+    let scope = journal_scope(turn);
+    for changed in [
+        crate::recovery::Scope {
+            generation: 3,
+            ..scope
+        },
+        crate::recovery::Scope {
+            namespace: "plugin",
+            ..scope
+        },
+        crate::recovery::Scope {
+            task: "other",
+            ..scope
+        },
+    ] {
+        assert!(Journal::open(file.reopen().unwrap(), changed).is_err());
+    }
     let bytes = fs::read(file.path()).unwrap();
     assert!(!String::from_utf8_lossy(&bytes).contains("private goal content"));
-    assert!(Journal::open(file.reopen().unwrap(), Uuid::new_v4()).is_err());
-    let mut journal = Journal::open(file.reopen().unwrap(), turn).unwrap();
+    assert!(Journal::open(file.reopen().unwrap(), journal_scope(Uuid::new_v4())).is_err());
+    let mut journal = Journal::open(file.reopen().unwrap(), journal_scope(turn)).unwrap();
     assert_eq!(journal.operation_ids().collect::<Vec<_>>(), [id]);
     assert_eq!(
         journal.register(call, &write).unwrap(),
@@ -309,7 +338,7 @@ fn recovery_survives_reopen_but_rejects_foreign_torn_or_conflicting_records() {
     );
     drop(journal);
     file.as_file().set_len(bytes.len() as u64 - 1).unwrap();
-    assert!(Journal::open(file.reopen().unwrap(), turn).is_err());
+    assert!(Journal::open(file.reopen().unwrap(), journal_scope(turn)).is_err());
 }
 
 #[cfg(unix)]
@@ -317,7 +346,7 @@ fn recovery_survives_reopen_but_rejects_foreign_torn_or_conflicting_records() {
 fn failed_persistence_cannot_issue_an_operation_id() {
     let file = tempfile::NamedTempFile::new().unwrap();
     let read_only = File::open(file.path()).unwrap();
-    let mut journal = Journal::open(read_only, Uuid::new_v4()).unwrap();
+    let mut journal = Journal::open(read_only, journal_scope(Uuid::new_v4())).unwrap();
     let write = Request::Call {
         name: "request_approval".into(),
         arguments: Map::from_iter([("summary".into(), json!("request"))]),
