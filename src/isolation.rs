@@ -80,6 +80,29 @@ impl Running {
         self.child.terminate()?;
         drop(self.child);
         drop(self.channel);
+        #[cfg(windows)]
+        {
+            // Windows can hold a mapped image briefly after job drain. Only retry
+            // removal of our private view, never replay the completed operation.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut delay = Duration::from_millis(10);
+            loop {
+                match fs::remove_dir_all(self.private.path()) {
+                    Ok(()) => break,
+                    Err(e)
+                        if matches!(e.raw_os_error(), Some(5 | 32 | 145))
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(delay);
+                        delay = (delay * 2).min(Duration::from_millis(200));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            let _ = self.private.keep();
+            Ok(())
+        }
+        #[cfg(not(windows))]
         self.private.close()
     }
 }

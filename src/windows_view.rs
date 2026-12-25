@@ -378,6 +378,15 @@ impl Process {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
+            // Job accounting can reach zero before the process object is signalled.
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u32;
+            match WaitForSingleObject(self.process.as_raw_handle(), remaining) {
+                WAIT_OBJECT_0 => (),
+                WAIT_TIMEOUT => return Err(io::ErrorKind::TimedOut.into()),
+                _ => return Err(io::Error::last_os_error()),
+            }
             let mut code = 0;
             check(GetExitCodeProcess(self.process.as_raw_handle(), &mut code))?;
             Ok(code)
