@@ -1,6 +1,8 @@
 //! One writer for each private state domain. The OS lock lives as long as any grant.
 //! Only pending operations block paths after restart. Never repeat an uncertain write.
 use super::*;
+mod ledger;
+pub(crate) use ledger::Turn;
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{
@@ -46,6 +48,7 @@ struct State {
 
 pub(crate) struct Coordinator {
     _owner: File,
+    ledger: std::sync::OnceLock<io::Result<ledger::Ledger>>,
     domain: String,
     root: PathBuf,
     generation: u64,
@@ -165,6 +168,7 @@ impl Coordinator {
         store(&root, "generation", &generation)?;
         Ok(Self {
             _owner: owner,
+            ledger: Default::default(),
             domain,
             root,
             generation,

@@ -15,7 +15,7 @@ mod triage;
 pub(crate) use edit::Edit;
 pub(crate) use triage::TriageHistory;
 mod coordinator;
-pub(crate) use coordinator::Coordinator;
+pub(crate) use coordinator::{Coordinator, Turn};
 mod leases;
 mod policy;
 pub(crate) use leases::Lease;

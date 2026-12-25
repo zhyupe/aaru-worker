@@ -427,17 +427,33 @@ fn execute(
             } else {
                 None
             };
-            let mut running = if let Some(t) = template {
-                if stage
+            if let Some(t) = &template
+                && (stage
                     .runner_digest()?
                     .iter()
                     .map(|b| format!("{b:02x}"))
                     .collect::<String>()
                     != t.sha256
-                    || !cfg.live(req)
-                {
-                    return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
+                    || !cfg.live(req))
+            {
+                return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
+            }
+            let ledger = match cfg
+                .coordinator()?
+                .begin_turn(&cfg.records, &cfg.node_id, req)
+            {
+                Ok(turn) => turn,
+                Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                    return Ok(error(req, 409, "TARGET_CHANGED"));
                 }
+                Err(_) => return Ok(error(req, 409, "WORKER_RESULT_UNKNOWN")),
+            };
+            if stop.load(Ordering::Acquire) || !cfg.live(req) {
+                let reply = error(req, 409, "WORKER_TURN_CANCELLED");
+                ledger.finish(&reply, true)?;
+                return Ok(reply);
+            }
+            let mut running = if template.is_some() {
                 stage.launch_pty(
                     &args,
                     req["turn"]["cols"].as_u64().unwrap() as u16,
@@ -454,6 +470,7 @@ fn execute(
                 started,
                 tx,
                 Inputs {
+                    ledger: &ledger,
                     rx,
                     service,
                     acp_cwd,
@@ -472,20 +489,23 @@ fn execute(
                 }
                 Ok(None)
             })?;
+            let mut reply = result?;
             if let Some((edit, data)) = pending
                 && let Err(e) = edit.publish(cfg, req, &work, stop, &data)
             {
-                return Ok(match e.kind() {
+                reply = match e.kind() {
                     io::ErrorKind::PermissionDenied => error(req, 409, "TARGET_CHANGED"),
                     _ => error(req, 409, "WORKER_RESULT_UNKNOWN"),
-                });
+                };
             }
-            result
+            ledger.finish(&reply, stop.load(Ordering::Acquire))?;
+            Ok(reply)
         },
     )
 }
 
-struct Inputs {
+struct Inputs<'a> {
+    ledger: &'a identity::Turn<'a>,
     acp_cwd: Option<PathBuf>,
     rx: Receiver<Value>,
     service: Option<(
@@ -502,12 +522,14 @@ fn pump(
     started: &AtomicBool,
     tx: &Sender<Event>,
     Inputs {
+        ledger,
         rx,
         service,
         acp_cwd,
-    }: Inputs,
+    }: Inputs<'_>,
 ) -> io::Result<Value> {
     let send = |value: Value| -> io::Result<()> {
+        ledger.event(&value)?;
         tx.blocking_send(Event(value.to_string().into_bytes(), None))
             .map_err(|_| io::ErrorKind::BrokenPipe.into())
     };
@@ -539,6 +561,7 @@ fn pump(
     send(frame(req, "started", start))?;
     loop {
         if stop.load(Ordering::Acquire) {
+            ledger.cancel()?;
             return Ok(error(req, 409, "WORKER_TURN_CANCELLED"));
         }
         let now = Instant::now();
@@ -573,6 +596,9 @@ fn pump(
         }
         if let Ok(input) = next {
             let seq = input["seq"].as_u64().unwrap();
+            if input["type"] != "exec.ack" {
+                ledger.input(&input)?;
+            }
             let result = if input["type"] == "exec.ack" {
                 run.channel.acknowledge(seq, now).map(|_| ())
             } else if input["type"] == "exec.resize" {

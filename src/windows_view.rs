@@ -81,9 +81,15 @@ fn user() -> io::Result<String> {
     }
 }
 
+/// Restrict a newly created Worker state directory before writing any records.
+pub fn protect_state_directory(path: &Path) -> io::Result<()> {
+    let owner = user()?;
+    let sddl = wide(format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{owner})"))?;
+    set_security(path, &sddl, false)
+}
+
 fn protect(path: &Path, owner: &str, container: &str, write: bool) -> io::Result<()> {
     let file = path.is_file();
-    let path = wide(path)?;
     let access = if write && file {
         "FRFW"
     } else if write {
@@ -95,7 +101,12 @@ fn protect(path: &Path, owner: &str, container: &str, write: bool) -> io::Result
     let sddl = wide(format!(
         "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{owner})(A;OICI;{access};;;{container}){label}"
     ))?;
-    // SAFETY: path belongs to the newly created staging tree and no child exists yet.
+    set_security(path, &sddl, write)
+}
+
+fn set_security(path: &Path, sddl: &[u16], write: bool) -> io::Result<()> {
+    let path = wide(path)?;
+    // SAFETY: caller owns the newly created directory and no child exists yet.
     unsafe {
         let mut sd = null_mut();
         check(ConvertStringSecurityDescriptorToSecurityDescriptorW(

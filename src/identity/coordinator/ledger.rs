@@ -1,0 +1,483 @@
+//! One store per installation/pairing and node. The coordinator's OS lock
+//! serializes initialization. A missing established DB is never recreated.
+use super::*;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+
+const SCHEMA: &str = "
+CREATE TABLE identity(owner TEXT PRIMARY KEY, instance TEXT NOT NULL) STRICT;
+CREATE TABLE turns(
+ owner TEXT NOT NULL, turn TEXT NOT NULL, digest TEXT NOT NULL,
+ session TEXT NOT NULL, input_digest TEXT NOT NULL DEFAULT '',
+ generation INTEGER NOT NULL, supervisor TEXT NOT NULL,
+ seq INTEGER NOT NULL DEFAULT 0, cancelled INTEGER NOT NULL DEFAULT 0,
+ result BLOB, result_digest TEXT, reaped TEXT, acknowledged INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(owner,turn), FOREIGN KEY(owner) REFERENCES identity(owner)
+) STRICT;
+CREATE UNIQUE INDEX active_session ON turns(owner,session) WHERE result_digest IS NULL;
+CREATE TABLE events(
+ owner TEXT NOT NULL, turn TEXT NOT NULL, seq INTEGER NOT NULL, body BLOB NOT NULL,
+ PRIMARY KEY(owner,turn,seq), FOREIGN KEY(owner,turn) REFERENCES turns(owner,turn)
+) STRICT;
+PRAGMA user_version=1;";
+
+pub(super) struct Ledger {
+    owner: String,
+    instance: String,
+    file: CheckedPath,
+    anchor: CheckedPath,
+    connection: Mutex<Option<Connection>>,
+}
+pub(crate) struct Turn<'a> {
+    ledger: &'a Ledger,
+    key: String,
+    generation: u64,
+}
+
+fn hash(bytes: impl AsRef<[u8]>) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+fn db_err(_: rusqlite::Error) -> io::Error {
+    io::ErrorKind::InvalidData.into()
+}
+
+fn private_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(dir)?;
+        require(
+            meta.is_dir()
+                && meta.mode() & 0o777 == 0o700
+                && meta.uid() == rustix::process::geteuid().as_raw(),
+        )?;
+    }
+    #[cfg(windows)]
+    require(dir.is_dir())?;
+    Ok(())
+}
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    #[cfg(windows)]
+    private_dir(dir)?;
+    Ok(())
+}
+
+impl Ledger {
+    fn open(root: &Path, owner: String) -> io::Result<Self> {
+        let base = root
+            .parent()
+            .ok_or(io::ErrorKind::InvalidData)?
+            .join("ledger");
+        let dir = base.join(&owner);
+        let marker = format!("ledger-{owner}");
+        let prior = target(root, &marker)?;
+        let fresh = prior.id.is_none();
+        if fresh {
+            let base_guard = Directory::open(base.clone(), true)?;
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.recursive(false).create(&dir)?;
+            base_guard.verify()?;
+            #[cfg(windows)]
+            aaru_worker::windows_view::protect_state_directory(&dir)?;
+        }
+        let guard = Directory::open(dir.clone(), false)?;
+        private_dir(&dir)?;
+        let instance = if fresh {
+            Uuid::new_v4().to_string()
+        } else {
+            serde_json::from_str::<String>(&prior.read(64)?)?
+        };
+        require(Uuid::try_parse(&instance).is_ok())?;
+        if fresh {
+            guard.create(OsStr::new("turns.sqlite"))?.sync_all()?;
+        }
+        let file = target(&dir, "turns.sqlite")?;
+        require(file.id.is_some())?;
+        let journal = target(&dir, "turns.sqlite-journal")?;
+        for extra in ["turns.sqlite-wal", "turns.sqlite-shm"] {
+            require(target(&dir, extra)?.id.is_none())?;
+        }
+        journal.verify()?;
+        let mut db = Connection::open_with_flags(
+            dir.join("turns.sqlite"),
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(db_err)?;
+        db.busy_timeout(Duration::from_secs(2)).map_err(db_err)?;
+        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;").map_err(db_err)?;
+        let mode: String = db
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .map_err(db_err)?;
+        require(mode == "delete")?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Exclusive)
+            .map_err(db_err)?;
+        if fresh {
+            tx.execute_batch(SCHEMA).map_err(db_err)?;
+            tx.execute(
+                "INSERT INTO identity VALUES(?1,?2)",
+                params![owner, instance],
+            )
+            .map_err(db_err)?;
+        }
+        let version: u32 = tx
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(db_err)?;
+        require(version == 1)?;
+        let valid: bool = tx
+            .query_row(
+                "SELECT count(*)=1 AND min(owner)=?1 AND min(instance)=?2 FROM identity",
+                params![owner, instance],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        let integrity: String = tx
+            .query_row("PRAGMA quick_check", [], |r| r.get(0))
+            .map_err(db_err)?;
+        require(valid && integrity == "ok")?;
+        tx.commit().map_err(db_err)?;
+        file.verify()?;
+        guard.verify()?;
+        if fresh {
+            sync_dir(&dir)?;
+            sync_dir(&base)?;
+            #[cfg(unix)]
+            sync_dir(base.parent().unwrap())?;
+            store(root, &marker, &instance)?;
+            sync_dir(root)?;
+        }
+        Ok(Self {
+            owner,
+            instance,
+            file,
+            anchor: target(root, &marker)?,
+            connection: Mutex::new(Some(db)),
+        })
+    }
+    fn transaction<T>(
+        &self,
+        run: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
+    ) -> io::Result<T> {
+        let mut locked = self.connection.lock().map_err(|_| io::ErrorKind::Other)?;
+        let outcome = (|| {
+            self.file.verify()?;
+            self.anchor.verify()?;
+            let db = locked.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            let ok: bool = tx
+                .query_row(
+                    "SELECT instance=?2 FROM identity WHERE owner=?1",
+                    params![self.owner, self.instance],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            require(ok)?;
+            let value = run(&tx).map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+            self.file.verify()?;
+            self.anchor.verify()?;
+            Ok(value)
+        })();
+        if outcome.is_err() {
+            *locked = None;
+        }
+        outcome
+    }
+}
+
+impl Coordinator {
+    pub(crate) fn begin_turn(
+        &self,
+        records: &Path,
+        node: &str,
+        req: &Value,
+    ) -> io::Result<Turn<'_>> {
+        let origin = records
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let owner = hash(serde_json::to_vec(&(&self.domain, origin, node))?);
+        let ledger = self
+            .ledger
+            .get_or_init(|| Ledger::open(&self.root, owner.clone()))
+            .as_ref()
+            .map_err(|_| io::ErrorKind::InvalidData)?;
+        require(ledger.owner == owner)?;
+        let key = Uuid::try_parse(req["turnId"].as_str().ok_or(io::ErrorKind::InvalidData)?)
+            .map_err(|_| io::ErrorKind::InvalidInput)?
+            .to_string();
+        let session = Uuid::try_parse(
+            req["sessionId"]
+                .as_str()
+                .ok_or(io::ErrorKind::InvalidInput)?,
+        )
+        .map_err(|_| io::ErrorKind::InvalidInput)?
+        .to_string();
+        let mut stable = req.clone();
+        let fields = stable.as_object_mut().ok_or(io::ErrorKind::InvalidInput)?;
+        fields.remove("id");
+        fields.insert("sessionId".into(), Value::String(session.clone()));
+        fields.insert("turnId".into(), Value::String(key.clone()));
+        if let Some(list) = fields.get_mut("toolBindings").and_then(Value::as_array_mut) {
+            for binding in list {
+                if let Some(row) = binding.as_object_mut() {
+                    row.remove("binding");
+                }
+            }
+        }
+        let digest = hash(serde_json::to_vec(&stable)?);
+        let existing = ledger.transaction(|tx| {
+            let current: Option<String> = tx
+                .query_row(
+                    "SELECT digest FROM turns WHERE owner=? AND turn=?",
+                    params![owner, key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if current.is_none() {
+                let busy:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE owner=? AND session=? AND result_digest IS NULL)",params![owner,session],|r|r.get(0))?;
+                if busy{return Ok(Err(io::ErrorKind::WouldBlock));}
+                tx.execute(
+                    "INSERT INTO turns(owner,turn,digest,generation,supervisor,session) VALUES(?,?,?,?,?,?)",
+                    params![
+                        owner,
+                        key,
+                        digest,
+                        self.generation,
+                        Uuid::new_v4().to_string(), session
+                    ],
+                )?;
+            }
+            Ok(Ok(current))
+        })??;
+        if let Some(previous) = existing {
+            return Err(if previous == digest {
+                io::ErrorKind::AlreadyExists
+            } else {
+                io::ErrorKind::InvalidInput
+            }
+            .into());
+        }
+        Ok(Turn {
+            ledger,
+            key,
+            generation: self.generation,
+        })
+    }
+}
+impl Turn<'_> {
+    /// Duplex input arrives after exec.start. Keep the ordered digest, never the prompt.
+    pub(crate) fn input(&self, frame: &Value) -> io::Result<()> {
+        let payload = serde_json::to_vec(&(
+            &frame["type"],
+            &frame["seq"],
+            &frame["data"],
+            &frame["cols"],
+            &frame["rows"],
+        ))?;
+        self.ledger.transaction(|tx|{
+            let previous:String=tx.query_row("SELECT input_digest FROM turns WHERE owner=? AND turn=? AND generation=? AND result_digest IS NULL", params![self.ledger.owner,self.key,self.generation],|r|r.get(0))?;
+            let digest=hash([previous.as_bytes(),&payload].concat());
+            tx.execute("UPDATE turns SET input_digest=? WHERE owner=? AND turn=?",params![digest,self.ledger.owner,self.key])?;
+            Ok(())
+        })
+    }
+    pub(crate) fn cancel(&self) -> io::Result<()> {
+        self.ledger.transaction(|tx|{
+            tx.query_row("UPDATE turns SET cancelled=1 WHERE owner=? AND turn=? AND generation=? AND result_digest IS NULL RETURNING seq",params![self.ledger.owner,self.key,self.generation],|_|Ok(()))
+        })
+    }
+    pub(crate) fn event(&self, frame: &Value) -> io::Result<()> {
+        let body = serde_json::to_vec(frame)?;
+        self.ledger.transaction(|tx|{
+            let seq:i64=tx.query_row("UPDATE turns SET seq=seq+1 WHERE owner=? AND turn=? AND generation=? AND result_digest IS NULL RETURNING seq",params![self.ledger.owner,self.key,self.generation],|row|row.get(0))?;
+            tx.execute("INSERT INTO events VALUES(?,?,?,?)",params![self.ledger.owner,self.key,seq,body])?;
+            Ok(())
+        })
+    }
+    pub(crate) fn finish(&self, result: &Value, cancelled: bool) -> io::Result<()> {
+        let body = serde_json::to_vec(result)?;
+        let digest = hash(&body);
+        self.ledger.transaction(|tx|{
+            tx.query_row("UPDATE turns SET result=?,result_digest=?,cancelled=max(cancelled,?),reaped=supervisor WHERE owner=? AND turn=? AND generation=? AND result_digest IS NULL RETURNING seq",params![body,digest,cancelled,self.ledger.owner,self.key,self.generation],|_|Ok(()))
+        })
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, Value) {
+        let base = tempfile::tempdir().unwrap();
+        let root = canonical(base.path()).unwrap();
+        let coord = root.join("node-coordinator");
+        let records = root.join("example.sessions");
+        let req = json!({"id":Uuid::new_v4().to_string(),"turnId":Uuid::new_v4().to_string(),"sessionId":Uuid::new_v4().to_string(),"turn":{"command":"private-command-marker"}});
+        (base, coord, records, req)
+    }
+    #[test]
+    fn restart_rejects_new_wire_id_and_changed_request() {
+        let (_tmp, root, records, mut req) = fixture();
+        let first = Coordinator::open(root.clone()).unwrap();
+        let t = first.begin_turn(&records, "node", &req).unwrap();
+        t.event(&json!({"type":"exec.started"})).unwrap();
+        t.event(&json!({"type":"exec.output","seq":1})).unwrap();
+        t.finish(&json!({"type":"exec.done","exitCode":0}), false)
+            .unwrap();
+        let file = root
+            .parent()
+            .unwrap()
+            .join("ledger")
+            .join(&t.ledger.owner)
+            .join("turns.sqlite");
+        drop(first);
+        assert!(
+            !String::from_utf8_lossy(&std::fs::read(&file).unwrap())
+                .contains("private-command-marker")
+        );
+        req["id"] = json!(Uuid::new_v4().to_string());
+        let next = Coordinator::open(root).unwrap();
+        assert_eq!(
+            next.begin_turn(&records, "node", &req)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        req["turn"]["command"] = json!("another");
+        assert_eq!(
+            next.begin_turn(&records, "node", &req)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let db = Connection::open(file).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT seq,generation,reaped=supervisor,(SELECT count(*) FROM events) FROM turns",
+                [],
+                |r| Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, u64>(1)?,
+                    r.get::<_, bool>(2)?,
+                    r.get::<_, i64>(3)?
+                ))
+            )
+            .unwrap(),
+            (2, 1, true, 2)
+        );
+    }
+    #[test]
+    fn missing_or_newer_store_never_reinitialized() {
+        for missing in [true, false] {
+            let (_tmp, root, records, mut req) = fixture();
+            let first = Coordinator::open(root.clone()).unwrap();
+            let t = first.begin_turn(&records, "node", &req).unwrap();
+            let file = root
+                .parent()
+                .unwrap()
+                .join("ledger")
+                .join(&t.ledger.owner)
+                .join("turns.sqlite");
+            drop(first);
+            if missing {
+                std::fs::remove_file(&file).unwrap()
+            } else {
+                Connection::open(&file)
+                    .unwrap()
+                    .execute_batch("PRAGMA user_version=99")
+                    .unwrap();
+            }
+            req["turnId"] = json!(Uuid::new_v4().to_string());
+            let next = Coordinator::open(root).unwrap();
+            assert!(next.begin_turn(&records, "node", &req).is_err());
+            assert_eq!(file.exists(), !missing);
+        }
+    }
+    #[test]
+    fn pending_quarantines_only_one_session_across_restart() {
+        let (_tmp, root, records, mut req) = fixture();
+        let c = Coordinator::open(root.clone()).unwrap();
+        let t = c.begin_turn(&records, "node", &req).unwrap();
+        t.input(&json!({"type":"exec.input","seq":1,"data":"private-input-marker"}))
+            .unwrap();
+        t.cancel().unwrap();
+        let file = root
+            .parent()
+            .unwrap()
+            .join("ledger")
+            .join(&t.ledger.owner)
+            .join("turns.sqlite");
+        drop(c);
+        let db = Connection::open(&file).unwrap();
+        let row = db
+            .query_row(
+                "SELECT cancelled,length(input_digest) FROM turns",
+                [],
+                |r| Ok((r.get::<_, bool>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (true, 64));
+        drop(db);
+        assert!(
+            !String::from_utf8_lossy(&std::fs::read(file).unwrap())
+                .contains("private-input-marker")
+        );
+        let c = Coordinator::open(root).unwrap();
+        req["turnId"] = json!(Uuid::new_v4().to_string());
+        assert_eq!(
+            c.begin_turn(&records, "node", &req).err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        req["sessionId"] = json!(Uuid::new_v4().to_string());
+        assert!(c.begin_turn(&records, "node", &req).is_ok());
+    }
+    #[test]
+    fn failed_event_write_freezes_admission_and_never_returns_success() {
+        let (_tmp, root, records, mut req) = fixture();
+        let c = Coordinator::open(root).unwrap();
+        let t = c.begin_turn(&records, "node", &req).unwrap();
+        t.ledger
+            .connection
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .execute_batch("PRAGMA query_only=ON")
+            .unwrap();
+        assert!(t.event(&json!({"type":"exec.started"})).is_err());
+        assert!(t.finish(&json!({"type":"exec.done"}), false).is_err());
+        req["turnId"] = json!(Uuid::new_v4().to_string());
+        req["sessionId"] = json!(Uuid::new_v4().to_string());
+        assert!(c.begin_turn(&records, "node", &req).is_err());
+    }
+    #[test]
+    fn parallel_reservations_start_only_once() {
+        let (_tmp, root, records, req) = fixture();
+        let c = Coordinator::open(root).unwrap();
+        std::thread::scope(|s| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| s.spawn(|| c.begin_turn(&records, "node", &req).is_ok()))
+                .collect();
+            assert_eq!(
+                threads
+                    .into_iter()
+                    .map(|h| h.join().unwrap())
+                    .filter(|v| *v)
+                    .count(),
+                1
+            );
+        });
+    }
+}
