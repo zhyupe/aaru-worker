@@ -114,7 +114,8 @@ impl View {
     /// parent must be a private Worker staging directory outside all task roots.
     pub fn create(parent: &Path, writable: bool) -> io::Result<Self> {
         let key = Uuid::new_v4().simple().to_string();
-        let name = wide(format!("Aaru.Worker.{key}"))?;
+        let profile = format!("Aaru.Worker.{key}");
+        let name = wide(&profile)?;
         let mut raw = null_mut();
         // SAFETY: unique temporary profile with no capabilities.
         let hr = unsafe {
@@ -147,6 +148,9 @@ impl View {
                 dir == "temp" || dir == "output" && writable,
             )?;
         }
+        // AppContainer redirects GetTempPath into the per-package tree under
+        // LOCALAPPDATA. Provision it inside this turn's scratch area only.
+        fs::create_dir_all(root.join("temp/Packages").join(profile).join("AC/Temp"))?;
         Ok(Self { root, sid })
     }
     pub fn directory(&self) -> &Path {

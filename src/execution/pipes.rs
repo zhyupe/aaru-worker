@@ -150,6 +150,14 @@ fn execute(
     if req["turn"]["adapterKind"] == "codex" {
         let index = args.len() - 2;
         args[index] = ".".into();
+    } else if req["turn"]["adapterKind"] == "omp" {
+        // No host session path crosses into a private view.
+        let logs = if cfg!(windows) {
+            "../temp/logs/omp-sessions"
+        } else {
+            "/tmp/logs/omp-sessions"
+        };
+        args.extend(["--session-dir".to_owned(), logs.to_owned()]);
     }
     cfg.coordinator()?.workspace(
         id,
