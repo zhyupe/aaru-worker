@@ -31,6 +31,18 @@ fn exclusions(v: &Json) -> bool {
     array(v, 0, 129, absolute)
 }
 
+pub(super) fn local_discovery(v: &Json) -> bool {
+    let Some([Some(context)]) = super::json::loose(v, ["localDiscovery"]) else {
+        return false;
+    };
+    let Some([Some(kind), Some(command), Some(paths)]) =
+        super::json::unique(context, ["adapterKind", "command", "runnerExclusions"])
+    else {
+        return false;
+    };
+    text(kind).as_deref() == Some("codex") && absolute(command) && array(paths, 1, 129, absolute)
+}
+
 fn adapter(v: &Json) -> bool {
     matches!(text(v).as_deref(), Some("codex" | "claude" | "omp"))
 }

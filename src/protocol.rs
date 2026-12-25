@@ -191,12 +191,37 @@ pub fn respond(
             executor.withdraw_tools();
             let mut inventory = inventory();
             let probe = parse()?;
-            let selected = executor.discovery_offered && probe["discoveryProtocol"] == 1;
+            let local = if let Some(context) = probe.get("localDiscovery") {
+                if executor.discovery_offered
+                    || config.is_none_or(|cfg| cfg.node_id != "stdio")
+                    || probe["discoveryProtocol"] != 1
+                    || probe["executionVersions"] != serde_json::json!([2])
+                    || raw.len() > MAX_CONTROL
+                    || !requests::local_discovery(value)
+                {
+                    return Err(INVALID_MESSAGE);
+                }
+                Some(context.clone())
+            } else {
+                None
+            };
+            let selected =
+                (executor.discovery_offered || local.is_some()) && probe["discoveryProtocol"] == 1;
             executor.managed = config.is_some() && probe["managementTurnProtocol"] == 1;
             inventory.management = executor.managed.then_some(1);
             if let Some(cfg) = config {
                 for kind in ["codex", "claude", "omp", "antigravity"] {
                     if kind == "antigravity" && !selected {
+                        continue;
+                    }
+                    if let Some(context) = &local {
+                        if kind == "codex"
+                            && cfg.runner(context, &context["runnerExclusions"]).is_some()
+                        {
+                            inventory
+                                .capabilities
+                                .insert(kind.into(), "discovered".into());
+                        }
                         continue;
                     }
                     if cfg
@@ -241,6 +266,7 @@ pub fn respond(
                 executor.check_isolation(
                     serde_json::to_value(&reply).map_err(|_| PARSE_ERROR)?,
                     probe["readViewVersions"] == serde_json::json!([1]),
+                    local,
                 )?;
                 return Ok(None);
             }
@@ -337,7 +363,9 @@ pub fn respond(
                                 && negotiation.tool_limit().is_some()
                                 && request["turn"]["adapterKind"] == "codex"
                                 && request["plan"]["kind"] != "triage"
-                                && config.is_some_and(|c| c.policy.pinned_runners.is_some()))
+                                && config.is_some_and(|c| {
+                                    c.policy.pinned_runners.is_some() || c.node_id == "stdio"
+                                }))
                         {
                             Ok(t)
                         } else {

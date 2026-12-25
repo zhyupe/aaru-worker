@@ -181,7 +181,12 @@ impl Executor {
     }
 
     #[cfg(any(windows, target_os = "linux"))]
-    pub fn check_isolation(&mut self, mut response: Value, views: bool) -> Result<(), u16> {
+    pub fn check_isolation(
+        &mut self,
+        mut response: Value,
+        views: bool,
+        local: Option<Value>,
+    ) -> Result<(), u16> {
         self.execution_v2 = false;
         let config = self.config.clone().ok_or(4008u16)?;
         let tx = self.tx.clone();
@@ -194,7 +199,7 @@ impl Executor {
                 if views {proof["readViewVersion"]=json!(1);}
                 proof["resourceCoordinator"]=json!("node-v1");
                 proof["coordinationDomain"]=json!(coordinator.domain());
-                tools=config.check_codex_tools(&mut response["inventory"]);
+                tools=config.check_codex_tools(&mut response["inventory"],local);
             }
             response["executionVersion"]=json!(2);
             response["executionCapabilities"]=proof;

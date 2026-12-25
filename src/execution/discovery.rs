@@ -118,15 +118,21 @@ impl Config {
     // Only probe a pinned, authorized CLI on an opted-in isolated connection.
     // A PATH lookup alone must never run code on a node heartbeat.
     #[cfg(any(windows, target_os = "linux"))]
-    pub(super) fn check_codex_tools(&self, inventory: &mut Value) -> Option<RunnerProof> {
-        if inventory["capabilities"]["codex"] != "pinned"
+    pub(super) fn check_codex_tools(
+        &self,
+        inventory: &mut Value,
+        local: Option<Value>,
+    ) -> Option<RunnerProof> {
+        if (inventory["capabilities"]["codex"] != "pinned"
+            && !(self.node_id == "stdio" && local.is_some()))
             || inventory["discovery"]["codex"]["sessionTools"]["managedMcpStdio"] != "unknown"
             || !self.current()
         {
             return None;
         }
-        let turn = serde_json::json!({"adapterKind":"codex"});
-        let path = self.runner(&turn, &Value::Null)?;
+        let turn = local.unwrap_or_else(|| json!({"adapterKind":"codex"}));
+        let exclusions = &turn["runnerExclusions"];
+        let path = self.runner(&turn, exclusions)?;
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -135,7 +141,7 @@ impl Config {
         };
         let result = rt.block_on(crate::isolation::tool::codex_catalog(Path::new(&path)));
         rt.shutdown_background();
-        if self.current() && self.runner(&turn, &Value::Null).as_ref() == Some(&path) {
+        if self.current() && self.runner(&turn, exclusions).as_ref() == Some(&path) {
             let row = &mut inventory["discovery"]["codex"];
             match result {
                 Ok(digest) => {
