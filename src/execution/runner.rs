@@ -3,7 +3,7 @@ use crate::identity::{absolute_node_path, canonical, contains};
 use std::path::Path;
 
 impl Config {
-    pub fn directory(&self, plan: &Value) -> Option<PathBuf> {
+    pub(super) fn authorize_scope(&self, plan: &Value) -> Option<()> {
         let scope = &plan["scope"];
         let policy = &self.policy;
         let task = scope["taskId"].as_str()?;
@@ -16,6 +16,15 @@ impl Config {
         {
             return None;
         }
+        Some(())
+    }
+
+    pub fn directory(&self, plan: &Value) -> Option<PathBuf> {
+        self.authorize_scope(plan)?;
+        let policy = &self.policy;
+        let scope = &plan["scope"];
+        let task = scope["taskId"].as_str()?;
+        let project = scope["projectId"].as_str()?;
         let dir = plan["workspaceDir"].as_str()?;
         let path = Path::new(dir);
         let suffix = if plan["kind"] == "triage" {

@@ -517,12 +517,16 @@ pub fn respond(
                 };
                 let code = match status {
                     crate::execution::RESUME_DENIED => "WORKER_RESUME_DENIED",
+                    crate::execution::RUNNER_DENIED => "RUNNER_NOT_AUTHORIZED",
                     409 => "WORKER_TURN_ALREADY_RESERVED",
                     429 => "WORKER_ADMISSION_BUSY",
                     403 => "WORKER_SCOPE_FORBIDDEN",
                     _ => "WORKER_START_FAILED",
                 };
-                let status = if status == crate::execution::RESUME_DENIED {
+                let status = if matches!(
+                    status,
+                    crate::execution::RESUME_DENIED | crate::execution::RUNNER_DENIED
+                ) {
                     403
                 } else {
                     status
@@ -539,6 +543,12 @@ pub fn respond(
                         status: 429,
                         code: "WORKER_ADMISSION_BUSY",
                         message: "Worker busy",
+                    },
+                    Err(crate::execution::RUNNER_DENIED) => Reply::TaskError {
+                        id,
+                        status: 403,
+                        code: "RUNNER_NOT_AUTHORIZED",
+                        message: "Worker runner denied",
                     },
                     Err(crate::execution::RESUME_DENIED) => Reply::TaskError {
                         id,

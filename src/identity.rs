@@ -440,6 +440,18 @@ impl Transaction {
     }
 }
 
+// Reject an existing unsafe destination before reserving a write. Missing
+// parents are created only under the coordinator, which rechecks the chain.
+pub(crate) fn check_attachment_path(path: &Path) -> io::Result<()> {
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let dir = match Directory::open(parent.to_owned(), false) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    };
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    CheckedPath::inspect(dir, name.to_owned(), false).map(|_| ())
+}
+
 pub(crate) fn attachment(path: &Path, data: Option<&[u8]>) -> io::Result<Vec<u8>> {
     const LIMIT: u64 = 10 * 1024 * 1024;
     let dir = Directory::open(

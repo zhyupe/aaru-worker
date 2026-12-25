@@ -24,28 +24,38 @@ impl Config {
             return None;
         }
         let plan = &req["plan"];
-        let dir = self.directory(plan)?;
+        self.authorize_scope(plan)?;
         let file = req["file"].as_str()?;
         let id = &req["id"];
+        let path_denied = || {
+            Some(
+                json!({"type":"task.error","id":id,"status":403,"code":"NODE_PATH_FORBIDDEN","message":"Attachment destination rejected"}),
+            )
+        };
+        let Some(dir) = self.directory(plan) else {
+            return path_denied();
+        };
         let read = req["type"] == "handoff.read";
         let upload = req["type"] == "task.upload";
         if upload {
-            if !valid(file) || file.strip_prefix("scratch/uploads/")?.contains('/') {
-                return None;
+            if !valid(file)
+                || !file
+                    .strip_prefix("scratch/uploads/")
+                    .is_some_and(|name| !name.contains('/'))
+            {
+                return path_denied();
             }
         } else {
             if !read {
                 self.runner(req, &req["runnerExclusions"])?;
             }
             let files = req["files"].as_array()?;
-            if !files.contains(&req["file"]) {
-                return None;
-            }
+            let declared = files.contains(&req["file"]);
             let mut names = Vec::new();
-            for name in files {
+            for name in files.iter().chain((!declared).then_some(&req["file"])) {
                 let raw = name.as_str()?;
                 if !valid(raw) {
-                    return None;
+                    return path_denied();
                 }
                 let mut parts = raw.split('/');
                 match (parts.next()?, parts.next()?) {
@@ -53,28 +63,41 @@ impl Config {
                     ("repos", slug)
                         if read && plan["kind"] != "triage" && parts.next().is_some() =>
                     {
-                        let repo = plan["repos"]
+                        let Some(repo) = plan["repos"]
                             .as_array()?
                             .iter()
-                            .find(|r| r["repoSlug"] == slug && r["read"] != true)?;
+                            .find(|r| r["repoSlug"] == slug && r["read"] != true)
+                        else {
+                            return path_denied();
+                        };
                         let source = std::path::Path::new(repo["sourceDir"].as_str()?);
                         if !self
                             .policy
                             .allowed_roots
                             .iter()
                             .any(|root| identity::contains(root.as_ref(), source))
-                            || identity::canonical(source).ok()? != source
+                            || identity::canonical(source).as_deref().ok() != Some(source)
                         {
-                            return None;
+                            return path_denied();
                         }
                     }
-                    _ => return None,
+                    _ => return path_denied(),
                 }
-                names.push(format!("{}/", raw.to_uppercase()));
+                if !read {
+                    let nfc = icu_normalizer::ComposingNormalizer::new_nfc().normalize(raw);
+                    names.push(format!("{}/", nfc.to_uppercase()));
+                }
+            }
+            if !declared {
+                return Some(
+                    json!({"type":"task.error","id":id,"status":403,"code":"HANDOFF_FILE_UNDECLARED","message":"File not declared"}),
+                );
             }
             names.sort();
             if names.windows(2).any(|pair| pair[1].starts_with(&pair[0])) {
-                return None;
+                return Some(
+                    json!({"type":"task.error","id":id,"status":409,"code":"HANDOFF_FILE_CONFLICT","message":"Conflicting handoff destinations"}),
+                );
             }
         }
         let path = dir.join(file);
@@ -93,7 +116,12 @@ impl Config {
         } else {
             let bytes = STANDARD.decode(req["data"].as_str()?).ok()?;
             if upload && bytes.is_empty() {
-                return None;
+                return Some(
+                    json!({"type":"task.error","id":id,"status":400,"code":"INVALID_REQUEST","message":"Empty upload"}),
+                );
+            }
+            if identity::check_attachment_path(&path).is_err() {
+                return path_denied();
             }
             let key = uuid::Uuid::try_parse(id.as_str()?).ok()?;
             let scope = self.operation_scope(req).ok()?;

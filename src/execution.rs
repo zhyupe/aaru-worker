@@ -33,6 +33,7 @@ use std::{
 use tokio::sync::mpsc::{self, Receiver, Sender};
 
 pub(crate) const RESUME_DENIED: u16 = 1001;
+pub(crate) const RUNNER_DENIED: u16 = 1002;
 
 pub struct Config {
     pub policy: Policy,
@@ -302,7 +303,17 @@ impl Executor {
         if !config.current() {
             return Err(403);
         }
-        let (mut cmd, input, dir) = config.invocation(&request).ok_or(403u16)?;
+        let (mut cmd, input, dir) = config.invocation(&request).ok_or_else(|| {
+            if config.directory(&request["plan"]).is_some()
+                && config
+                    .runner(&request["turn"], &request["runnerExclusions"])
+                    .is_none()
+            {
+                RUNNER_DENIED
+            } else {
+                403
+            }
+        })?;
         let triage = request["plan"]["kind"] == "triage" && config.history.is_some();
         let history = if triage {
             let root = config.history.as_ref().ok_or(RESUME_DENIED)?;
