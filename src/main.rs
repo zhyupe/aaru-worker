@@ -53,6 +53,29 @@ fn run() -> Result<(), &'static str> {
     if args.len() == 1 && args[0] == "--internal-view-check" {
         return isolation::child().map_err(|_| "Worker view check failed");
     }
+    #[cfg(any(windows, target_os = "linux"))]
+    if args
+        .first()
+        .is_some_and(|s| s == "--internal-mcp-relay" || s == "--self-test-tool-pipe")
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| "runtime unavailable")?;
+        let result = if args.len() == 1 && args[0] == "--self-test-tool-pipe" {
+            runtime.block_on(isolation::tool::probe())
+        } else if args.len() == 2 && args[0] == "--internal-mcp-relay" {
+            let id = args[1]
+                .to_str()
+                .and_then(|s| uuid::Uuid::try_parse(s).ok())
+                .ok_or("invalid binding")?;
+            runtime.block_on(isolation::tool::relay(id))
+        } else {
+            return Err("invalid endpoint");
+        };
+        runtime.shutdown_background();
+        return result.map_err(|_| "Worker tool pipe unavailable");
+    }
     if args.len() == 1 && args[0] == "--stdio" {
         return stdio::run();
     }

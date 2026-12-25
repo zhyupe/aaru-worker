@@ -1,3 +1,4 @@
+pub mod tool;
 use aaru_worker::duplex::{Duplex, Event, Stream};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};

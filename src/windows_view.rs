@@ -153,6 +153,42 @@ impl View {
         fs::create_dir_all(root.join("temp/Packages").join(profile).join("AC/Temp"))?;
         Ok(Self { root, sid })
     }
+    pub fn tool_listener(
+        &self,
+        id: Uuid,
+    ) -> io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        // Only the fresh AppContainer and its owner can open this local pipe.
+        // The connected process is separately checked against the owning job.
+        let owner = user()?;
+        // SAFETY: this profile's SID lives at least as long as the view.
+        let container = unsafe { sid_text(self.sid.0) }?;
+        let sddl = wide(format!(
+            "D:P(A;;GA;;;{owner})(A;;GRGW;;;{container})S:(ML;;NW;;;LW)"
+        ))?;
+        // SAFETY: the descriptor is retained for CreateNamedPipeW and freed once.
+        unsafe {
+            let mut desc = null_mut();
+            check(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut desc,
+                null_mut(),
+            ))?;
+            let mut attrs = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: desc,
+                bInheritHandle: 0,
+            };
+            let pipe = ServerOptions::new()
+                .first_pipe_instance(true)
+                .reject_remote_clients(true)
+                .max_instances(1)
+                .create_with_security_attributes_raw(tool_name(id), (&raw mut attrs).cast());
+            LocalFree(desc);
+            pipe
+        }
+    }
     pub fn directory(&self) -> &Path {
         &self.root
     }
@@ -343,7 +379,41 @@ impl View {
         }
     }
 }
+pub fn tool_name(id: Uuid) -> String {
+    format!(r"\\.\pipe\aaru-{}", id.simple())
+}
 impl Process {
+    pub fn check_tool_client(
+        &self,
+        pipe: &tokio::net::windows::named_pipe::NamedPipeServer,
+    ) -> io::Result<()> {
+        // SAFETY: pipe and job stay alive throughout. OpenProcess returns an
+        // owned handle on success, even if the client exits during the check.
+        unsafe {
+            let mut pid = 0;
+            check(
+                windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId(
+                    pipe.as_raw_handle(),
+                    &mut pid,
+                ),
+            )?;
+            let raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if raw.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let client = OwnedHandle::from_raw_handle(raw);
+            let mut member = 0;
+            check(IsProcessInJob(
+                client.as_raw_handle(),
+                self.job.as_raw_handle(),
+                &mut member,
+            ))?;
+            if member == 0 {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        Ok(())
+    }
     pub fn pipes(&mut self) -> io::Result<(io::PipeWriter, io::PipeReader, io::PipeReader)> {
         self.pipes.take().ok_or(io::ErrorKind::BrokenPipe.into())
     }

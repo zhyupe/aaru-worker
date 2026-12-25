@@ -237,6 +237,16 @@ impl Process {
             std::thread::sleep(Duration::from_millis(15));
         }
     }
+    /// SO_PEERCRED gives the connecting process in the Worker's PID namespace.
+    pub fn check_tool_client(&self, pid: i32) -> io::Result<()> {
+        require(pid > 0 && !self.finished)?;
+        let groups = fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
+        let group = groups
+            .lines()
+            .find_map(|s| s.strip_prefix("0::"))
+            .ok_or(io::ErrorKind::InvalidData)?;
+        require(Path::new(group).file_name() == Some(self.unit.as_ref()))
+    }
     fn drained(&self) -> io::Result<bool> {
         let (_, text) = self.control(&["show", "--property=LoadState,ActiveState,ControlGroup"])?;
         let gone = text.lines().any(|line| line == "LoadState=not-found");
