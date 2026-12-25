@@ -1,5 +1,5 @@
-//! Only a successful transport write advances a round. This connect-only Worker
-//! supports no extensions, so even a completed round has no dispatchable grant.
+//! Only a successful transport write advances a round. Select the isolated
+//! process capabilities as a pair, after a successful per-connection probe.
 use super::json::{Json, array, text, unique};
 use super::{INVALID_MESSAGE, MAX_FRAME, Reply, requests};
 use crate::IO_LIMIT;
@@ -12,6 +12,7 @@ type Id = [u8; 36];
 
 struct Round {
     id: Id,
+    selected: Vec<&'static str>,
     max_bytes: usize,
 }
 
@@ -32,7 +33,7 @@ pub(super) struct Pong<'a> {
     id: Cow<'a, str>,
     phase: &'static str,
     version: u8,
-    capabilities: [&'static str; 0],
+    capabilities: Vec<&'static str>,
     max_bytes: usize,
 }
 
@@ -42,17 +43,27 @@ fn positive(value: &Json) -> Option<u64> {
     (n.fract() == 0.0 && (1.0..=9_007_199_254_740_991.0).contains(&n)).then_some(n as u64)
 }
 
-fn offer(versions: &Json, capabilities: &Json) -> Option<bool> {
+fn offer(versions: &Json, capabilities: &Json, ready: bool) -> Option<(bool, Vec<&'static str>)> {
+    const PAIR: [&str; 2] = ["process.duplex.v1", "workspace.isolation.v1"];
+    let mut selected = Vec::new();
     let mut numbers = HashSet::new();
     let mut names = HashSet::new();
     if !array(versions, 1, 16, |v| {
         positive(v).is_some_and(|n| numbers.insert(n))
     }) || !array(capabilities, 0, 64, |v| {
-        text(v).is_some_and(|s| (1..=128).contains(&s.len()) && s.is_ascii() && names.insert(s))
+        text(v).is_some_and(|s| {
+            if let Some(&name) = PAIR.iter().find(|name| **name == s.as_ref()) {
+                selected.push(name);
+            }
+            (1..=128).contains(&s.len()) && s.is_ascii() && names.insert(s)
+        })
     }) {
         return None;
     }
-    Some(numbers.contains(&1))
+    if !ready || selected.len() != PAIR.len() {
+        selected.clear();
+    }
+    Some((numbers.contains(&1), selected))
 }
 
 impl Negotiation {
@@ -86,7 +97,12 @@ impl Negotiation {
         Ok(())
     }
 
-    pub(super) fn ping<'a>(&mut self, data: Option<&'a Json>, now: Instant) -> Option<Reply<'a>> {
+    pub(super) fn ping<'a>(
+        &mut self,
+        data: Option<&'a Json>,
+        now: Instant,
+        ready: bool,
+    ) -> Option<Reply<'a>> {
         let Some(data) = data else {
             return self
                 .step
@@ -119,46 +135,52 @@ impl Negotiation {
         let limit = usize::try_from(positive(limit)?)
             .ok()
             .filter(|n| *n <= MAX_FRAME)?;
-        let (phase, max_bytes, next) = match (text(phase)?.as_ref(), versions, version) {
-            ("offer", Some(versions), None) => {
-                let supported = offer(versions, caps)?;
-                if !self.rounds.insert(key) {
-                    return None;
+        let (phase, max_bytes, next, capabilities) =
+            match (text(phase)?.as_ref(), versions, version) {
+                ("offer", Some(versions), None) => {
+                    let (supported, selected) = offer(versions, caps, ready)?;
+                    if !self.rounds.insert(key) {
+                        return None;
+                    }
+                    // A fresh offer supersedes any previous round, even on fallback.
+                    if !supported {
+                        self.step = Some((now, Step::Sending(None)));
+                        return Some(Reply::Pong { negotiation: None });
+                    }
+                    // The validated offer is at most our advertised MAX_FRAME.
+                    let round = Round {
+                        id: key,
+                        selected: selected.clone(),
+                        max_bytes: limit,
+                    };
+                    ("answer", MAX_FRAME, Some(round), selected)
                 }
-                // A fresh offer supersedes any previous round, even on fallback.
-                if !supported {
-                    self.step = Some((now, Step::Sending(None)));
-                    return Some(Reply::Pong { negotiation: None });
+                ("confirm", None, Some(version)) => {
+                    let (_, Step::AwaitingConfirm(round)) = self.step.as_ref()? else {
+                        return None;
+                    };
+                    let mut remaining = round.selected.iter();
+                    if key != round.id
+                        || positive(version)? != 1
+                        || limit != round.max_bytes
+                        || (!ready && !round.selected.is_empty())
+                        || !array(caps, round.selected.len(), round.selected.len(), |v| {
+                            text(v).as_deref() == remaining.next().copied()
+                        })
+                    {
+                        return None;
+                    }
+                    ("confirm", limit, None, round.selected.clone())
                 }
-                // The validated offer is at most our advertised MAX_FRAME.
-                let round = Round {
-                    id: key,
-                    max_bytes: limit,
-                };
-                ("answer", MAX_FRAME, Some(round))
-            }
-            ("confirm", None, Some(version)) => {
-                let (_, Step::AwaitingConfirm(round)) = self.step.as_ref()? else {
-                    return None;
-                };
-                if key != round.id
-                    || positive(version)? != 1
-                    || limit != round.max_bytes
-                    || !array(caps, 0, 0, |_| false)
-                {
-                    return None;
-                }
-                ("confirm", limit, None)
-            }
-            _ => return None,
-        };
+                _ => return None,
+            };
         self.step = Some((now, Step::Sending(next)));
         Some(Reply::Pong {
             negotiation: Some(Pong {
                 id,
                 phase,
                 version: 1,
-                capabilities: [],
+                capabilities,
                 max_bytes,
             }),
         })

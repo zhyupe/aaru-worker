@@ -36,6 +36,35 @@ fn pending() -> Session {
 }
 
 #[test]
+fn isolated_process_selection_requires_both_names_and_a_live_proof() {
+    use crate::protocol::json::Json;
+    let now = Instant::now();
+    let mut request = offer(ID);
+    let pair = json!(["workspace.isolation.v1", "process.duplex.v1"]);
+    request["negotiation"]["capabilities"] =
+        json!(["workspace.isolation.v1", "unknown", "process.duplex.v1"]);
+    let raw = to_vec(&request["negotiation"]).unwrap();
+    let value: &Json = serde_json::from_slice(&raw).unwrap();
+    for ready in [false, true] {
+        let mut n = Negotiation::default();
+        let answer = serde_json::to_value(n.ping(Some(value), now, ready).unwrap()).unwrap();
+        assert_eq!(
+            answer["negotiation"]["capabilities"],
+            if ready { pair.clone() } else { json!([]) }
+        );
+        n.sent(now).unwrap();
+        let mut expected = confirm(ID);
+        expected["negotiation"]["capabilities"] = pair.clone();
+        let echo = to_vec(&expected["negotiation"]).unwrap();
+        assert_eq!(
+            n.ping(Some(serde_json::from_slice(&echo).unwrap()), now, true)
+                .is_some(),
+            ready
+        );
+    }
+}
+
+#[test]
 fn empty_intersection_still_confirms_the_minimum_and_never_authorizes() {
     let mut session = pending();
     assert_eq!(

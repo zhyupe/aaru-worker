@@ -158,7 +158,17 @@ pub fn respond(
             {
                 return Err(INVALID_MESSAGE);
             }
-            return encode(negotiation.ping(data, now).ok_or(INVALID_MESSAGE)?);
+            return encode(
+                negotiation
+                    .ping(
+                        data,
+                        now,
+                        executor.execution_v2
+                            && executor.read_pipes
+                            && current.as_deref().is_some_and(|cfg| cfg.current()),
+                    )
+                    .ok_or(INVALID_MESSAGE)?,
+            );
         }
         // A task's extra fields belong to its strict template, after ID validation.
         "probe" | "probe.adapter" | "task.stat" | "session.cancel" if data.is_some() => {
