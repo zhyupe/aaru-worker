@@ -210,7 +210,12 @@ impl Config {
             return None;
         }
         let kind = turn["adapterKind"].as_str()?;
-        let name = executable(kind)?;
+        let name =
+            if kind == "qoder" && self.node_id == "stdio" && self.policy.pinned_runners.is_none() {
+                format!("qodercli{}", env::consts::EXE_SUFFIX)
+            } else {
+                executable(kind)?
+            };
         let command = turn.get("command").and_then(Value::as_str);
         let blocked = self.exclusions(exclusions)?;
         let resolve = |p: &Path| trusted(p, &name, &blocked);

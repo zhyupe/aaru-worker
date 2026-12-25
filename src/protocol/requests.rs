@@ -125,6 +125,25 @@ fn plan(v: &Json) -> bool {
     valid_kind && scope(task) && absolute(dir) && array(repos, 0, 128, repo)
 }
 
+fn qoder_pipe(v: &Json) -> bool {
+    let Some([Some(kind), Some(mode), command, model]) =
+        strict(v, ["adapterKind", "writeMode", "command", "model"])
+    else {
+        return false;
+    };
+    text(kind).as_deref() == Some("qoder")
+        && text(mode).as_deref() == Some("readonly")
+        && command.is_none_or(bounded::<4096>)
+        && model.is_none_or(|m| {
+            text(m).is_some_and(|v| {
+                (1..=128).contains(&v.len())
+                    && v.as_bytes()[0].is_ascii_alphanumeric()
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            })
+        })
+}
+
 fn acp_pipe(v: &Json) -> bool {
     let Some([Some(kind), Some(mode), command]) =
         strict(v, ["adapterKind", "writeMode", "command"])
@@ -250,7 +269,7 @@ pub(super) fn exec_start(v: &Json) -> bool {
         })
         && inputs.is_none_or(|a| array(a, 0, 128, view_input))
         && match text(mode).as_deref() {
-            Some("pipe") => turn(settings) || acp_pipe(settings),
+            Some("pipe") => turn(settings) || acp_pipe(settings) || qoder_pipe(settings),
             Some("pty") => {
                 let Some([Some(template), Some(write), Some(cols), Some(rows)]) =
                     strict(settings, ["templateId", "writeMode", "cols", "rows"])

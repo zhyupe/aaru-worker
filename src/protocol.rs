@@ -281,6 +281,7 @@ pub fn respond(
                     (
                         probe["acpPipeVersions"] == serde_json::json!([1]),
                         probe["turnRecoveryVersions"] == serde_json::json!([1]),
+                        probe["localQoderVersions"] == serde_json::json!([1]),
                     ),
                     local,
                 )?;
@@ -414,6 +415,10 @@ pub fn respond(
             } else {
                 #[cfg(any(windows, target_os = "linux"))]
                 if executor.read_pipes
+                    && (request["turn"]["adapterKind"] != "qoder"
+                        || (executor.qoder_pipe
+                            && config.is_some_and(|c| c.node_id == "stdio")
+                            && request["plan"]["kind"] != "triage"))
                     && (request["turn"]["adapterKind"] != "antigravity"
                         || (executor.acp_pipe && request["plan"]["kind"] != "triage"))
                     && (request["mode"] != "pty" || executor.pty)

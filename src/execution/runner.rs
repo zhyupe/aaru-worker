@@ -64,7 +64,14 @@ impl Config {
             && req["mode"] == "pipe"
             && req["type"] == "exec.start"
             && plan["kind"] != "triage";
+        let qoder = turn["adapterKind"] == "qoder"
+            && self.node_id == "stdio"
+            && req["type"] == "exec.start"
+            && req["mode"] == "pipe"
+            && plan["kind"] != "triage"
+            && turn["writeMode"] == "readonly";
         if !acp
+            && !qoder
             && !matches!(
                 turn["adapterKind"].as_str(),
                 Some("omp" | "codex" | "claude")
@@ -96,6 +103,29 @@ impl Config {
             .stderr(Stdio::piped())
             .env_remove("AARU_HOME")
             .env_remove("AARU_WORKER_POLICY");
+        if qoder {
+            cmd.args([
+                "-p",
+                "-o",
+                "stream-json",
+                "-w",
+                ".",
+                "--include-partial-messages",
+                "--tools",
+                "Read,Glob,Grep",
+                "--allowed-tools",
+                "Read,Glob,Grep",
+                "--permission-mode",
+                "dont_ask",
+                "--strict-mcp-config",
+                "--settings",
+                r#"{"disableAllHooks":true}"#,
+            ]);
+            if let Some(model) = turn["model"].as_str() {
+                cmd.args(["--model", model]);
+            }
+            return Some((cmd, String::new(), dir));
+        }
         if acp {
             cmd.args([
                 "acp",
