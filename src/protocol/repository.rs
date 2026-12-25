@@ -354,6 +354,31 @@ fn pair(v: &Json) -> bool {
     serde_json::from_str::<[&Json; 2]>(v.get()).is_ok_and(|[slug, head]| repo(slug) && sha(head))
 }
 
+pub(crate) fn full_ref(name: &str) -> bool {
+    name.starts_with("refs/")
+        && name.encode_utf16().count() <= 1024
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.ends_with('.')
+        && !name
+            .chars()
+            .any(|c| c.is_control() || " ~^:?*[\\".contains(c))
+        && name
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
+}
+
+fn selection(v: &Json) -> bool {
+    let Some([Some(width), Some(refs)]) = strict(v, ["width", "refs"]) else {
+        return false;
+    };
+    let mut seen = std::collections::HashSet::new();
+    matches!(width.get(), "40" | "64")
+        && array(refs, 1, 4096, |r| {
+            text(r).is_some_and(|s| full_ref(&s) && seen.insert(s))
+        })
+}
+
 pub(super) fn git(v: &Json) -> bool {
     let Some([Some(op), Some(slug), Some(branch)]) = loose(v, ["op", "repo", "branch"]) else {
         return false;
@@ -362,6 +387,26 @@ pub(super) fn git(v: &Json) -> bool {
         return false;
     }
     match text(op).as_deref() {
+        Some("advertisement") => {
+            let Some([_, _, _, Some(scope), Some(endpoint), base, refs]) = strict(
+                v,
+                [
+                    "op",
+                    "repo",
+                    "branch",
+                    "scopeDigest",
+                    "endpointId",
+                    "additionalBase",
+                    "selection",
+                ],
+            ) else {
+                return false;
+            };
+            digest(scope)
+                && digest(endpoint)
+                && base.is_none_or(reference)
+                && refs.is_none_or(selection)
+        }
         Some("candidate") => {
             let Some(
                 [

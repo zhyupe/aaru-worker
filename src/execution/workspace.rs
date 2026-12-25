@@ -426,7 +426,19 @@ fn execute_resource(
     stop: &AtomicBool,
 ) -> io::Result<Value> {
     let plan = &input["plan"];
-    let _pins = cfg.pin_work(work, plan)?;
+    let mut pins = cfg.pin_work(work, plan)?;
+    if input["type"] == "task.git"
+        && input["command"]["op"] == "advertisement"
+        && input["command"].get("additionalBase").is_some()
+    {
+        let slug = input["command"]["repo"]
+            .as_str()
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        pins.push(
+            cfg.coordinator()?
+                .pin(&work.join("additional").join(slug), false)?,
+        );
+    }
     let id = &input["id"];
     require(!stop.load(Ordering::Acquire) && cfg.current())?;
     if input["type"] == "task.prepare" {
@@ -458,7 +470,10 @@ impl Executor {
         let work = cfg.directory(plan).ok_or(403u16)?;
         let repos = plan["repos"].as_array().ok_or(403u16)?;
         if plan["kind"] == "triage"
-            || repos.is_empty()
+            || (repos.is_empty()
+                && !(input["type"] == "task.git"
+                    && input["command"]["op"] == "advertisement"
+                    && input["command"].get("additionalBase").is_some()))
             || (input["type"] == "task.prepare" && repos.len() != 1)
         {
             return Err(403);

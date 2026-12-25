@@ -256,6 +256,31 @@ fn additional_binding_is_not_permission_to_dispatch() {
 }
 
 #[test]
+fn advertisement_only_accepts_distinct_full_refs_and_digests() {
+    let mut req = json!({"type":"task.git","id":ID,"plan":plan(),"command":{
+        "op":"advertisement","repo":"one","branch":"task","scopeDigest":"a".repeat(64),"endpointId":"b".repeat(64),
+        "selection":{"width":40,"refs":["refs/heads/main","refs/tags/tag-1"]}
+    }});
+    task_error(&req, 403);
+    for invalid in [
+        "refs/heads/main",
+        "HEAD",
+        "refs/heads/.hidden",
+        "refs/tags/x.lock",
+        "refs/tags/..",
+        "refs/heads/*",
+        "refs/tags/x\\y",
+    ] {
+        req["command"]["selection"]["refs"][1] = json!(invalid);
+        task_error(&req, 400);
+    }
+    req["command"].as_object_mut().unwrap().remove("selection");
+    task_error(&req, 403);
+    req["command"]["url"] = json!("https://example.invalid/repo.git");
+    task_error(&req, 400);
+}
+
+#[test]
 fn discovery_requires_offer_and_selection_and_confers_no_grant() {
     let mut session = Session::new();
     for (advertised, version, expected) in [

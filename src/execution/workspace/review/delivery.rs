@@ -44,6 +44,13 @@ pub(super) fn read(
 }
 
 fn observe(url: &str, target: &str) -> io::Result<Value> {
+    parse(
+        &advertise(url, Some("--symref"), &["HEAD", target])?,
+        target,
+    )
+}
+
+pub(super) fn advertise(url: &str, mode: Option<&str>, refs: &[&str]) -> io::Result<String> {
     // Keep repository-specific transport settings out of the network invocation.
     // The one-use alias pins this exact URL against shorter insteadOf rewrites.
     let dir = tempfile::tempdir()?;
@@ -51,24 +58,31 @@ fn observe(url: &str, target: &str) -> io::Result<Value> {
     let name = format!("aaru-delivery-{}", uuid::Uuid::new_v4());
     let config = format!("remote.{name}.url={name}:");
     let pin = format!("url.{url}.insteadOf={name}:");
-    let raw = git(
-        &cwd,
-        &[
-            "-c",
-            "http.followRedirects=false",
-            "-c",
-            &config,
-            "-c",
-            &pin,
-            "ls-remote",
-            "--symref",
-            "--",
-            &name,
-            "HEAD",
-            target,
-        ],
-    )?;
-    parse(&raw, target)
+    let mut args = vec![
+        "-c",
+        "http.followRedirects=false",
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "protocol.https.allow=always",
+        "-c",
+        "protocol.ssh.allow=always",
+        "-c",
+        &config,
+        "-c",
+        &pin,
+    ];
+    #[cfg(test)]
+    if Path::new(url).is_absolute()
+        && Path::new(url).starts_with(&canonical(&std::env::temp_dir())?)
+    {
+        args.extend(["-c", "protocol.file.allow=always"]);
+    }
+    args.push("ls-remote");
+    args.extend(mode);
+    args.extend(["--", &name]);
+    args.extend_from_slice(refs);
+    git(&cwd, &args)
 }
 
 fn parse(raw: &str, target: &str) -> io::Result<Value> {
@@ -142,6 +156,12 @@ fn observes_bare_without_tracking_or_fetch() {
     assert_eq!(
         observe(url, target).unwrap(),
         json!({"op":"read","sha":sha,"defaultRef":"refs/heads/main"})
+    );
+    let snapshot = advertise(url, Some("--refs"), &[]).unwrap();
+    assert!(
+        snapshot
+            .lines()
+            .any(|line| line == format!("{sha}\t{target}"))
     );
     assert_eq!(git(&dir, &["show-ref"]).unwrap(), before);
     assert!(!dir.join("FETCH_HEAD").exists());
