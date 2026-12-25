@@ -2,7 +2,7 @@
 use aaru_worker::windows_view::View;
 use std::{
     fs,
-    io::{Read, Write},
+    io::Read,
     path::Path,
     time::{Duration, Instant},
 };
@@ -109,20 +109,42 @@ fn private_windows_view() {
                 "--nocapture".into(),
             ])
             .unwrap();
-        let (mut input, mut output, mut error) = child.pipes().unwrap();
-        let _ = writeln!(input, "continue");
-        drop(input);
+        use aaru_worker::duplex::{Duplex, Event};
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let (input, output, error) = child.pipes().unwrap();
+        let mut channel = Duplex::connect(input, output, error).unwrap();
+        let mut collected = Vec::new();
+        let mut acks = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(8);
+        let mut sent = false;
+        loop {
+            assert!(Instant::now() < deadline);
+            match channel.next_event(Instant::now()).unwrap() {
+                Some(Event::Ack(n)) => acks.push(n),
+                Some(Event::Output { seq, data, .. }) => {
+                    collected.extend(STANDARD.decode(data).unwrap());
+                    channel.acknowledge(seq, Instant::now()).unwrap();
+                    if !sent {
+                        channel
+                            .push(0, Some(&STANDARD.encode("continue\n")), Instant::now())
+                            .unwrap();
+                        channel.push(1, None, Instant::now()).unwrap();
+                        sent = true;
+                    }
+                }
+                Some(Event::Drained) => break,
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        let printed = String::from_utf8_lossy(&collected);
+        assert_eq!(acks, [0, 1]);
         let status = loop {
             if let Some(n) = child.poll().unwrap() {
                 break n;
             }
             assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(5));
         };
-        let mut printed = String::new();
-        output.read_to_string(&mut printed).unwrap();
-        error.read_to_string(&mut printed).unwrap();
         assert_eq!(status, 0, "{printed}");
         assert!(
             printed.contains(if writable {
