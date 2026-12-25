@@ -54,7 +54,7 @@ pub(super) fn adapter_probe(v: &Json) -> bool {
     ) else {
         return false;
     };
-    (adapter(kind) || text(kind).as_deref() == Some("antigravity"))
+    (adapter(kind) || matches!(text(kind).as_deref(), Some("antigravity" | "qoder")))
         && command.is_none_or(bounded::<4096>)
         && paths.is_none_or(exclusions)
         && quota.is_none_or(|q| literal_true(q) && text(kind).as_deref() == Some("omp"))

@@ -4,6 +4,50 @@ use std::{env, path::Path};
 
 #[cfg(any(windows, target_os = "linux"))]
 impl Executor {
+    pub(crate) fn qoder_version(
+        &mut self,
+        id: &str,
+        req: Value,
+        binary: String,
+    ) -> Result<(), u16> {
+        let config = self.config.clone().ok_or(4008u16)?;
+        if self.jobs.len() >= 8 || self.jobs.contains_key(id) {
+            return Err(4008);
+        }
+        let tx = self.tx.clone();
+        let key = id.to_owned();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let thread = thread::Builder::new()
+            .spawn(move || {
+                let current = || {
+                    !stop.load(Ordering::Acquire)
+                        && config.current()
+                        && config.runner(&req, &req["runnerExclusions"]).as_ref() == Some(&binary)
+                };
+                let mut reply = json!({"type":"probe.adapter.result","id":key,"available":false});
+                if current()
+                    && let Ok(version) = crate::isolation::version(
+                        &config.records,
+                        Path::new(&binary),
+                        std::time::Instant::now() + Duration::from_secs(5),
+                    )
+                    && current()
+                    && diagnostic(version.as_bytes(), false)
+                        .as_deref()
+                        .is_ok_and(|s| s == version)
+                {
+                    reply["available"] = json!(true);
+                    reply["version"] = json!(version);
+                    reply["resolvedPath"] = json!(binary);
+                }
+                let _ = tx.blocking_send(Event(reply.to_string().into_bytes(), Some(key)));
+            })
+            .map_err(|_| 4008u16)?;
+        self.jobs.insert(id.to_owned(), Job { cancel, thread });
+        Ok(())
+    }
+
     pub(crate) fn legacy_versions(&mut self, mut response: Value) -> Result<(), u16> {
         let config = self.config.clone().ok_or(4008u16)?;
         let tx = self.tx.clone();

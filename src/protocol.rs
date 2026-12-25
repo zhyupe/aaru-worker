@@ -496,7 +496,14 @@ pub fn respond(
                 return Err(PARSE_ERROR);
             }
             let req = parse()?;
-            let path = config.and_then(|c| c.runner(&req, &req["runnerExclusions"]));
+            let qoder = req["adapterKind"] == "qoder";
+            let path = config
+                .filter(|c| !qoder || (executor.qoder_pipe && c.node_id == "stdio"))
+                .and_then(|c| c.runner(&req, &req["runnerExclusions"]));
+            if qoder && let Some(binary) = path.clone() {
+                executor.qoder_version(id, req, binary)?;
+                return Ok(None);
+            }
             if req["ompQuota"] == true
                 && let Some(binary) = path.clone()
                 && executor.quota(id, binary)
