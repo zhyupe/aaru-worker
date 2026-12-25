@@ -30,9 +30,8 @@ fn sha(v: &Json) -> bool {
 }
 
 fn digest(v: &Json) -> bool {
-    text(v).is_some_and(|s| {
-        s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    })
+    text(v)
+        .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
 fn nullable_sha(v: &Json) -> bool {
@@ -208,7 +207,8 @@ fn authorization(v: &Json) -> bool {
 }
 
 pub(super) fn command(v: &Json) -> bool {
-    let Some([Some(input), binding, auth]) = strict(v, ["action", "binding", "authorization"]) else {
+    let Some([Some(input), binding, auth]) = strict(v, ["action", "binding", "authorization"])
+    else {
         return false;
     };
     repository_request(input)
@@ -348,7 +348,18 @@ pub(super) fn git(v: &Json) -> bool {
     }
     match text(op).as_deref() {
         Some("candidate") => {
-            let Some([_, _, _, Some(head), Some(target), Some(endpoints), base, checkout]) = strict(
+            let Some(
+                [
+                    _,
+                    _,
+                    _,
+                    Some(head),
+                    Some(target),
+                    Some(endpoints),
+                    base,
+                    checkout,
+                ],
+            ) = strict(
                 v,
                 [
                     "op",
@@ -360,7 +371,8 @@ pub(super) fn git(v: &Json) -> bool {
                     "additionalBase",
                     "standalone",
                 ],
-            ) else {
+            )
+            else {
                 return false;
             };
             sha(head)
@@ -390,9 +402,10 @@ pub(super) fn git(v: &Json) -> bool {
             strict(v, ["op", "repo", "branch", "item"]).is_some_and(|f| f[3].is_some_and(item))
         }
         Some("check") => {
-            let Some([_, _, _, Some(input), Some(candidates), Some(force)]) =
-                strict(v, ["op", "repo", "branch", "item", "candidates", "forcePush"])
-            else {
+            let Some([_, _, _, Some(input), Some(candidates), Some(force)]) = strict(
+                v,
+                ["op", "repo", "branch", "item", "candidates", "forcePush"],
+            ) else {
                 return false;
             };
             item(input) && array(candidates, 0, usize::MAX, pair) && boolean(force)

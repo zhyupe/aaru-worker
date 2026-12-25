@@ -30,6 +30,11 @@ struct Inventory {
     os: &'static str,
     arch: &'static str,
     capabilities: Capabilities,
+    #[serde(
+        rename = "managementTurnProtocol",
+        skip_serializing_if = "Option::is_none"
+    )]
+    management: Option<u8>,
 }
 
 fn inventory() -> Inventory {
@@ -51,6 +56,7 @@ fn inventory() -> Inventory {
             other => other,
         },
         capabilities: Capabilities::new(),
+        management: None,
     }
 }
 
@@ -87,7 +93,7 @@ enum Reply<'a> {
     },
 }
 
-fn encode(reply: Reply<'_>) -> Result<Option<Vec<u8>>, u16> {
+fn encode(reply: impl serde::Serialize) -> Result<Option<Vec<u8>>, u16> {
     let bytes = serde_json::to_vec(&reply).map_err(|_| PARSE_ERROR)?;
     if bytes.len() > MAX_CONTROL {
         return Err(INVALID_MESSAGE);
@@ -127,6 +133,8 @@ pub fn respond(
         }
         "probe" => {
             let mut inventory = inventory();
+            executor.managed = config.is_some() && parse()?["managementTurnProtocol"] == 1;
+            inventory.management = executor.managed.then_some(1);
             if let Some(cfg) = config {
                 for kind in ["codex", "claude", "omp"] {
                     if cfg
@@ -188,7 +196,11 @@ pub fn respond(
                 id,
                 available: path.is_some(),
                 detail: if path.is_some() {
-                    if config.is_some_and(|c| c.policy.pinned_runners.is_some()) {"pinned"} else {"discovered"}
+                    if config.is_some_and(|c| c.policy.pinned_runners.is_some()) {
+                        "pinned"
+                    } else {
+                        "discovered"
+                    }
                 } else {
                     "Worker 所有者尚未启用执行"
                 },
@@ -202,6 +214,21 @@ pub fn respond(
                 code: "MANAGED_GIT_RETIRED",
                 message: "受管 Git 写入已停用，请先核实已有结果，不要重试",
             },
+            Refusal::Forbidden if kind == "session.run.v1" && executor.managed => {
+                let req = parse()?;
+                let binding = req["executionBinding"].clone();
+                let Err(status) = executor.start(id, req) else {
+                    return Ok(None);
+                };
+                let code = match status {
+                    429 => "WORKER_ADMISSION_BUSY",
+                    403 => "WORKER_SCOPE_FORBIDDEN",
+                    _ => "WORKER_START_FAILED",
+                };
+                return encode(
+                    serde_json::json!({"type":"session.error.v1","id":id,"status":status,"code":code,"message":"Worker admission failed","notDispatched":true,"executionBinding":binding}),
+                );
+            }
             Refusal::Forbidden if kind == "session.run" && config.is_some() => {
                 match executor.start(id, parse()?) {
                     Ok(()) => return Ok(None),

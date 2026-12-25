@@ -158,7 +158,25 @@ fn additional_repo(v: &Json) -> bool {
     repository::repository_slug(slug) && uuid_field(binding)
 }
 
-fn run(v: &Json) -> bool {
+fn binding(v: &Json, session: &Json) -> bool {
+    let Some([Some(version), Some(op), Some(turn), Some(sid), Some(seq)]) = strict(
+        v,
+        ["version", "operationId", "turnId", "sessionId", "queueSeq"],
+    ) else {
+        return false;
+    };
+    version.get() == "1"
+        && uuid_field(op)
+        && uuid_field(turn)
+        && text(sid) == text(session)
+        && (seq.get() == "null"
+            || seq
+                .get()
+                .parse::<u64>()
+                .is_ok_and(|v| (1..=9007199254740991).contains(&v)))
+}
+
+fn run(v: &Json, managed: bool) -> bool {
     let Some(
         [
             Some(workspace),
@@ -167,6 +185,7 @@ fn run(v: &Json) -> bool {
             Some(settings),
             Some(prompt),
             additional,
+            envelope,
         ],
     ) = request(
         v,
@@ -177,12 +196,13 @@ fn run(v: &Json) -> bool {
             "turn",
             "prompt",
             "additional",
+            "executionBinding",
         ],
     )
     else {
         return false;
     };
-    plan(workspace)
+    plan(workspace) && match envelope {Some(b)=>managed && binding(b,session),None=>!managed}
         && uuid_field(session)
         && paths.is_none_or(exclusions)
         && turn(settings)
@@ -323,7 +343,7 @@ pub(super) fn task(kind: &str, v: &Json) -> Option<Refusal> {
         return Some(Refusal::Retired);
     }
     let valid = match kind {
-        "session.run" => run(v),
+        "session.run" | "session.run.v1" => run(v, kind == "session.run.v1"),
         "handoff.read" => handoff(v, false),
         "handoff.write" => handoff(v, true),
         "task.upload" => match request(v, ["plan", "file", "data"]) {

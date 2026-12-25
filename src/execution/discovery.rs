@@ -108,7 +108,9 @@ fn trusted(path: &Path, name: &str, blocked: &[PathBuf]) -> Option<String> {
         }
     }
     #[cfg(windows)]
-    if !crate::identity::single_executable(path) {return None}
+    if !crate::identity::single_executable(path) {
+        return None;
+    }
     Some(value.to_owned())
 }
 

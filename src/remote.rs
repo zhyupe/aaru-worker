@@ -134,6 +134,9 @@ async fn handshake(url: &str, credential: &str) -> Result<Socket, Error> {
         .expect("validated credential");
     header.set_sensitive(true);
     request.headers_mut().insert(AUTHORIZATION, header);
+    request
+        .headers_mut()
+        .insert("aaru-management-turn-protocol", "1".parse().unwrap());
     let config = WebSocketConfig::default()
         .max_frame_size(Some(MAX_FRAME))
         .max_message_size(Some(MAX_FRAME))

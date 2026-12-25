@@ -132,10 +132,32 @@ fn reconnect_workspace_cancellation_and_isolation() {
     rpc["turn"] =
         json!({"adapterKind":"omp","writeMode":"readonly","vendorSessionId":uuid(),"speed":"fast"});
     rpc["prompt"] = json!("line\nnext");
-    for _ in 0..2 {
+    for round in 0..2 {
+        if round == 1 {
+            send(
+                &mut worker,
+                &json!({"type":"probe","managementTurnProtocol":1}),
+            );
+            assert_eq!(read(&mut worker)["inventory"]["managementTurnProtocol"], 1);
+            rpc["type"] = json!("session.run.v1");
+            rpc["executionBinding"] = json!({"version":1,"sessionId":rpc["sessionId"],"operationId":uuid(),"turnId":uuid(),"queueSeq":null});
+            let mut denied = rpc.clone();
+            denied["turn"]["command"] = json!("unexpected");
+            send(&mut worker, &denied);
+            let failure = read(&mut worker);
+            assert_eq!(failure["notDispatched"], true, "{failure}");
+        }
         rpc["id"] = json!(uuid());
         send(&mut worker, &rpc);
+        if round == 1 {
+            let dispatched = read(&mut worker);
+            assert_eq!(dispatched["type"], "session.dispatched.v1");
+            assert_eq!(dispatched["executionBinding"], rpc["executionBinding"]);
+        }
         let ready = read(&mut worker);
+        if round == 1 {
+            assert_eq!(ready["type"], "session.line.v1");
+        }
         assert!(ready["line"].as_str().unwrap().contains("ready"), "{ready}");
         let mut data = String::new();
         loop {
@@ -162,6 +184,10 @@ fn reconnect_workspace_cancellation_and_isolation() {
         let done = read(&mut worker);
         assert_eq!(done["result"]["exitCode"], 0, "{done}");
         assert_eq!(done["result"]["stderr"], "UNKNOWN");
+        if round == 1 {
+            assert_eq!(done["type"], "session.done.v1");
+            assert_eq!(done["executionBinding"], rpc["executionBinding"]);
+        }
         assert_eq!(pids(), 0);
     }
     assert_eq!(

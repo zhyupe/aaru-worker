@@ -44,7 +44,31 @@ struct Job {
 
 pub struct Event(Vec<u8>, Option<String>);
 
+#[derive(Clone)]
+struct Wire {
+    id: String,
+    binding: Option<Value>,
+    spawned: bool,
+}
+impl Wire {
+    fn event(&self, kind: &str, mut frame: Value, done: bool) -> Event {
+        frame["id"] = json!(self.id);
+        frame["type"] = json!(format!(
+            "session.{kind}{}",
+            if self.binding.is_some() { ".v1" } else { "" }
+        ));
+        if let Some(b) = &self.binding {
+            frame["executionBinding"] = b.clone();
+        }
+        Event(
+            frame.to_string().into_bytes(),
+            done.then(|| self.id.clone()),
+        )
+    }
+}
+
 pub struct Executor {
+    pub managed: bool,
     pub config: Option<Arc<Config>>,
     jobs: HashMap<String, Job>,
     tx: Sender<Event>,
@@ -56,6 +80,7 @@ impl Executor {
         let (tx, rx) = mpsc::channel(16);
         Self {
             config,
+            managed: false,
             jobs: HashMap::new(),
             tx,
             rx,
@@ -112,17 +137,22 @@ impl Executor {
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         let tx = self.tx.clone();
-        let key = id.to_owned();
+        let mut wire = Wire {
+            id: id.to_owned(),
+            binding: request.get("executionBinding").cloned(),
+            spawned: false,
+        };
         let handle = thread::Builder::new()
             .spawn(move || {
-                let result = run(&key, &tx, &stop, lease, cmd, input, omp);
+                let result = run(&mut wire, &tx, &stop, lease, cmd, input, omp);
                 drop(session_dir);
                 drop(workspace);
-                let result = result.unwrap_or_else(
-                    |_| json!({"exitCode":1,"signal":null,"stderr":"Worker execution failed"}),
-                );
-                let done = json!({"type":"session.done","id":key,"result":result});
-                let _ = tx.blocking_send(Event(done.to_string().into_bytes(), Some(key)));
+                let done=match result {
+ Ok(result)=>wire.event("done",json!({"result":result}),true),
+ Err(_) if wire.binding.is_some()=>wire.event("error",json!({"status":500,"code":"WORKER_EXECUTION_FAILED","message":"Worker execution failed","notDispatched":!wire.spawned}),true),
+ Err(_)=>wire.event("done",json!({"result":{"exitCode":1,"signal":null,"stderr":"Worker execution failed"}}),true)
+};
+let _ = tx.blocking_send(done);
             })
             .map_err(|_| 500u16)?;
         self.jobs.insert(
@@ -181,7 +211,7 @@ fn close_input(line: &str, v2: &mut bool) -> bool {
 }
 
 fn lines(
-    id: &str,
+    wire: &Wire,
     tx: Sender<Event>,
     stdout: impl Read,
     mut rpc: Option<std::sync::mpsc::Sender<()>>,
@@ -216,12 +246,12 @@ fn lines(
         loop {
             // At most 6 JSON bytes per input byte, even for control characters.
             let end = rest.floor_char_boundary(rest.len().min(128 * 1024));
-            let mut frame = json!({"type":"session.line","id":id,"line":&rest[..end]});
+            let mut frame = json!({"line":&rest[..end]});
             rest = &rest[end..];
             if !rest.is_empty() {
                 frame["more"] = json!(true);
             }
-            tx.blocking_send(Event(frame.to_string().into_bytes(), None))
+            tx.blocking_send(wire.event("line", frame, false))
                 .map_err(|_| io::ErrorKind::BrokenPipe)?;
             if rest.is_empty() {
                 break;
@@ -231,7 +261,7 @@ fn lines(
 }
 
 fn run(
-    id: &str,
+    wire: &mut Wire,
     tx: &Sender<Event>,
     cancel: &AtomicBool,
     mut lease: Lease,
@@ -242,19 +272,24 @@ fn run(
     let mut record = lease.record();
     let tree = Tree::prepare(&mut cmd, &record)?;
     let mut child = cmd.spawn()?;
+    wire.spawned = true;
     record.pid = child.id();
     let mut output = None;
     let mut errors = None;
     let mut writer = None;
     let monitor = (|| -> io::Result<()> {
         tree.start(&child, &mut lease, &record)?;
+        if wire.binding.is_some() {
+            tx.blocking_send(wire.event("dispatched", json!({}), false))
+                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        }
         if cancel.load(Ordering::Acquire) {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let stdout = child.stdout.take().unwrap();
         let mut stderr = child.stderr.take().unwrap();
         let mut stdin = child.stdin.take().unwrap();
-        let key = id.to_owned();
+        let key = wire.clone();
         let sender = tx.clone();
         let failed = Arc::new(AtomicBool::new(false));
         let flag = failed.clone();

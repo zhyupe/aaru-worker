@@ -225,7 +225,9 @@ impl Entry {
 
 #[cfg(windows)]
 pub(crate) fn single_executable(path: &Path) -> bool {
-    File::open(path).and_then(|file| Entry::opened(&file)?.checked(false)).is_ok()
+    File::open(path)
+        .and_then(|file| Entry::opened(&file)?.checked(false))
+        .is_ok()
 }
 
 fn inspect(directory: &Directory, name: &OsStr, private: bool) -> io::Result<Option<FileId>> {
