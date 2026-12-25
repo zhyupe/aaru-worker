@@ -2,7 +2,7 @@
 //! legacy template before passing any work to the local executor.
 mod json;
 mod negotiation;
-mod repository;
+pub(crate) mod repository;
 mod requests;
 
 #[cfg(test)]
@@ -445,7 +445,11 @@ pub fn respond(
             Refusal::Forbidden
                 if config.is_some()
                     && (kind == "task.prepare"
-                        || (kind == "task.git" && parse()?["command"]["op"] == "verify")) =>
+                        || (kind == "task.git"
+                            && matches!(
+                                parse()?["command"]["op"].as_str(),
+                                Some("verify" | "review")
+                            ))) =>
             {
                 let Err(status) = executor.resource(id, parse()?) else {
                     return Ok(None);

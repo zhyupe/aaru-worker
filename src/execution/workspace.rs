@@ -1,5 +1,6 @@
 use super::*;
 mod cleanup;
+mod review;
 #[cfg(any(windows, target_os = "linux"))]
 mod view;
 use crate::identity::{canonical, contains};
@@ -34,6 +35,7 @@ fn git(dir: &Path, args: &[&str]) -> io::Result<String> {
     }
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
         .stdin(Stdio::null())
         .args([
             "-c",
@@ -418,26 +420,9 @@ fn execute_resource(
             },
         );
     }
-    let req = &input["command"];
-    let repo = &plan["repos"][0];
-    require(
-        req["op"] == "verify"
-            && repo["read"] != true
-            && req["repo"] == repo["repoSlug"]
-            && req["branch"] == plan["branch"],
-    )?;
-    prepare(plan, work, false)?;
-    let dir = work.join("repos").join(repo["repoSlug"].as_str().unwrap());
-    let sha = commit(&dir, "HEAD")?;
-    require(
-        req["head"] == sha
-            && git(
-                &dir,
-                &["status", "--porcelain", "-uall", "--ignore-submodules=none"],
-            )?
-            .is_empty(),
-    )?;
-    Ok(json!({"type":"task.git_result","id":id,"result":{"op":"verify","sha":sha}}))
+    let result = review::check(plan, work, &input["command"], stop)?;
+    require(!stop.load(Ordering::Acquire) && cfg.current())?;
+    Ok(json!({"type":"task.git_result","id":id,"result":result}))
 }
 
 impl Executor {
@@ -448,19 +433,24 @@ impl Executor {
         let cfg = self.config.clone().ok_or(403u16)?;
         let plan = &input["plan"];
         let work = cfg.directory(plan).ok_or(403u16)?;
-        if plan["kind"] == "triage" || plan["repos"].as_array().unwrap().len() != 1 {
-            return Err(403);
-        }
-        let repo = &plan["repos"][0];
-        let source = Path::new(repo["sourceDir"].as_str().unwrap());
-        if !cfg
-            .policy
-            .allowed_roots
-            .iter()
-            .any(|r| contains(Path::new(r), source))
-            || canonical(source).ok().as_deref() != Some(source)
+        let repos = plan["repos"].as_array().ok_or(403u16)?;
+        if plan["kind"] == "triage"
+            || repos.is_empty()
+            || (input["type"] == "task.prepare" && repos.len() != 1)
         {
             return Err(403);
+        }
+        for repo in repos {
+            let source = Path::new(repo["sourceDir"].as_str().unwrap());
+            if !cfg
+                .policy
+                .allowed_roots
+                .iter()
+                .any(|r| contains(Path::new(r), source))
+                || canonical(source).ok().as_deref() != Some(source)
+            {
+                return Err(403);
+            }
         }
         let tx = self.tx.clone();
         let key = id.to_owned();
@@ -526,6 +516,57 @@ mod tests {
             "worktree"
         );
         std::fs::write(path.join("pending"), "local").unwrap();
+        {
+            let stop = AtomicBool::new(false);
+            let head = commit(&path, "HEAD").unwrap();
+            let verify = json!({"op":"verify","repo":"fixture","branch":"task/t","head":head});
+            let check = |req: &Value| review::check(&plan, &work, req, &stop);
+            assert_eq!(check(&verify).unwrap()["sha"], head);
+            let mut review = json!({"op":"review","repo":"fixture","branch":"task/t","capture":false,"items":[{"repo":"fixture","candidateSha":head,"remote":"origin","remotes":[],"dependsOnRepos":[]} ]});
+            let local = check(&review).unwrap();
+            assert_eq!(local["items"][0]["baseHead"], head);
+            assert!(local["items"][0].get("remoteBaseHead").is_none());
+            git(
+                &source,
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://example.invalid/group/repo",
+                ],
+            )
+            .unwrap();
+            git(&source, &["update-ref", "refs/remotes/origin/main", &head]).unwrap();
+            review["items"][0]["remotes"] =
+                json!([{"name":"origin","url":"https://example.invalid/group/repo/"}]);
+            assert_eq!(check(&review).unwrap()["items"][0]["remoteBaseHead"], head);
+            git(
+                &source,
+                &[
+                    "remote",
+                    "set-url",
+                    "--push",
+                    "origin",
+                    "https://example.invalid/different",
+                ],
+            )
+            .unwrap();
+            assert!(check(&review).is_err());
+            git(&source, &["remote", "remove", "origin"]).unwrap();
+            let marker = std::path::PathBuf::from(
+                git(&path, &["rev-parse", "--absolute-git-dir"])
+                    .unwrap()
+                    .trim_end(),
+            )
+            .join("MERGE_HEAD");
+            std::fs::write(&marker, &head).unwrap();
+            assert!(check(&verify).is_err());
+            std::fs::remove_file(marker).unwrap();
+            let mut drift = verify.clone();
+            drift["head"] = json!("0".repeat(40));
+            assert!(check(&drift).is_err());
+            assert_eq!(std::fs::read(path.join("pending")).unwrap(), b"local");
+        }
         prepare(&plan, &work, true).unwrap();
         assert_eq!(
             std::fs::read_to_string(path.join("pending")).unwrap(),

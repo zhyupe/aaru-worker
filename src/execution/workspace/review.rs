@@ -1,0 +1,207 @@
+//! Read-only checks of previously captured candidates. Do not refresh refs or
+//! change the index, worktree or publication policy while inspecting a commit.
+use super::*;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+fn canonical_url(raw: &str) -> io::Result<String> {
+    require(crate::protocol::repository::valid_url(raw))?;
+    let value = raw.strip_suffix('/').unwrap_or(raw);
+    let normalized = if let Some(s) = value.strip_prefix("git@") {
+        format!("ssh://git@{}", s.replacen(':', "/", 1))
+    } else {
+        value.to_owned()
+    };
+    let mut url = url::Url::parse(&normalized).map_err(|_| io::ErrorKind::InvalidData)?;
+    if url.scheme() == "ssh" && url.port() == Some(22) {
+        url.set_port(None).map_err(|_| io::ErrorKind::InvalidData)?;
+    }
+    let host = url
+        .host_str()
+        .ok_or(io::ErrorKind::InvalidData)?
+        .to_ascii_lowercase();
+    url.set_host(Some(&host))
+        .map_err(|_| io::ErrorKind::InvalidData)?;
+    Ok(url.into())
+}
+
+fn remote_digest(dir: &Path, item: &Value, remote: &str) -> io::Result<String> {
+    let mut registered = item["remotes"]
+        .as_array()
+        .ok_or(io::ErrorKind::InvalidData)?
+        .iter()
+        .filter(|r| r["name"] == remote);
+    let expected = registered.next();
+    require(registered.next().is_none() && (expected.is_some() || remote == "origin"))?;
+    let names = git(dir, &["remote"])?;
+    if remote == "origin" && expected.is_none() && !names.lines().any(|n| n == remote) {
+        return Ok(format!("{:x}", Sha256::digest([])));
+    }
+    let fetch = git(dir, &["remote", "get-url", "--all", "--", remote])?;
+    let push = git(dir, &["remote", "get-url", "--push", "--all", "--", remote])?;
+    let actual = fetch.lines().next().ok_or(io::ErrorKind::InvalidData)?;
+    require(
+        !actual.is_empty()
+            && fetch.lines().count() == 1
+            && fetch == push
+            && git(
+                dir,
+                &[
+                    "config",
+                    "--null",
+                    "--get-all",
+                    &format!("remote.{remote}.url"),
+                ],
+            )? == format!("{actual}\0"),
+    )?;
+    if let Some(expected) = expected {
+        require(
+            canonical_url(actual)?
+                == canonical_url(expected["url"].as_str().ok_or(io::ErrorKind::InvalidData)?)?,
+        )?;
+    }
+    Ok(format!("{:x}", Sha256::digest(actual.as_bytes())))
+}
+
+fn head(
+    work: &Path,
+    repo: &Value,
+    branch: &str,
+    expected: &Value,
+) -> io::Result<(PathBuf, String)> {
+    require(repo["read"] != true && repo["baseBranch"] != branch)?;
+    let dir = work.join("repos").join(
+        repo["repoSlug"]
+            .as_str()
+            .ok_or(io::ErrorKind::InvalidInput)?,
+    );
+    let source = Path::new(
+        repo["sourceDir"]
+            .as_str()
+            .ok_or(io::ErrorKind::InvalidInput)?,
+    );
+    let store = common(source)?;
+    let reference = format!("refs/heads/{branch}");
+    verify_checkout(source, &store, &dir, &reference)?;
+    let admin = canonical(Path::new(
+        git(&dir, &["rev-parse", "--absolute-git-dir"])?.trim_end(),
+    ))?;
+    require(contains(&store, &admin))?;
+    for marker in [
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+        "sequencer",
+        "MERGE_HEAD",
+    ] {
+        require(
+            matches!(fs::symlink_metadata(admin.join(marker)),Err(e) if e.kind()==io::ErrorKind::NotFound),
+        )?;
+    }
+    let sha = commit(&dir, "HEAD")?;
+    require(expected.as_str() == Some(sha.as_str()) && commit(&dir, &reference)? == sha)?;
+    Ok((dir, sha))
+}
+
+fn inspect(plan: &Value, work: &Path, request: &Value, stop: &AtomicBool) -> io::Result<Value> {
+    let branch = plan["branch"].as_str().ok_or(io::ErrorKind::InvalidInput)?;
+    require(request["branch"] == branch && !stop.load(Ordering::Acquire))?;
+    let mut repos = HashMap::new();
+    for repo in plan["repos"]
+        .as_array()
+        .ok_or(io::ErrorKind::InvalidInput)?
+    {
+        let slug = repo["repoSlug"]
+            .as_str()
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        require(repo["read"] != true && repos.insert(slug, repo).is_none())?;
+    }
+    let get = |key: &Value| {
+        repos
+            .get(key.as_str().unwrap_or(""))
+            .copied()
+            .ok_or(io::ErrorKind::InvalidInput)
+    };
+    if request["op"] == "verify" {
+        let (_, sha) = head(work, get(&request["repo"])?, branch, &request["head"])?;
+        return Ok(json!({"op":"verify","sha":sha}));
+    }
+    require(
+        request["op"] == "review"
+            && request["capture"] == false
+            && request["items"][0]["repo"] == request["repo"],
+    )?;
+    let mut items = vec![];
+    let mut seen = HashSet::new();
+    for item in request["items"]
+        .as_array()
+        .ok_or(io::ErrorKind::InvalidInput)?
+    {
+        require(!stop.load(Ordering::Acquire) && seen.insert(&item["repo"]))?;
+        let repo = get(&item["repo"])?;
+        let (dir, sha) = head(work, repo, branch, &item["candidateSha"])?;
+        let base = repo["baseBranch"]
+            .as_str()
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let remote = item["remote"].as_str().ok_or(io::ErrorKind::InvalidInput)?;
+        require(
+            !remote.is_empty()
+                && !remote.starts_with('-')
+                && remote
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+        )?;
+        let base_ref = format!("refs/heads/{base}");
+        let remote_ref = format!("refs/remotes/{remote}/{base}");
+        git(&dir, &["check-ref-format", &base_ref])?;
+        git(&dir, &["check-ref-format", &remote_ref])?;
+        let mut row = json!({"repo":item["repo"],"head":sha,"baseBranch":base,"baseHead":commit(&dir,&base_ref)?,
+            "dependsOnRepos":item["dependsOnRepos"],"remoteUrlDigest":remote_digest(&dir,item,remote)?});
+        if git(&dir, &["for-each-ref", "--format=%(refname)", &remote_ref])?
+            .lines()
+            .any(|r| r == remote_ref)
+        {
+            row["remoteBaseHead"] = json!(commit(&dir, &remote_ref)?);
+            row["remoteBaseRef"] = json!(remote_ref);
+        }
+        items.push(row);
+    }
+    Ok(json!({"op":"review","items":items}))
+}
+
+pub(super) fn check(
+    plan: &Value,
+    work: &Path,
+    request: &Value,
+    stop: &AtomicBool,
+) -> io::Result<Value> {
+    let mut result = inspect(plan, work, request, stop)?;
+    require(result == inspect(plan, work, request, stop)?)?;
+    if let Some(items) = result["items"].as_array_mut() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_millis();
+        for item in items {
+            item["capturedAt"] = json!(now);
+        }
+    }
+    Ok(result)
+}
+#[test]
+fn registered_url_canonicalization() {
+    assert_eq!(
+        canonical_url("git@Example.com:owner/repo").unwrap(),
+        canonical_url("ssh://git@example.com:22/owner/repo/").unwrap()
+    );
+    assert_eq!(
+        canonical_url("https://Example.com:443/owner/repo/").unwrap(),
+        "https://example.com/owner/repo"
+    );
+    assert!(canonical_url("https://example.com/owner/../repo").is_err());
+}

@@ -53,6 +53,9 @@ fn remote_name(s: &str) -> bool {
 // shared/repository-url.ts validates the *original* spelling, before URL
 // parsing can fold dot segments, escapes, or non-canonical IPv4 addresses.
 fn repository_url(v: &Json) -> bool {
+    text(v).is_some_and(|value| valid_url(&value))
+}
+pub(crate) fn valid_url(raw: &str) -> bool {
     static URL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"^(?:(?:https://|ssh://(?:git@)?)([a-zA-Z0-9.-]+)(?::([0-9]{1,5}))?/",
@@ -60,11 +63,10 @@ fn repository_url(v: &Json) -> bool {
         ))
         .unwrap()
     });
-    let Some(raw) = text(v) else { return false };
     if raw.len() > 1024 {
         return false;
     }
-    let Some(parts) = URL.captures(raw.strip_suffix('/').unwrap_or(&raw)) else {
+    let Some(parts) = URL.captures(raw.strip_suffix('/').unwrap_or(raw)) else {
         return false;
     };
     let host = parts.get(1).or_else(|| parts.get(3)).unwrap().as_str();
