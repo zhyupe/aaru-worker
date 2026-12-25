@@ -549,9 +549,11 @@ pub fn respond(
             let path = config
                 .filter(|c| !qoder || (executor.qoder_pipe && c.node_id == "stdio"))
                 .and_then(|c| c.runner(&req, &req["runnerExclusions"]));
+            #[cfg(any(windows, target_os = "linux"))]
             let local_version = executor.local_probe
                 && config.is_some_and(|c| c.node_id == "stdio")
                 && req["ompQuota"] != true;
+            #[cfg(any(windows, target_os = "linux"))]
             if (qoder || local_version)
                 && let Some(binary) = path.clone()
             {
