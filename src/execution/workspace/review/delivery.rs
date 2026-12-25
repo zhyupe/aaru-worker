@@ -1,0 +1,148 @@
+//! Observe a registered delivery ref without fetching into the task checkout.
+use super::*;
+
+pub(super) fn read(
+    work: &Path,
+    repo: &Value,
+    branch: &str,
+    command: &Value,
+    stop: &AtomicBool,
+) -> io::Result<Value> {
+    let item = &command["item"];
+    let target = format!("refs/heads/{branch}");
+    let remote = item["remoteName"]
+        .as_str()
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    require(
+        item["repoSlug"] == command["repo"]
+            && item["branch"] == branch
+            && item["targetRef"] == target
+            && remote
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && remote
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+    )?;
+    let validate = || {
+        require(!stop.load(Ordering::Acquire))?;
+        // A historical receipt remains queryable after the branch has moved.
+        let dir = checkout(work, repo, branch)?;
+        git(&dir, &["check-ref-format", &target])?;
+        let url = literal_remote(&dir, remote)?;
+        require(
+            crate::protocol::repository::valid_url(&url)
+                && item["remoteUrlDigest"] == format!("{:x}", Sha256::digest(url.as_bytes())),
+        )?;
+        Ok::<_, io::Error>(url)
+    };
+    let url = validate()?;
+    let observed = observe(&url, &target)?;
+    require(validate()? == url)?;
+    Ok(observed)
+}
+
+fn observe(url: &str, target: &str) -> io::Result<Value> {
+    // Keep repository-specific transport settings out of the network invocation.
+    // The one-use alias pins this exact URL against shorter insteadOf rewrites.
+    let dir = tempfile::tempdir()?;
+    let cwd = canonical(dir.path())?;
+    let name = format!("aaru-delivery-{}", uuid::Uuid::new_v4());
+    let config = format!("remote.{name}.url={name}:");
+    let pin = format!("url.{url}.insteadOf={name}:");
+    let raw = git(
+        &cwd,
+        &[
+            "-c",
+            "http.followRedirects=false",
+            "-c",
+            &config,
+            "-c",
+            &pin,
+            "ls-remote",
+            "--symref",
+            "--",
+            &name,
+            "HEAD",
+            target,
+        ],
+    )?;
+    parse(&raw, target)
+}
+
+fn parse(raw: &str, target: &str) -> io::Result<Value> {
+    let mut sha = None;
+    let mut default = None;
+    for line in raw.lines() {
+        let (value, key) = line.split_once('\t').ok_or(io::ErrorKind::InvalidData)?;
+        if key == target {
+            require(
+                matches!(value.len(), 40 | 64)
+                    && value.bytes().all(|b| b.is_ascii_hexdigit())
+                    && sha.replace(value).is_none(),
+            )?;
+        } else if key == "HEAD"
+            && let Some(reference) = value.strip_prefix("ref: ")
+        {
+            require(
+                reference.starts_with("refs/heads/")
+                    && reference.len() > 11
+                    && !reference.contains(char::is_whitespace)
+                    && default.replace(reference).is_none(),
+            )?;
+        }
+    }
+    Ok(json!({"op":"read","sha":sha,"defaultRef":default}))
+}
+
+#[test]
+fn exact_ref_only() {
+    let target = "refs/heads/task";
+    let sha = "a".repeat(40);
+    let deceptive = format!("ref: refs/heads/bad\trefs/heads/HEAD\n{sha}\trefs/heads/x/{target}\n");
+    assert_eq!(
+        parse(&deceptive, target).unwrap(),
+        json!({"op":"read","sha":null,"defaultRef":null})
+    );
+    assert!(parse(&format!("{sha}\t{target}\n{sha}\t{target}"), target).is_err());
+    assert!(parse(&format!("bad\t{target}"), target).is_err());
+}
+
+#[test]
+fn observes_bare_without_tracking_or_fetch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = canonical(tmp.path()).unwrap();
+    git(&dir, &["init", "--bare", "-b", "main"]).unwrap();
+    let tree = git(&dir, &["mktree"]).unwrap();
+    let commit = git(
+        &dir,
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit-tree",
+            tree.trim(),
+            "-m",
+            "test",
+        ],
+    )
+    .unwrap();
+    let sha = commit.trim();
+    git(&dir, &["update-ref", "refs/heads/main", sha]).unwrap();
+    let url = dir.to_str().unwrap();
+    let target = "refs/heads/task";
+    assert_eq!(
+        observe(url, target).unwrap(),
+        json!({"op":"read","sha":null,"defaultRef":"refs/heads/main"})
+    );
+    git(&dir, &["update-ref", target, sha]).unwrap();
+    let before = git(&dir, &["show-ref"]).unwrap();
+    assert_eq!(
+        observe(url, target).unwrap(),
+        json!({"op":"read","sha":sha,"defaultRef":"refs/heads/main"})
+    );
+    assert_eq!(git(&dir, &["show-ref"]).unwrap(), before);
+    assert!(!dir.join("FETCH_HEAD").exists());
+}

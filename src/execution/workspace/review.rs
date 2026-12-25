@@ -1,5 +1,6 @@
 //! Read-only checks of previously captured candidates. Do not refresh refs or
 //! change the index, worktree or publication policy while inspecting a commit.
+mod delivery;
 mod graph;
 use super::*;
 use sha2::{Digest, Sha256};
@@ -124,12 +125,7 @@ fn display_never_returns_userinfo_or_reinterprets_scp() {
     }
 }
 
-fn head(
-    work: &Path,
-    repo: &Value,
-    branch: &str,
-    expected: &Value,
-) -> io::Result<(PathBuf, String)> {
+fn checkout(work: &Path, repo: &Value, branch: &str) -> io::Result<PathBuf> {
     require(repo["read"] != true && repo["baseBranch"] != branch)?;
     let dir = work.join("repos").join(
         repo["repoSlug"]
@@ -160,6 +156,17 @@ fn head(
             matches!(fs::symlink_metadata(admin.join(marker)),Err(e) if e.kind()==io::ErrorKind::NotFound),
         )?;
     }
+    Ok(dir)
+}
+
+fn head(
+    work: &Path,
+    repo: &Value,
+    branch: &str,
+    expected: &Value,
+) -> io::Result<(PathBuf, String)> {
+    let dir = checkout(work, repo, branch)?;
+    let reference = format!("refs/heads/{branch}");
     let sha = commit(&dir, "HEAD")?;
     require(expected.as_str() == Some(sha.as_str()) && commit(&dir, &reference)? == sha)?;
     Ok((dir, sha))
@@ -196,6 +203,9 @@ fn inspect(plan: &Value, work: &Path, request: &Value, stop: &AtomicBool) -> io:
         return Ok(
             json!({"op":"endpoint","sha":sha,"remoteName":name,"endpoint":endpoint,"remoteUrlDigest":digest}),
         );
+    }
+    if request["op"] == "read" {
+        return delivery::read(work, get(&request["repo"])?, branch, request, stop);
     }
     if request["op"] == "verify" {
         let (_, sha) = head(work, get(&request["repo"])?, branch, &request["head"])?;
@@ -260,7 +270,9 @@ pub(super) fn check(
     stop: &AtomicBool,
 ) -> io::Result<Value> {
     let mut result = inspect(plan, work, request, stop)?;
-    require(result == inspect(plan, work, request, stop)?)?;
+    if request["op"] != "read" {
+        require(result == inspect(plan, work, request, stop)?)?;
+    }
     if let Some(items) = result.get_mut("items").and_then(Value::as_array_mut) {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)

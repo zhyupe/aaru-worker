@@ -484,7 +484,7 @@ pub fn respond(
                         || (kind == "task.git"
                             && matches!(
                                 parse()?["command"]["op"].as_str(),
-                                Some("verify" | "review")
+                                Some("verify" | "review" | "read")
                             ))) =>
             {
                 let Err(status) = executor.resource(id, parse()?) else {

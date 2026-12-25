@@ -569,6 +569,11 @@ mod tests {
             let endpoint = json!({"op":"endpoint","repo":"fixture","branch":"task/t","head":head,"remoteName":"origin"});
             let response = check(&endpoint).unwrap();
             assert!(response.get("items").is_none());
+            let mut read = json!({"op":"read","repo":"fixture","branch":"task/t","item":{"repoSlug":"fixture","branch":"task/t","remoteName":"origin","targetRef":"refs/heads/task/t","remoteUrlDigest":"0".repeat(64)}});
+            assert!(check(&read).is_err());
+            read["item"]["remoteUrlDigest"] = response["remoteUrlDigest"].clone();
+            read["item"]["targetRef"] = json!("refs/heads/main");
+            assert!(check(&read).is_err());
             assert_eq!(response["endpoint"], "https://example.invalid/group/repo");
             git(
                 &source,
