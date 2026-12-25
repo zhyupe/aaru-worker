@@ -1,5 +1,7 @@
 mod discovery;
 mod files;
+#[cfg(any(windows, target_os = "linux"))]
+mod pipes;
 mod quota;
 mod runner;
 #[cfg(unix)]
@@ -121,6 +123,11 @@ impl Wire {
 
 pub struct Executor {
     pub discovery_offered: bool,
+    pub execution_v2: bool,
+    pub read_pipes: bool,
+    #[cfg(any(windows, target_os = "linux"))]
+    pipes: HashMap<String, pipes::Route>,
+    pending_check: Option<JoinHandle<()>>,
     pub managed: bool,
     pub config: Option<Arc<Config>>,
     jobs: HashMap<String, Job>,
@@ -135,10 +142,50 @@ impl Executor {
             config,
             managed: false,
             discovery_offered: false,
+            execution_v2: false,
+            read_pipes: false,
+            #[cfg(any(windows, target_os = "linux"))]
+            pipes: HashMap::new(),
+            pending_check: None,
             jobs: HashMap::new(),
             tx,
             rx,
         }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub fn check_isolation(&mut self, mut response: Value) -> Result<(), u16> {
+        self.execution_v2 = false;
+        if self
+            .pending_check
+            .as_ref()
+            .is_some_and(|h| !h.is_finished())
+        {
+            return Ok(());
+        }
+        let config = self.config.clone().ok_or(4008u16)?;
+        let tx = self.tx.clone();
+        self.pending_check=Some(thread::Builder::new().spawn(move||{
+            let mut proof=crate::isolation::probe(&config.records).ok().filter(|_|config.current()).unwrap_or_else(||json!({
+                "pipe":false,"pty":false,"processTree":"none","fsIsolation":"none","protectedWrites":false,"resourceCoordinator":"none"
+            }));
+            if proof["pipe"]==true&&let Ok(coordinator)=config.coordinator(){
+                proof["resourceCoordinator"]=json!("node-v1");
+                proof["coordinationDomain"]=json!(coordinator.domain());
+            }
+            response["executionVersion"]=json!(2);
+            response["executionCapabilities"]=proof;
+            if response.to_string().len()>crate::protocol::MAX_CONTROL{
+                response["inventory"].as_object_mut().unwrap().remove("discovery");
+            }
+            if response.to_string().len()>crate::protocol::MAX_CONTROL{
+                let map=response.as_object_mut().unwrap();
+                map.remove("executionVersion");
+                map.remove("executionCapabilities");
+            }
+            let _=tx.blocking_send(Event(response.to_string().into_bytes(),Some("probe.result".into())));
+        }).map_err(|_|4011u16)?);
+        Ok(())
     }
 
     pub fn active(&self, id: &str) -> bool {
@@ -152,7 +199,19 @@ impl Executor {
 
     pub fn output(&mut self, Event(data, done): Event) -> Vec<u8> {
         if let Some(id) = done {
-            self.jobs.remove(&id);
+            if id == "probe.result" {
+                self.execution_v2 = serde_json::from_slice::<Value>(&data)
+                    .is_ok_and(|v| v["executionVersion"] == 2);
+                self.read_pipes = serde_json::from_slice::<Value>(&data).is_ok_and(|v| {
+                    v["executionCapabilities"]["pipe"] == true
+                        && v["executionCapabilities"]["resourceCoordinator"] == "node-v1"
+                });
+                self.pending_check.take();
+            } else {
+                #[cfg(any(windows, target_os = "linux"))]
+                self.pipes.remove(&id);
+                self.jobs.remove(&id);
+            }
         }
         data
     }
@@ -244,6 +303,9 @@ impl Executor {
 impl Drop for Executor {
     fn drop(&mut self) {
         self.rx.close();
+        if let Some(check) = self.pending_check.take() {
+            let _ = check.join();
+        }
         for job in self.jobs.values() {
             job.cancel.store(true, Ordering::Release);
         }

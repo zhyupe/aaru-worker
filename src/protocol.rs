@@ -211,6 +211,12 @@ pub fn respond(
                 inventory,
                 owner: config.map(|c| &c.policy),
             };
+            executor.execution_v2 = false;
+            #[cfg(any(windows, target_os = "linux"))]
+            if config.is_some() && probe["executionVersions"] == serde_json::json!([2]) {
+                executor.check_isolation(serde_json::to_value(&reply).map_err(|_| PARSE_ERROR)?)?;
+                return Ok(None);
+            }
             let bytes = serde_json::to_vec(&reply).map_err(|_| PARSE_ERROR)?;
             if bytes.len() <= MAX_CONTROL {
                 return Ok(Some(bytes));
@@ -227,10 +233,71 @@ pub fn respond(
         .filter(|s| requests::uuid(s))
         .ok_or(INVALID_MESSAGE)?;
     let id = id.as_ref();
+    #[cfg(any(windows, target_os = "linux"))]
+    if executor.execution_v2
+        && matches!(
+            kind.as_ref(),
+            "exec.input" | "exec.end" | "exec.ack" | "exec.resize" | "exec.cancel"
+        )
+    {
+        let req = parse()?;
+        if !["sessionId", "turnId"]
+            .iter()
+            .all(|k| req[*k].as_str().is_some_and(requests::uuid))
+        {
+            return Err(INVALID_MESSAGE);
+        }
+        return match executor.input(req) {
+            Some(reply) => encode(reply),
+            None => Ok(None),
+        };
+    }
     if kind != "session.cancel" && executor.active(id) {
         return Err(PARSE_ERROR);
     }
     let reply = match kind.as_ref() {
+        "exec.start" if executor.execution_v2 => {
+            let request = parse()?;
+            let session = request["sessionId"]
+                .as_str()
+                .filter(|x| requests::uuid(x))
+                .ok_or(INVALID_MESSAGE)?;
+            let turn = request["turnId"]
+                .as_str()
+                .filter(|x| requests::uuid(x))
+                .ok_or(INVALID_MESSAGE)?;
+            let (status, code) = if !requests::exec_start(value) {
+                (400, "INVALID_WORKER_TASK")
+            } else if config.is_none_or(|cfg| {
+                cfg.directory(&request["plan"]).is_none()
+                    || cfg
+                        .runner(&request["turn"], &request["runnerExclusions"])
+                        .is_none()
+            }) {
+                (403, "WORKER_SCOPE_FORBIDDEN")
+            } else {
+                #[cfg(any(windows, target_os = "linux"))]
+                if executor.read_pipes
+                    && request["turn"]["writeMode"] == "readonly"
+                    && request["plan"]["repos"]
+                        .as_array()
+                        .is_some_and(Vec::is_empty)
+                {
+                    let result = executor.open_pipe(request.clone());
+                    if result.is_ok() {
+                        return Ok(None);
+                    }
+                    return encode(
+                        serde_json::json!({"type":"exec.error","id":id,"sessionId":session,"turnId":turn,"status":429,"code":"WORKER_BUSY","message":"Worker busy"}),
+                    );
+                }
+                (409, "WORKER_CAPABILITY_UNAVAILABLE")
+            };
+            return encode(
+                serde_json::json!({"type":"exec.error","id":id,"sessionId":session,"turnId":turn,
+                "status":status,"code":code,"message":"Execution unavailable for this binding"}),
+            );
+        }
         "session.cancel" => {
             request(value, []).ok_or(PARSE_ERROR)?;
             executor.cancel(id);

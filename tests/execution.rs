@@ -79,6 +79,14 @@ if args.iter().any(|a| a=="rpc") {
                 eprintln!("private diagnostics");
                 return;
             }
+            if std::env::current_exe().unwrap().file_stem().unwrap()=="runner" {
+                println!("ready");
+                let prompt=std::io::read_to_string(std::io::stdin()).unwrap();
+                assert_eq!(prompt,"hello");
+                assert!(std::fs::write("denied","bad").is_err());
+                println!("received");
+                return;
+            }
             let prompt = std::io::read_to_string(std::io::stdin()).unwrap();
             if prompt=="oversized" {println!("{}","x".repeat(580000));return;}
             let old = std::fs::read_to_string("progress").unwrap_or_default();
@@ -237,6 +245,84 @@ if args.iter().any(|a| a=="rpc") {
             .count(),
         2
     );
+    send(
+        &mut worker,
+        &json!({"type":"probe","executionVersions":[2]}),
+    );
+    let proof = read(&mut worker);
+    assert_eq!(proof["executionVersion"], 2, "{proof}");
+    assert_eq!(proof["executionCapabilities"]["protectedWrites"], false);
+    #[cfg(windows)]
+    assert_eq!(
+        proof["executionCapabilities"]["fsIsolation"],
+        "windows-appcontainer"
+    );
+    let start_frame = json!({"type":"exec.start","id":uuid(),"sessionId":uuid(),"turnId":uuid(),"mode":"pipe","plan":run["plan"],"turn":run["turn"]});
+    send(&mut worker, &start_frame);
+    let refusal = read(&mut worker);
+    assert_eq!(refusal["type"], "exec.error");
+    assert_eq!(refusal["status"], 409, "{refusal}");
+    assert_eq!(refusal["id"], start_frame["id"]);
+    assert_eq!(refusal["turnId"], start_frame["turnId"]);
+    assert_eq!(refusal["code"], "WORKER_CAPABILITY_UNAVAILABLE");
+    if proof["executionCapabilities"]["pipe"] == true {
+        let mut pipe = start_frame.clone();
+        pipe["id"] = json!(uuid());
+        pipe["turn"]["writeMode"] = json!("readonly");
+        let key = json!({"id":pipe["id"],"sessionId":pipe["sessionId"],"turnId":pipe["turnId"]});
+        let control = |fields: Value| {
+            let mut frame = key.clone();
+            frame
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            frame
+        };
+        send(&mut worker, &pipe);
+        let start = read(&mut worker);
+        assert_eq!(start["type"], "exec.started", "{start}");
+        let mut output = Vec::new();
+        let mut acks = Vec::new();
+        let mut sent = false;
+        loop {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            let frame = read(&mut worker);
+            assert_eq!(frame["turnId"], pipe["turnId"]);
+            match frame["type"].as_str().unwrap() {
+                "exec.output" => {
+                    output.extend(STANDARD.decode(frame["data"].as_str().unwrap()).unwrap());
+                    send(
+                        &mut worker,
+                        &control(
+                            json!({"type":"exec.ack","direction":"output","seq":frame["seq"]}),
+                        ),
+                    );
+                    if !sent && output.ends_with(b"\n") {
+                        send(
+                            &mut worker,
+                            &control(json!({"type":"exec.input","seq":0,"data":"aGVsbG8="})),
+                        );
+                        send(&mut worker, &control(json!({"type":"exec.end","seq":1})));
+                        sent = true
+                    }
+                }
+                "exec.ack" => acks.push(frame["seq"].as_u64().unwrap()),
+                "exec.done" => {
+                    assert_eq!(frame["result"]["exitCode"], 0, "{frame}");
+                    break;
+                }
+                _ => panic!("{frame}"),
+            }
+        }
+        assert_eq!(acks, [0, 1]);
+        assert_eq!(
+            String::from_utf8(output).unwrap().replace('\r', ""),
+            "ready\nreceived\n"
+        );
+        send(&mut worker, &pipe);
+        let replay = read(&mut worker);
+        assert_eq!(replay["type"], "exec.error", "{replay}");
+    }
     let mut oversized = run.clone();
     oversized["id"] = json!(uuid());
     oversized["prompt"] = json!("oversized");

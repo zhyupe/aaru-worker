@@ -1,5 +1,7 @@
 mod execution;
 mod identity;
+#[cfg(any(windows, target_os = "linux"))]
+mod isolation;
 mod protocol;
 mod remote;
 mod stdio;
@@ -40,6 +42,17 @@ impl Session {
 
 fn run() -> Result<(), &'static str> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(any(windows, target_os = "linux"))]
+    if args.len() == 1 && args[0] == "--self-test-isolation" {
+        let proof =
+            isolation::probe(&std::env::temp_dir()).map_err(|_| "Worker isolation unavailable")?;
+        println!("{proof}");
+        return Ok(());
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    if args.len() == 1 && args[0] == "--internal-view-check" {
+        return isolation::child().map_err(|_| "Worker view check failed");
+    }
     if args.len() == 1 && args[0] == "--stdio" {
         return stdio::run();
     }

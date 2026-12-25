@@ -46,6 +46,7 @@ struct State {
 
 pub(crate) struct Coordinator {
     _owner: File,
+    domain: String,
     root: PathBuf,
     generation: u64,
     state: Mutex<State>,
@@ -86,6 +87,9 @@ fn ready(state: &State, intent: &Intent, ticket: Uuid) -> bool {
 }
 
 impl Coordinator {
+    pub(crate) fn domain(&self) -> &str {
+        &self.domain
+    }
     pub(crate) fn open(root: PathBuf) -> io::Result<Self> {
         let dir = Directory::open(root.clone(), true)?;
         match dir.create(OsStr::new("owner.lock")) {
@@ -97,6 +101,16 @@ impl Coordinator {
         let owner = lock.open()?;
         owner.try_lock()?;
         lock.verify()?;
+        let domain_file = target(&root, "domain")?;
+        let domain = if domain_file.id.is_some() {
+            let key: String = serde_json::from_str(&domain_file.read(64)?)?;
+            require(Uuid::try_parse(&key).is_ok())?;
+            key
+        } else {
+            let key = Uuid::new_v4().to_string();
+            store(&root, "domain", &key)?;
+            key
+        };
         let counter = target(&root, "generation")?;
         let previous = if counter.id.is_some() {
             serde_json::from_str::<u64>(&counter.read(32)?)?
@@ -126,6 +140,7 @@ impl Coordinator {
         store(&root, "generation", &generation)?;
         Ok(Self {
             _owner: owner,
+            domain,
             root,
             generation,
             state: Mutex::new(state),

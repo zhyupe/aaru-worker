@@ -176,6 +176,38 @@ fn binding(v: &Json, session: &Json) -> bool {
                 .is_ok_and(|v| (1..=9007199254740991).contains(&v)))
 }
 
+pub(super) fn exec_start(v: &Json) -> bool {
+    let Some(
+        [
+            Some(workspace),
+            Some(session),
+            Some(id),
+            Some(mode),
+            Some(settings),
+            paths,
+        ],
+    ) = request(
+        v,
+        [
+            "plan",
+            "sessionId",
+            "turnId",
+            "mode",
+            "turn",
+            "runnerExclusions",
+        ],
+    )
+    else {
+        return false;
+    };
+    plan(workspace)
+        && uuid_field(session)
+        && uuid_field(id)
+        && text(mode).as_deref() == Some("pipe")
+        && turn(settings)
+        && paths.is_none_or(exclusions)
+}
+
 fn run(v: &Json, managed: bool) -> bool {
     let Some(
         [
