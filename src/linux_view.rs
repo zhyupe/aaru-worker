@@ -51,6 +51,7 @@ fn system(binary: &str) -> Command {
 pub struct View {
     root: PathBuf,
     writable: bool,
+    edits: Vec<PathBuf>,
 }
 
 pub struct Process {
@@ -79,7 +80,25 @@ impl View {
         Ok(Self {
             root: root.to_owned(),
             writable,
+            edits: Vec::new(),
         })
+    }
+
+    pub fn grant_file(&mut self, relative: &Path) -> io::Result<()> {
+        require(relative.components().all(|c| {
+            matches!(c, std::path::Component::Normal(_))
+                && !c.as_os_str().eq_ignore_ascii_case(".git")
+        }))?;
+        let path = self.root.join("input").join(relative);
+        let metadata = fs::symlink_metadata(&path)?;
+        require(
+            path.canonicalize()? == path
+                && metadata.is_file()
+                && metadata.nlink() == 1
+                && metadata.uid() == rustix::process::geteuid().as_raw(),
+        )?;
+        self.edits.push(relative.to_path_buf());
+        Ok(())
     }
 
     /// The caller supplies a pinned binary staged as runtime/runner and its fixed template.
@@ -148,32 +167,39 @@ impl View {
         .arg("/runtime")
         .arg("--ro-bind")
         .arg(self.root.join("input"))
-        .arg("/workspace")
-        .arg(if self.writable { "--bind" } else { "--ro-bind" })
-        .arg(self.root.join("output"))
-        .arg("/output")
-        .args([
-            "--remount-ro",
-            "/",
-            "--clearenv",
-            "--setenv",
-            "PATH",
-            "/usr/bin",
-            "--setenv",
-            "HOME",
-            "/tmp/home",
-            "--setenv",
-            "TMPDIR",
-            "/tmp",
-            "--chdir",
-            "/workspace",
-            "--",
-            "/runtime/runner",
-        ])
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .arg("/workspace");
+        for relative in &self.edits {
+            let file = self.root.join("input").join(relative);
+            require(file.canonicalize()? == file && fs::symlink_metadata(&file)?.nlink() == 1)?;
+            cmd.arg("--bind")
+                .arg(file)
+                .arg(Path::new("/workspace").join(relative));
+        }
+        cmd.arg(if self.writable { "--bind" } else { "--ro-bind" })
+            .arg(self.root.join("output"))
+            .arg("/output")
+            .args([
+                "--remount-ro",
+                "/",
+                "--clearenv",
+                "--setenv",
+                "PATH",
+                "/usr/bin",
+                "--setenv",
+                "HOME",
+                "/tmp/home",
+                "--setenv",
+                "TMPDIR",
+                "/tmp",
+                "--chdir",
+                "/workspace",
+                "--",
+                "/runtime/runner",
+            ])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let parent = rustix::process::getpid();
         // SAFETY: this code uses only async-signal-safe kernel calls after fork.
         unsafe {

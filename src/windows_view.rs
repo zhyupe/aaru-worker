@@ -1,5 +1,5 @@
 //! Per-turn AppContainer without additional capabilities. The only writable objects are fresh private
-//! output and temporary directories. Never apply these descriptors to a checkout.
+//! output, temporary directories and individually selected staged files. Never apply these descriptors to a checkout.
 use std::{
     ffi::{OsStr, OsString},
     fs, io,
@@ -82,8 +82,15 @@ fn user() -> io::Result<String> {
 }
 
 fn protect(path: &Path, owner: &str, container: &str, write: bool) -> io::Result<()> {
+    let file = path.is_file();
     let path = wide(path)?;
-    let access = if write { "0x1301bf" } else { "FRFX" };
+    let access = if write && file {
+        "FRFW"
+    } else if write {
+        "0x1301bf"
+    } else {
+        "FRFX"
+    };
     let label = if write { "S:(ML;OICI;NW;;;LW)" } else { "" };
     let sddl = wide(format!(
         "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{owner})(A;OICI;{access};;;{container}){label}"
@@ -152,6 +159,33 @@ impl View {
         // LOCALAPPDATA. Provision it inside this turn's scratch area only.
         fs::create_dir_all(root.join("temp/Packages").join(profile).join("AC/Temp"))?;
         Ok(Self { root, sid })
+    }
+    /// Called only before launch on a file copied to the private input tree.
+    pub fn grant_file(&mut self, relative: &Path) -> io::Result<()> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        if relative.components().any(|c| {
+            !matches!(c, std::path::Component::Normal(_))
+                || c.as_os_str().eq_ignore_ascii_case(".git")
+        }) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let path = self.root.join("input").join(relative);
+        if path.canonicalize()? != path || !path.symlink_metadata()?.is_file() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let file = fs::File::open(&path)?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: an open file handle and the container SID remain live throughout.
+        let container = unsafe {
+            check(GetFileInformationByHandle(file.as_raw_handle(), &mut info))?;
+            sid_text(self.sid.0)?
+        };
+        if info.nNumberOfLinks != 1 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        protect(&path, &user()?, &container, true)
     }
     pub fn tool_listener(
         &self,

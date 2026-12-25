@@ -43,6 +43,12 @@ impl Session {
 fn run() -> Result<(), &'static str> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(any(windows, target_os = "linux"))]
+    if args.len() == 1 && args[0] == "--self-test-file-view" {
+        return isolation::probe_view(&std::env::temp_dir(), true)
+            .map(|_| ())
+            .map_err(|_| "Worker file isolation unavailable");
+    }
+    #[cfg(any(windows, target_os = "linux"))]
     if args.len() == 1 && args[0] == "--self-test-isolation" {
         let proof =
             isolation::probe(&std::env::temp_dir()).map_err(|_| "Worker isolation unavailable")?;

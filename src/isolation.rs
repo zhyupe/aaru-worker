@@ -118,6 +118,13 @@ pub fn child() -> io::Result<()> {
         require(fs::read_to_string(name)? == marker)?;
         require(fs::OpenOptions::new().write(true).open(name).is_err())?;
     }
+    if Path::new(".aaru-edit").exists() {
+        require(fs::read_to_string(".aaru-edit")? == marker)?;
+        fs::write(".aaru-edit", b"updated")?;
+        require(
+            fs::remove_file(".aaru-edit").is_err() && fs::write(".aaru-extra", b"no").is_err(),
+        )?;
+    }
     let mut stdout = io::stdout().lock();
     stdout.write_all(b"ready")?;
     stdout.flush()?;
@@ -139,7 +146,10 @@ pub fn child() -> io::Result<()> {
 }
 
 pub fn probe(parent: &Path) -> io::Result<Value> {
-    let stage = Stage::new(parent, &std::env::current_exe()?, true)?;
+    probe_view(parent, false)
+}
+pub fn probe_view(parent: &Path, edit: bool) -> io::Result<Value> {
+    let mut stage = Stage::new(parent, &std::env::current_exe()?, true)?;
     let marker = uuid::Uuid::new_v4().to_string();
     fs::create_dir(stage.root.join("input/.git"))?;
     for name in [
@@ -148,6 +158,10 @@ pub fn probe(parent: &Path) -> io::Result<Value> {
         "output/.aaru-check",
     ] {
         fs::write(stage.root.join(name), &marker)?;
+    }
+    if edit {
+        fs::write(stage.input().join(".aaru-edit"), &marker)?;
+        stage.view.grant_file(Path::new(".aaru-edit"))?;
     }
     let root = stage.root.clone();
     let mut running = stage.launch(&["--internal-view-check".into()])?;
@@ -200,6 +214,9 @@ pub fn probe(parent: &Path) -> io::Result<Value> {
                 }
                 None => thread::sleep(Duration::from_millis(5)),
             }
+        }
+        if edit {
+            require(fs::read(root.join("input/.aaru-edit"))? == b"updated")?;
         }
         require(acks == [0, 1] && received == b"readydone")?;
         require(fs::read_to_string(root.join("input/.git/config"))? == marker)?;
