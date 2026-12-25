@@ -133,17 +133,24 @@ impl Wire {
     }
 }
 
+const TOOL_PROOF_TTL: Duration = Duration::from_secs(300);
+#[derive(Clone)]
+pub(crate) struct RunnerProof {
+    binary: PathBuf,
+    digest: [u8; 32],
+    when: std::time::Instant,
+}
 pub struct Executor {
     pub discovery_offered: bool,
     pub execution_v2: bool,
     pub read_pipes: bool,
     pub read_views: bool,
-    pub codex_tools: bool,
+    pub codex_tools: Option<RunnerProof>,
     #[cfg(any(windows, target_os = "linux"))]
     pub tools: Option<aaru_worker::bindings::Bindings>,
     #[cfg(any(windows, target_os = "linux"))]
     pipes: HashMap<String, pipes::Route>,
-    pending_check: Option<JoinHandle<()>>,
+    pending_check: Option<JoinHandle<Option<RunnerProof>>>,
     pub managed: bool,
     pub config: Option<Arc<Config>>,
     jobs: HashMap<String, Job>,
@@ -161,7 +168,7 @@ impl Executor {
             execution_v2: false,
             read_pipes: false,
             read_views: false,
-            codex_tools: false,
+            codex_tools: None,
             #[cfg(any(windows, target_os = "linux"))]
             tools: None,
             #[cfg(any(windows, target_os = "linux"))]
@@ -182,11 +189,12 @@ impl Executor {
             let mut proof=crate::isolation::probe(&config.records).ok().filter(|_|config.current()).unwrap_or_else(||json!({
                 "pipe":false,"pty":false,"processTree":"none","fsIsolation":"none","protectedWrites":false,"resourceCoordinator":"none"
             }));
+            let mut tools=None;
             if proof["pipe"]==true&&let Ok(coordinator)=config.coordinator(){
                 if views {proof["readViewVersion"]=json!(1);}
                 proof["resourceCoordinator"]=json!("node-v1");
                 proof["coordinationDomain"]=json!(coordinator.domain());
-                config.check_codex_tools(&mut response["inventory"]);
+                tools=config.check_codex_tools(&mut response["inventory"]);
             }
             response["executionVersion"]=json!(2);
             response["executionCapabilities"]=proof;
@@ -199,10 +207,16 @@ impl Executor {
                 map.remove("executionCapabilities");
             }
             let _=tx.blocking_send(Event(response.to_string().into_bytes(),Some("probe.result".into())));
+            tools
         }).map_err(|_|4011u16)?);
         Ok(())
     }
 
+    pub fn tools_current(&self) -> bool {
+        self.codex_tools
+            .as_ref()
+            .is_some_and(|p| p.when.elapsed() < TOOL_PROOF_TTL)
+    }
     pub fn probing(&self) -> bool {
         self.pending_check.is_some()
     }
@@ -229,10 +243,13 @@ impl Executor {
                     && proof["pipe"] == true
                     && proof["resourceCoordinator"] == "node-v1";
                 self.read_views = self.read_pipes && proof["readViewVersion"] == 1;
-                self.codex_tools = self.read_pipes
-                    && result["inventory"]["discovery"]["codex"]["sessionTools"]["managedMcpStdio"]
-                        == "supported";
-                self.pending_check.take();
+                let tools = self
+                    .pending_check
+                    .take()
+                    .and_then(|check| check.join().ok().flatten());
+                let discovery = &result["inventory"]["discovery"]["codex"]["sessionTools"];
+                self.codex_tools = tools
+                    .filter(|_| self.read_pipes && discovery["managedMcpStdio"] == "supported");
             } else {
                 #[cfg(any(windows, target_os = "linux"))]
                 self.pipes.remove(&id);
@@ -593,7 +610,7 @@ mod output_tests {
     #[test]
     fn a_finished_probe_remains_pending_until_its_reply_is_consumed() {
         let mut executor = Executor::new(None);
-        executor.pending_check = Some(thread::spawn(|| {}));
+        executor.pending_check = Some(thread::spawn(|| None));
         while !executor.pending_check.as_ref().unwrap().is_finished() {
             thread::yield_now();
         }

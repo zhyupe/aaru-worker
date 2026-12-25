@@ -158,7 +158,7 @@ pub fn respond(
             {
                 return Err(INVALID_MESSAGE);
             }
-            negotiation.tool_proof = executor.codex_tools;
+            negotiation.tool_proof = executor.tools_current();
             #[cfg(any(windows, target_os = "linux"))]
             if data.is_some() {
                 executor.withdraw_tools();
@@ -186,7 +186,7 @@ pub fn respond(
                 return Err(INVALID_MESSAGE);
             }
             negotiation.invalidate();
-            executor.codex_tools = false;
+            executor.codex_tools = None;
             #[cfg(any(windows, target_os = "linux"))]
             executor.withdraw_tools();
             let mut inventory = inventory();
@@ -258,7 +258,7 @@ pub fn respond(
     #[cfg(any(windows, target_os = "linux"))]
     if kind.starts_with("session.tools.") {
         let limit = negotiation.tool_limit().ok_or(INVALID_MESSAGE)?;
-        if !executor.codex_tools || config.is_none() || raw.len() > limit.min(MAX_CONTROL) {
+        if config.is_none() || raw.len() > limit.min(MAX_CONTROL) {
             return Err(INVALID_MESSAGE);
         }
         executor.tool_frame(kind.as_ref(), raw, now, limit)?;
@@ -333,7 +333,7 @@ pub fn respond(
                 {
                     let Ok(tool) = tool.and_then(|t| {
                         if t.is_none()
-                            || (executor.codex_tools
+                            || (executor.tools_current()
                                 && negotiation.tool_limit().is_some()
                                 && request["turn"]["adapterKind"] == "codex"
                                 && request["plan"]["kind"] != "triage"

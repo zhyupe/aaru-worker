@@ -12,6 +12,7 @@ use std::{
 use uuid::Uuid;
 
 struct Bound {
+    proof: RunnerProof,
     endpoint: Endpoint,
     channel: Channel,
     outbound: ReceiverBytes,
@@ -206,15 +207,18 @@ impl Executor {
         let cancel = Arc::new(AtomicBool::new(false));
         let started = Arc::new(AtomicBool::new(false));
         let (input, rx) = sync_channel(16);
-        let bound = endpoint.map(|endpoint| {
+        let bound = if let Some(endpoint) = endpoint {
             let (out, outbound) = tokio::sync::mpsc::channel(8);
             let channel = Channel::new(&endpoint, true, None, out);
-            Bound {
+            Some(Bound {
+                proof: self.codex_tools.clone().ok_or(403u16)?,
                 endpoint,
                 channel,
                 outbound,
-            }
-        });
+            })
+        } else {
+            None
+        };
         let route = Route {
             link: bound
                 .as_ref()
@@ -314,6 +318,12 @@ fn execute(
                 return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
             }
             let service = if let Some(bound) = bound {
+                if bound.proof.binary != binary
+                    || bound.proof.when.elapsed() >= TOOL_PROOF_TTL
+                    || stage.runner_digest()? != bound.proof.digest
+                {
+                    return Ok(error(req, 409, "WORKER_CAPABILITY_UNAVAILABLE"));
+                }
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?;

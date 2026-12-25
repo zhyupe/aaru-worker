@@ -68,6 +68,7 @@ fn run() -> Result<(), &'static str> {
                 .block_on(isolation::tool::codex_catalog(std::path::Path::new(
                     &args[1],
                 )))
+                .map(|_| ())
                 .map_err(|_| "Codex managed MCP unavailable");
         } else if args.len() == 2 && args[0] == "--internal-mcp-relay" {
             let id = args[1]

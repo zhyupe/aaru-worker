@@ -118,35 +118,41 @@ impl Config {
     // Only probe a pinned, authorized CLI on an opted-in isolated connection.
     // A PATH lookup alone must never run code on a node heartbeat.
     #[cfg(any(windows, target_os = "linux"))]
-    pub(super) fn check_codex_tools(&self, inventory: &mut Value) {
+    pub(super) fn check_codex_tools(&self, inventory: &mut Value) -> Option<RunnerProof> {
         if inventory["capabilities"]["codex"] != "pinned"
             || inventory["discovery"]["codex"]["sessionTools"]["managedMcpStdio"] != "unknown"
             || !self.current()
         {
-            return;
+            return None;
         }
         let turn = serde_json::json!({"adapterKind":"codex"});
-        let Some(path) = self.runner(&turn, &Value::Null) else {
-            return;
-        };
+        let path = self.runner(&turn, &Value::Null)?;
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
         else {
-            return;
+            return None;
         };
         let result = rt.block_on(crate::isolation::tool::codex_catalog(Path::new(&path)));
         rt.shutdown_background();
         if self.current() && self.runner(&turn, &Value::Null).as_ref() == Some(&path) {
             let row = &mut inventory["discovery"]["codex"];
             match result {
-                Ok(()) => row["sessionTools"]["managedMcpStdio"] = Value::from("supported"),
+                Ok(digest) => {
+                    row["sessionTools"]["managedMcpStdio"] = Value::from("supported");
+                    return Some(RunnerProof {
+                        binary: path.into(),
+                        digest,
+                        when: std::time::Instant::now(),
+                    });
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
                     row["sessionTools"]["managedMcpStdio"] = Value::from("unsupported")
                 }
                 Err(_) => {}
             }
         }
+        None
     }
     /// Only agent-bound nodes without a pin table may resolve a runner by name.
     /// A missing entry in an explicit table is a denial, never a PATH lookup.

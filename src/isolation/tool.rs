@@ -160,32 +160,51 @@ pub async fn probe() -> io::Result<()> {
 }
 
 // Offline adapter check. An isolated CLI must fetch the unpredictable catalogue
-// and honor enabled_tools. Never start a thread or submit a model turn.
-struct Catalog(String, std::sync::Arc<std::sync::atomic::AtomicBool>);
+// and return a private challenge in an ephemeral thread. Never submit a turn.
+struct Catalog {
+    name: String,
+    challenge: String,
+}
 impl aaru_worker::PrivateChannel for Catalog {
     async fn request(&self, _: Uuid, request: aaru_worker::Request) -> aaru_worker::ToolResult {
         let mut tools = vec![];
         if matches!(request, aaru_worker::Request::List) {
-            self.1.store(true, std::sync::atomic::Ordering::Release);
-            for name in [self.0.as_str(), "unlisted"] {
+            for name in [self.name.as_str(), "unlisted"] {
                 tools.push(json!({"name":name,"description":"Read fixture","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
             }
         }
+        let data = match request {
+            aaru_worker::Request::List => ("tools", Value::Array(tools)),
+            aaru_worker::Request::Call { name, arguments }
+                if name == self.name && arguments.is_empty() =>
+            {
+                ("challenge", json!(self.challenge))
+            }
+            _ => ("invalid", Value::Null),
+        };
         aaru_worker::ToolResult {
-            ok: true,
+            ok: data.0 != "invalid",
             operation_id: None,
             state: None,
             error: None,
-            data: Some(serde_json::Map::from_iter([(
-                "tools".into(),
-                Value::Array(tools),
-            )])),
+            data: Some(serde_json::Map::from_iter([(data.0.into(), data.1)])),
         }
     }
     fn cancel(&self, _: Uuid) {}
 }
 
 impl Stage {
+    pub(crate) fn runner_digest(&self) -> io::Result<[u8; 32]> {
+        use sha2::Digest;
+        let mut digest = sha2::Sha256::new();
+        let mut file = fs::File::open(
+            self.root
+                .join("runtime")
+                .join(format!("runner{}", std::env::consts::EXE_SUFFIX)),
+        )?;
+        io::copy(&mut file, &mut digest)?;
+        Ok(digest.finalize().into())
+    }
     pub(crate) fn codex_relay(&self, tools: &[&str]) -> io::Result<(Endpoint, String)> {
         let endpoint = self.endpoint()?;
         let filename = format!("aaru-session{}", std::env::consts::EXE_SUFFIX);
@@ -208,9 +227,10 @@ impl Stage {
         Ok((endpoint, config))
     }
 }
-pub async fn codex_catalog(binary: &Path) -> io::Result<()> {
+pub async fn codex_catalog(binary: &Path) -> io::Result<[u8; 32]> {
     require(binary.is_absolute())?;
     let stage = Stage::new(&std::env::temp_dir(), binary, false)?;
+    let digest = stage.runner_digest()?;
     let name = format!("probe_{}", Uuid::new_v4().simple());
     let (endpoint, config) = stage.codex_relay(&[&name])?;
     let args = [
@@ -235,20 +255,30 @@ pub async fn codex_catalog(binary: &Path) -> io::Result<()> {
     let result =
         tokio::time::timeout(Duration::from_secs(12), list(&mut running, endpoint, &name)).await;
     running.close()?;
-    result.map_err(|_| io::ErrorKind::TimedOut)?
+    result.map_err(|_| io::ErrorKind::TimedOut)??;
+    Ok(digest)
 }
 
 async fn list(running: &mut Running, endpoint: Endpoint, name: &str) -> io::Result<()> {
     let init = json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"worker_probe","version":"1.0.0"}}});
     let ready = json!({"method":"initialized"});
-    let list = json!({"id":2,"method":"mcpServerStatus/list","params":{"serverName":"aaru"}});
+    let list = json!({"id":2,"method":"thread/start","params":{"ephemeral":true,"approvalPolicy":"never","sandbox":"read-only"}});
     let payload = format!("{init}\n{ready}\n{list}\n");
     running
         .channel
         .push(0, Some(&STANDARD.encode(payload)), Instant::now())
         .map_err(|_| io::ErrorKind::BrokenPipe)?;
-    let listed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let client = Client::new(Catalog(name.to_owned(), listed.clone()), Mode::Mcp, 65536);
+    let challenge = Uuid::new_v4().to_string();
+    let client = Client::new(
+        Catalog {
+            name: name.to_owned(),
+            challenge: challenge.clone(),
+        },
+        Mode::Mcp,
+        65536,
+    );
+    let mut expected = 2;
+    let mut thread = String::new();
     // Drain adapter output concurrently, including startup failures before connect.
     let session = async {
         let stream = endpoint.accept(&running.child).await?;
@@ -284,15 +314,46 @@ async fn list(running: &mut Running, endpoint: Endpoint, name: &str) -> io::Resu
                 while let Some(end) = seen.iter().position(|b| *b == b'\n') {
                     let line = seen.drain(..=end).collect::<Vec<_>>();
                     let value: Value = serde_json::from_slice(&line)?;
-                    if value["id"] == 2 {
-                        return if listed.load(std::sync::atomic::Ordering::Acquire)
-                            && matches_catalog(&value, name)
-                        {
-                            Ok(())
-                        } else {
-                            Err(io::ErrorKind::Unsupported.into())
-                        };
+                    if value["id"] != expected {
+                        continue;
                     }
+                    if !value["error"].is_null() {
+                        return Err(io::ErrorKind::Unsupported.into());
+                    }
+                    let next = match expected {
+                        2 => {
+                            thread = value["result"]["thread"]["id"]
+                                .as_str()
+                                .filter(|v| !v.is_empty() && v.len() <= 128)
+                                .ok_or(io::ErrorKind::InvalidData)?
+                                .to_owned();
+                            json!({"id":3,"method":"mcpServerStatus/list","params":{"threadId":thread}})
+                        }
+                        3 => {
+                            if !matches_catalog(&value, name) {
+                                return Err(io::ErrorKind::Unsupported.into());
+                            }
+                            json!({"id":4,"method":"mcpServer/tool/call","params":{"threadId":thread,"server":"aaru","tool":name,"arguments":{}}})
+                        }
+                        _ => {
+                            let result = &value["result"];
+                            return require(
+                                result["isError"] != true
+                                    && result["structuredContent"]["ok"] == true
+                                    && result["structuredContent"]["data"]["challenge"]
+                                        == challenge,
+                            );
+                        }
+                    };
+                    running
+                        .channel
+                        .push(
+                            expected - 1,
+                            Some(&STANDARD.encode(format!("{next}\n"))),
+                            Instant::now(),
+                        )
+                        .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                    expected += 1;
                 }
             }
             Some(Event::Drained) => return Err(io::ErrorKind::BrokenPipe.into()),
