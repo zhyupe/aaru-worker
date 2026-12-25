@@ -321,7 +321,10 @@ if args.iter().any(|a| a=="rpc") {
         );
         send(&mut worker, &pipe);
         let replay = read(&mut worker);
-        assert_eq!(replay["type"], "exec.error", "{replay}");
+        assert_eq!(
+            replay,
+            json!({"type":"exec.done","id":pipe["id"],"sessionId":pipe["sessionId"],"turnId":pipe["turnId"],"result":{"exitCode":0,"signal":null,"stderr":""}})
+        );
     }
     let mut oversized = run.clone();
     oversized["id"] = json!(uuid());

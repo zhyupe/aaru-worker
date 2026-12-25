@@ -151,8 +151,7 @@ fn execute(
         let index = args.len() - 2;
         args[index] = ".".into();
     }
-    let mut ran = false;
-    let result = cfg.coordinator()?.workspace(
+    cfg.coordinator()?.workspace(
         id,
         scope,
         stop,
@@ -169,7 +168,6 @@ fn execute(
             Ok(vec![cfg.records.join("executions").join(id.to_string())])
         },
         || {
-            ran = true;
             let stage = crate::isolation::Stage::new(&cfg.records, &binary, false)?;
             if stop.load(Ordering::Acquire) || !cfg.current() {
                 return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
@@ -180,12 +178,7 @@ fn execute(
             running.close()?;
             result
         },
-    )?;
-    if !ran && result["type"] == "exec.done" {
-        // No stream bytes survive restart. Do not let a consumer mistake the receipt for a new reply.
-        return Ok(error(req, 502, "WORKER_TASK_FAILED"));
-    }
-    Ok(result)
+    )
 }
 
 fn pump(
