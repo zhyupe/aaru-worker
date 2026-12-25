@@ -99,7 +99,7 @@ impl Config {
                     Some(json!({"type":if upload{"task.uploaded"}else{"handoff.written"},"id":id}))
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Some(
-                    json!({"type":"task.error","id":id,"status":409,"code":"HANDOFF_CONFLICT","message":"File already exists with different content"}),
+                    json!({"type":"task.error","id":id,"status":409,"code":"HANDOFF_FILE_CONFLICT","message":"File already exists with different content"}),
                 ),
                 Err(e) if e.kind() == io::ErrorKind::InvalidInput => Some(
                     json!({"type":"task.error","id":id,"status":409,"code":"IDEMPOTENCY_CONFLICT","message":"Operation identity mismatch"}),

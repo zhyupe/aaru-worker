@@ -192,6 +192,10 @@ if args.iter().any(|a| a=="rpc") {
     upload["data"] = json!("dHdv");
     send(&mut worker, &upload);
     assert_eq!(read(&mut worker)["code"], "IDEMPOTENCY_CONFLICT");
+    let mut conflicting = upload.clone();
+    conflicting["id"] = json!(uuid());
+    send(&mut worker, &conflicting);
+    assert_eq!(read(&mut worker)["code"], "HANDOFF_FILE_CONFLICT");
     assert_eq!(fs::read(&file).unwrap(), b"one");
     let mut rpc = run.clone();
     rpc["turn"] =
