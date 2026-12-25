@@ -170,13 +170,6 @@ impl Executor {
     #[cfg(any(windows, target_os = "linux"))]
     pub fn check_isolation(&mut self, mut response: Value, views: bool) -> Result<(), u16> {
         self.execution_v2 = false;
-        if self
-            .pending_check
-            .as_ref()
-            .is_some_and(|h| !h.is_finished())
-        {
-            return Ok(());
-        }
         let config = self.config.clone().ok_or(4008u16)?;
         let tx = self.tx.clone();
         self.pending_check=Some(thread::Builder::new().spawn(move||{
@@ -203,6 +196,13 @@ impl Executor {
         Ok(())
     }
 
+    pub fn probing(&self) -> bool {
+        self.pending_check.is_some()
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    pub fn has_pipe(&self, id: &str) -> bool {
+        self.pipes.contains_key(id)
+    }
     pub fn active(&self, id: &str) -> bool {
         self.jobs.contains_key(id)
     }
@@ -215,14 +215,13 @@ impl Executor {
     pub fn output(&mut self, Event(data, done): Event) -> Vec<u8> {
         if let Some(id) = done {
             if id == "probe.result" {
-                self.execution_v2 = serde_json::from_slice::<Value>(&data)
-                    .is_ok_and(|v| v["executionVersion"] == 2);
-                self.read_views = serde_json::from_slice::<Value>(&data)
-                    .is_ok_and(|v| v["executionCapabilities"]["readViewVersion"] == 1);
-                self.read_pipes = serde_json::from_slice::<Value>(&data).is_ok_and(|v| {
-                    v["executionCapabilities"]["pipe"] == true
-                        && v["executionCapabilities"]["resourceCoordinator"] == "node-v1"
-                });
+                let result = serde_json::from_slice::<Value>(&data).unwrap_or_default();
+                let proof = &result["executionCapabilities"];
+                self.execution_v2 = result["executionVersion"] == 2;
+                self.read_pipes = self.execution_v2
+                    && proof["pipe"] == true
+                    && proof["resourceCoordinator"] == "node-v1";
+                self.read_views = self.read_pipes && proof["readViewVersion"] == 1;
                 self.pending_check.take();
             } else {
                 #[cfg(any(windows, target_os = "linux"))]
@@ -324,11 +323,11 @@ impl Executor {
 impl Drop for Executor {
     fn drop(&mut self) {
         self.rx.close();
-        if let Some(check) = self.pending_check.take() {
-            let _ = check.join();
-        }
         for job in self.jobs.values() {
             job.cancel.store(true, Ordering::Release);
+        }
+        if let Some(check) = self.pending_check.take() {
+            let _ = check.join();
         }
         for (_, job) in self.jobs.drain() {
             let _ = job.thread.join();
@@ -581,6 +580,24 @@ fn exit_result(status: std::process::ExitStatus, stderr: String) -> Value {
 #[cfg(test)]
 mod output_tests {
     use super::*;
+    #[test]
+    fn a_finished_probe_remains_pending_until_its_reply_is_consumed() {
+        let mut executor = Executor::new(None);
+        executor.pending_check = Some(thread::spawn(|| {}));
+        while !executor.pending_check.as_ref().unwrap().is_finished() {
+            thread::yield_now();
+        }
+        let mut negotiation = crate::protocol::Negotiation::default();
+        let result = crate::protocol::respond(
+            br#"{"type":"probe"}"#,
+            &mut negotiation,
+            std::time::Instant::now(),
+            &mut executor,
+        );
+        assert_eq!(result, Err(4008));
+        executor.output(Event(br#"{"executionVersion":2,"executionCapabilities":{"pipe":true,"readViewVersion":1,"resourceCoordinator":"none"}}"#.to_vec(),Some("probe.result".into())));
+        assert!(!executor.probing() && !executor.read_pipes && !executor.read_views);
+    }
     #[test]
     fn bounded_redacted_last_line() {
         assert_eq!(

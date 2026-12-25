@@ -192,7 +192,7 @@ fn execute(
                 return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
             }
             let mut running = stage.launch(&args)?;
-            let result = pump(&mut running, req, stop, started, tx, rx);
+            let result = pump(cfg, &mut running, req, stop, started, tx, rx);
             started.store(false, Ordering::Release);
             running.close()?;
             result
@@ -201,6 +201,7 @@ fn execute(
 }
 
 fn pump(
+    cfg: &Config,
     run: &mut crate::isolation::Running,
     req: &Value,
     stop: &AtomicBool,
@@ -212,14 +213,27 @@ fn pump(
         tx.blocking_send(Event(value.to_string().into_bytes(), None))
             .map_err(|_| io::ErrorKind::BrokenPipe.into())
     };
-    send(frame(req, "started", json!({})))?;
+    if !cfg.current() {
+        return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
+    }
+    let mut checked = Instant::now();
     started.store(true, Ordering::Release);
+    send(frame(req, "started", json!({})))?;
     loop {
         if stop.load(Ordering::Acquire) {
             return Ok(error(req, 409, "WORKER_TURN_CANCELLED"));
         }
         let now = Instant::now();
-        if let Ok(input) = rx.try_recv() {
+        let next = rx.try_recv();
+        if checked.elapsed() >= Duration::from_millis(500)
+            || next.as_ref().is_ok_and(|frame| frame["type"] != "exec.ack")
+        {
+            if !cfg.current() {
+                return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
+            }
+            checked = now;
+        }
+        if let Ok(input) = next {
             let seq = input["seq"].as_u64().unwrap();
             let result = if input["type"] == "exec.ack" {
                 run.channel.acknowledge(seq, now).map(|_| ())

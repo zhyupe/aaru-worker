@@ -165,6 +165,11 @@ pub fn respond(
             return Err(INVALID_MESSAGE);
         }
         "probe" => {
+            // The response has no request ID. Overlapping probes cannot be
+            // correlated, even if an earlier result is already queued.
+            if executor.probing() {
+                return Err(INVALID_MESSAGE);
+            }
             let mut inventory = inventory();
             let probe = parse()?;
             let selected = executor.discovery_offered && probe["discoveryProtocol"] == 1;
@@ -237,7 +242,7 @@ pub fn respond(
         .ok_or(INVALID_MESSAGE)?;
     let id = id.as_ref();
     #[cfg(any(windows, target_os = "linux"))]
-    if executor.execution_v2
+    if (executor.execution_v2 || executor.has_pipe(id))
         && matches!(
             kind.as_ref(),
             "exec.input" | "exec.end" | "exec.ack" | "exec.resize" | "exec.cancel"
