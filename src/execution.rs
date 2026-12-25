@@ -469,9 +469,54 @@ fn diagnostic(mut reader: impl Read, omp: bool) -> io::Result<String> {
         .collect())
 }
 
+// A managed CLI may print its greeting before consuming stdin. Drain both
+// pipes concurrently, but publish no lines until the entire input is written.
+#[derive(Clone)]
+struct Submission {
+    tx: Sender<Event>,
+    early: Option<Arc<std::sync::Mutex<Option<Vec<Event>>>>>,
+}
+impl Submission {
+    fn new(tx: Sender<Event>, managed: bool) -> Self {
+        Self {
+            tx,
+            early: managed.then(|| Arc::new(std::sync::Mutex::new(Some(Vec::new())))),
+        }
+    }
+    fn send(&self, event: Event) -> io::Result<()> {
+        self.tx
+            .blocking_send(event)
+            .map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
+    fn output(&self, event: Event) -> io::Result<()> {
+        if let Some(queue) = &self.early
+            && let Some(frames) = queue.lock().map_err(|_| io::ErrorKind::Other)?.as_mut()
+        {
+            if frames.len() >= 16_384 {
+                return Err(io::ErrorKind::FileTooLarge.into());
+            }
+            frames.push(event);
+            return Ok(());
+        }
+        self.send(event)
+    }
+    fn submit(&self, stdin: &mut impl Write, input: &[u8], wire: &Wire) -> io::Result<()> {
+        stdin.write_all(input)?;
+        stdin.flush()?;
+        if let Some(queue) = &self.early {
+            let mut guard = queue.lock().map_err(|_| io::ErrorKind::Other)?;
+            let frames = guard.take().ok_or(io::ErrorKind::InvalidInput)?;
+            self.send(wire.event("dispatched", json!({}), false))?;
+            for frame in frames {
+                self.send(frame)?;
+            }
+        }
+        Ok(())
+    }
+}
 fn lines(
     wire: &Wire,
-    tx: Sender<Event>,
+    tx: Submission,
     stdout: impl Read,
     mut rpc: Option<std::sync::mpsc::Sender<()>>,
 ) -> io::Result<()> {
@@ -511,8 +556,7 @@ fn lines(
             if !rest.is_empty() {
                 frame["more"] = json!(true);
             }
-            tx.blocking_send(wire.event("line", frame, false))
-                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            tx.output(wire.event("line", frame, false))?;
             if rest.is_empty() {
                 break;
             }
@@ -540,10 +584,6 @@ fn run(
     let monitor = (|| -> io::Result<()> {
         tree.start(&child, &mut lease, &record)?;
         wire.started(tx)?;
-        if wire.binding.is_some() {
-            tx.blocking_send(wire.event("dispatched", json!({}), false))
-                .map_err(|_| io::ErrorKind::BrokenPipe)?;
-        }
         if cancel.load(Ordering::Acquire) {
             return Err(io::ErrorKind::Interrupted.into());
         }
@@ -551,7 +591,9 @@ fn run(
         let stderr = child.stderr.take().unwrap();
         let mut stdin = child.stdin.take().unwrap();
         let key = wire.clone();
-        let sender = tx.clone();
+        let receipt = wire.clone();
+        let submission = Submission::new(tx.clone(), wire.binding.is_some());
+        let sender = submission.clone();
         let failed = Arc::new(AtomicBool::new(false));
         let flag = failed.clone();
         let (close, wait) = std::sync::mpsc::channel();
@@ -573,7 +615,7 @@ fn run(
         })?);
         let flag = failed.clone();
         writer = Some(thread::Builder::new().spawn(move || {
-            if let Err(e) = stdin.write_all(input.as_bytes()) {
+            if let Err(e) = submission.submit(&mut stdin, input.as_bytes(), &receipt) {
                 flag.store(true, Ordering::Release);
                 return Err(e);
             }
@@ -606,7 +648,7 @@ fn run(
     let written = writer.unwrap().join().is_ok_and(|r| r.is_ok());
     drained.map_err(|_| io::ErrorKind::Other)??;
     let stderr = diagnostic.map_err(|_| io::ErrorKind::Other)??;
-    if !written && status.success() {
+    if !written && (wire.binding.is_some() || status.success()) {
         return Err(io::ErrorKind::BrokenPipe.into());
     }
     Ok(exit_result(status, stderr))
@@ -682,6 +724,30 @@ mod output_tests {
         );
     }
     #[test]
+    fn managed_output_follows_complete_input_and_never_acknowledges_a_short_write() {
+        let wire = Wire {
+            id: "request".into(),
+            binding: Some(json!({})),
+            spawned: true,
+            evidence: None,
+            stopped: None,
+        };
+        let (tx, mut rx) = mpsc::channel(8);
+        let failed = Submission::new(tx.clone(), true);
+        lines(&wire, failed.clone(), &b"not delivered\n"[..], None).unwrap();
+        assert!(failed.submit(&mut &mut [0u8; 1][..], b"ab", &wire).is_err());
+        assert!(rx.try_recv().is_err());
+        let active = Submission::new(tx, true);
+        lines(&wire, active.clone(), &b"hello\n"[..], None).unwrap();
+        assert!(rx.try_recv().is_err());
+        active.submit(&mut Vec::new(), b"ab", &wire).unwrap();
+        lines(&wire, active, &b"after\n"[..], None).unwrap();
+        let mut next = || serde_json::from_slice::<Value>(&rx.try_recv().unwrap().0).unwrap();
+        assert_eq!(next()["type"], "session.dispatched.v1");
+        assert_eq!(next()["line"], "hello");
+        assert_eq!(next()["line"], "after");
+    }
+    #[test]
     fn counts_utf8_bytes_and_crlf() {
         let (tx, mut rx) = mpsc::channel(16);
         let wire = Wire {
@@ -694,7 +760,7 @@ mod output_tests {
         let exact = "é".repeat(LINE_BYTES / 2);
         lines(
             &wire,
-            tx.clone(),
+            Submission::new(tx.clone(), false),
             format!("{exact}\r\n\nlast").as_bytes(),
             None,
         )
@@ -705,9 +771,14 @@ mod output_tests {
         }
         assert_eq!(count, 6);
         assert_eq!(
-            lines(&wire, tx, format!("{exact}x").as_bytes(), None)
-                .unwrap_err()
-                .kind(),
+            lines(
+                &wire,
+                Submission::new(tx, false),
+                format!("{exact}x").as_bytes(),
+                None
+            )
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::FileTooLarge
         );
     }
