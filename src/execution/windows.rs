@@ -81,10 +81,36 @@ impl Tree {
         Ok(child.try_wait()?.is_some())
     }
 
-    pub fn stop(&self, _: &Child) {
-        // SAFETY: only this session's job, never a process looked up by PID.
+    pub fn stop(&self, _: &Child) -> io::Result<()> {
+        // Job termination is asynchronous. Keep the handle alive until the kernel
+        // confirms that all children (including descendants holding pipes) exited.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        // SAFETY: query only our non-inherited job with its exact accounting layout.
         unsafe {
-            TerminateJobObject(self.0.as_raw_handle(), 1);
+            let handle = self.0.as_raw_handle();
+            if TerminateJobObject(handle, 1) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            loop {
+                let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+                if QueryInformationJobObject(
+                    handle,
+                    JobObjectBasicAccountingInformation,
+                    std::ptr::from_mut(&mut info).cast(),
+                    size_of_val(&info) as u32,
+                    std::ptr::null_mut(),
+                ) == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                if info.ActiveProcesses == 0 {
+                    return Ok(());
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 }

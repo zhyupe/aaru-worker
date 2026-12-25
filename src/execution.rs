@@ -83,6 +83,26 @@ struct Wire {
     spawned: bool,
 }
 impl Wire {
+    fn terminal(&self, outcome: io::Result<Value>) -> Event {
+        let error = match outcome {
+            Ok(result) => return self.event("done", json!({"result":result}), true),
+            Err(error) => error,
+        };
+        let mut failure = if error.kind() == io::ErrorKind::FileTooLarge {
+            json!({"status":413,"code":"WORKER_OUTPUT_LIMIT","message":"Worker output exceeded its limit"})
+        } else {
+            json!({"status":502,"code":"WORKER_TASK_FAILED","message":"Worker execution failed"})
+        };
+        if self.binding.is_some() {
+            failure["notDispatched"] = json!(!self.spawned);
+            self.event("error", failure, true)
+        } else {
+            failure["type"] = json!("task.error");
+            failure["id"] = json!(self.id);
+            Event(failure.to_string().into_bytes(), Some(self.id.clone()))
+        }
+    }
+
     fn event(&self, kind: &str, mut frame: Value, done: bool) -> Event {
         frame["id"] = json!(self.id);
         frame["type"] = json!(format!(
@@ -193,36 +213,23 @@ impl Executor {
             binding: request.get("executionBinding").cloned(),
             spawned: false,
         };
-        let handle =
-            thread::Builder::new()
-                .spawn(move || {
-                    let result = (|| {
-                        if !config.current() || stop.load(Ordering::Acquire) {
-                            return Err(io::ErrorKind::Interrupted.into());
-                        }
-                        {
-                            config.prepare_turn(&dir, &request, &stop)?;
-                        }
-                        if stop.load(Ordering::Acquire) || !config.current() {
-                            return Err(io::ErrorKind::Interrupted.into());
-                        }
-                        run(&mut wire, &tx, &stop, lease, cmd, input, omp)
-                    })();
-                    drop(session_dir);
-                    drop(workspace);
-                    let done = match result {
-                    Ok(result) => wire.event("done", json!({"result":result}), true),
-                    Err(_) if wire.binding.is_some() => wire.event("error", json!({
-                        "status":500, "code":"WORKER_EXECUTION_FAILED",
-                        "message":"Worker execution failed", "notDispatched":!wire.spawned
-                    }), true),
-                    Err(_) => wire.event("done", json!({
-                        "result":{"exitCode":1,"signal":null,"stderr":"Worker execution failed"}
-                    }), true)
-                };
-                    let _ = tx.blocking_send(done);
-                })
-                .map_err(|_| 500u16)?;
+        let handle = thread::Builder::new()
+            .spawn(move || {
+                let result = (|| {
+                    if !config.current() || stop.load(Ordering::Acquire) {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    config.prepare_turn(&dir, &request, &stop)?;
+                    if stop.load(Ordering::Acquire) || !config.current() {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    run(&mut wire, &tx, &stop, lease, cmd, input, omp)
+                })();
+                drop(session_dir);
+                drop(workspace);
+                let _ = tx.blocking_send(wire.terminal(result));
+            })
+            .map_err(|_| 500u16)?;
         self.jobs.insert(
             id.to_owned(),
             Job {
@@ -278,6 +285,50 @@ fn close_input(line: &str, v2: &mut bool) -> bool {
     }
 }
 
+const LINE_BYTES: usize = 512 * 1024;
+const OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+fn diagnostic(mut reader: impl Read, omp: bool) -> io::Result<String> {
+    use std::sync::LazyLock;
+    static SENSITIVE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+        r"(?i)aaru_m1_|bearer\s|gh[pousr]_|github_pat_|sk-|AIza|\d{7,12}:|api[_-]?key|secret|token|password|localhost|::1|\d+\.\d+\.\d+\.\d+|[/\\]|@"
+    ).unwrap()
+    });
+    let mut data = Vec::new();
+    reader
+        .by_ref()
+        .take(OUTPUT_BYTES as u64 + 1)
+        .read_to_end(&mut data)?;
+    if data.len() > OUTPUT_BYTES {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    let text = String::from_utf8_lossy(&data);
+    let last = text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if last.is_empty() {
+        return Ok(String::new());
+    }
+    if omp
+        || text.contains("PRIVATE KEY-----")
+        || SENSITIVE.is_match(last)
+        || last.chars().any(char::is_control)
+    {
+        return Ok("UNKNOWN".to_owned());
+    }
+    Ok(last
+        .chars()
+        .scan(0, |n, c| {
+            *n += c.len_utf16();
+            (*n <= 4000).then_some(c)
+        })
+        .collect())
+}
+
 fn lines(
     wire: &Wire,
     tx: Sender<Event>,
@@ -286,12 +337,12 @@ fn lines(
 ) -> io::Result<()> {
     let mut v2 = false;
     let mut reader = BufReader::new(stdout);
-    const LIMIT: u64 = 16 * 1024 * 1024;
+    let mut total = 0usize;
     loop {
         let mut data = Vec::new();
         if reader
             .by_ref()
-            .take(LIMIT + 2)
+            .take(LINE_BYTES as u64 + 2)
             .read_until(b'\n', &mut data)?
             == 0
         {
@@ -303,8 +354,9 @@ fn lines(
         if data.last() == Some(&b'\r') {
             data.pop();
         }
-        if data.len() > LIMIT as usize {
-            return Err(io::ErrorKind::InvalidData.into());
+        total += data.len() + 1;
+        if data.len() > LINE_BYTES || total > OUTPUT_BYTES {
+            return Err(io::ErrorKind::FileTooLarge.into());
         }
         let line = String::from_utf8(data).map_err(|_| io::ErrorKind::InvalidData)?;
         if rpc.is_some() && close_input(&line, &mut v2) {
@@ -355,7 +407,7 @@ fn run(
             return Err(io::ErrorKind::Interrupted.into());
         }
         let stdout = child.stdout.take().unwrap();
-        let mut stderr = child.stderr.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
         let mut stdin = child.stdin.take().unwrap();
         let key = wire.clone();
         let sender = tx.clone();
@@ -370,17 +422,13 @@ fn run(
             }
             result
         })?);
+        let flag = failed.clone();
         errors = Some(thread::Builder::new().spawn(move || {
-            let mut data = Vec::new();
-            let _ = stderr.by_ref().take(4000).read_to_end(&mut data);
-            let _ = io::copy(&mut stderr, &mut io::sink());
-            String::from_utf8_lossy(&data)
-                .chars()
-                .scan(0, |n, c| {
-                    *n += c.len_utf16();
-                    (*n <= 4000).then_some(c)
-                })
-                .collect::<String>()
+            let result = diagnostic(stderr, omp);
+            if result.is_err() {
+                flag.store(true, Ordering::Release);
+            }
+            result
         })?);
         let flag = failed.clone();
         writer = Some(thread::Builder::new().spawn(move || {
@@ -401,21 +449,19 @@ fn run(
         }
         Ok(())
     })();
-    tree.stop(&child);
-    if monitor.is_err() {
+    let stopped = tree.stop(&child);
+    if stopped.is_err() || monitor.is_err() {
         let _ = child.kill();
     }
     let status = child.wait()?;
+    stopped?;
     lease.clear()?;
     monitor?;
-    output.unwrap().join().map_err(|_| io::ErrorKind::Other)??;
-    let stderr = errors.unwrap().join().unwrap_or_default();
-    let stderr = if omp && !stderr.is_empty() {
-        "UNKNOWN".to_owned()
-    } else {
-        stderr
-    };
+    let drained = output.unwrap().join();
+    let diagnostic = errors.unwrap().join();
     let written = writer.unwrap().join().is_ok_and(|r| r.is_ok());
+    drained.map_err(|_| io::ErrorKind::Other)??;
+    let stderr = diagnostic.map_err(|_| io::ErrorKind::Other)??;
     if !written && status.success() {
         return Err(io::ErrorKind::BrokenPipe.into());
     }
@@ -443,4 +489,58 @@ fn run(
         Some(status.code().unwrap_or(1))
     };
     Ok(json!({"exitCode":code,"signal":signal,"stderr":stderr}))
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+    #[test]
+    fn bounded_redacted_last_line() {
+        assert_eq!(
+            diagnostic(&b"first\r\nlast\r\n"[..], false).unwrap(),
+            "last"
+        );
+        assert_eq!(
+            diagnostic(&b"first\nBearer sample"[..], false).unwrap(),
+            "UNKNOWN"
+        );
+        assert_eq!(
+            diagnostic(&b"-----BEGIN PRIVATE KEY-----\nopaque"[..], false).unwrap(),
+            "UNKNOWN"
+        );
+        assert_eq!(
+            diagnostic(io::repeat(b'x').take(OUTPUT_BYTES as u64 + 1), false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::FileTooLarge
+        );
+    }
+    #[test]
+    fn counts_utf8_bytes_and_crlf() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let wire = Wire {
+            id: "id".into(),
+            binding: None,
+            spawned: true,
+        };
+        let exact = "é".repeat(LINE_BYTES / 2);
+        lines(
+            &wire,
+            tx.clone(),
+            format!("{exact}\r\n\nlast").as_bytes(),
+            None,
+        )
+        .unwrap();
+        let mut count = 0;
+        while rx.try_recv().is_ok() {
+            count += 1;
+        }
+        assert_eq!(count, 6);
+        assert_eq!(
+            lines(&wire, tx, format!("{exact}x").as_bytes(), None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::FileTooLarge
+        );
+    }
 }

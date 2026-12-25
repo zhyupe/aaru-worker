@@ -36,11 +36,15 @@ impl Tree {
         Ok(waitid(WaitId::Pid(pid), W::EXITED | W::NOHANG | W::NOWAIT)?.is_some())
     }
 
-    pub fn stop(&self, child: &Child) {
+    pub fn stop(&self, child: &Child) -> io::Result<()> {
         // WNOWAIT leaves our leader unreaped and its PGID reserved.
         if let Some(pid) = Pid::from_raw(child.id() as i32) {
-            let _ = kill_process_group(pid, Signal::KILL);
+            match kill_process_group(pid, Signal::KILL) {
+                Ok(()) | Err(rustix::io::Errno::SRCH) => (),
+                Err(error) => return Err(error.into()),
+            }
         }
+        Ok(())
     }
 }
 

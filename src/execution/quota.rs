@@ -79,11 +79,12 @@ fn query(config: &Config, path: &str, cancel: &AtomicBool) -> io::Result<Vec<Val
         }
         Ok(reader)
     })();
-    tree.stop(&child);
-    if run.is_err() {
+    let stopped = tree.stop(&child);
+    if stopped.is_err() || run.is_err() {
         let _ = child.kill();
     }
     let status = child.wait()?;
+    stopped?;
     lease.clear()?;
     let bytes = run?.join().map_err(|_| io::ErrorKind::Other)??;
     if !status.success() || bytes.len() > 1024 * 1024 {

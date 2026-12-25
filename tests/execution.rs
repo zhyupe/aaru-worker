@@ -73,13 +73,14 @@ if args.iter().any(|a| a=="rpc") {
                 let mut input = std::io::stdin().lines();
                 assert!(input.next().unwrap().unwrap().contains("get_state"));
                 assert!(input.next().unwrap().unwrap().contains(r#""message":"line\nnext""#));
-                println!("{{\"type\":\"message_update\",\"data\":\"{}\"}}","x".repeat(580000));
+                println!("{{\"type\":\"message_update\",\"data\":\"{}\"}}","x".repeat(500000));
                 println!(r#"{{"type":"prompt_result","status":"completed"}}"#);
                 assert!(input.next().is_none());
                 eprintln!("private diagnostics");
                 return;
             }
             let prompt = std::io::read_to_string(std::io::stdin()).unwrap();
+            if prompt=="oversized" {println!("{}","x".repeat(580000));return;}
             let old = std::fs::read_to_string("progress").unwrap_or_default();
             std::fs::write("progress",&prompt).unwrap();
             let guard = std::fs::File::create("guard").unwrap();
@@ -206,7 +207,7 @@ if args.iter().any(|a| a=="rpc") {
                 .as_str()
                 .unwrap()
                 .len(),
-            580000
+            500000
         );
         assert!(
             read(&mut worker)["line"]
@@ -236,6 +237,13 @@ if args.iter().any(|a| a=="rpc") {
             .count(),
         2
     );
+    let mut oversized = run.clone();
+    oversized["id"] = json!(uuid());
+    oversized["prompt"] = json!("oversized");
+    send(&mut worker, &oversized);
+    let rejected = read(&mut worker);
+    assert_eq!(rejected["status"], 413, "{rejected}");
+    assert_eq!(rejected["code"], "WORKER_OUTPUT_LIMIT");
     for (field, value) in [
         ("/turn/command", json!("cmd")),
         ("/plan/scope/projectId", json!("another")),
