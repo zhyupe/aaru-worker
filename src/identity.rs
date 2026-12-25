@@ -319,10 +319,19 @@ impl Transaction {
     }
 
     fn persist(&mut self, credentials: &Credentials) -> io::Result<()> {
+        self.publish_bytes(|writer| {
+            serde_json::to_writer(writer, credentials)?;
+            Ok(())
+        })
+    }
+    fn publish_bytes(
+        &mut self,
+        write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+    ) -> io::Result<()> {
         self.verify()?;
         {
             let mut writer = BufWriter::new(self.output.take().unwrap());
-            serde_json::to_writer(&mut writer, credentials)?;
+            write(&mut writer)?;
             writer.flush()?;
             writer.get_ref().sync_all()?;
             require(Some(Entry::opened(writer.get_ref())?.checked(true)?) == self.temporary_id)?;
@@ -338,6 +347,35 @@ impl Transaction {
         self.temporary_id = None;
         Ok(())
     }
+}
+
+pub(crate) fn attachment(path: &Path, data: Option<&[u8]>) -> io::Result<Vec<u8>> {
+    const LIMIT: u64 = 10 * 1024 * 1024;
+    let dir = Directory::open(
+        path.parent().ok_or(io::ErrorKind::InvalidInput)?.to_owned(),
+        data.is_some(),
+    )?;
+    let name = path
+        .file_name()
+        .ok_or(io::ErrorKind::InvalidInput)?
+        .to_owned();
+    let target = CheckedPath::inspect(dir, name, false)?;
+    if let Some(bytes) = data {
+        require(bytes.len() <= LIMIT as usize)?;
+        if target.id.is_none() {
+            let mut tx = Transaction::begin(target, None)?;
+            tx.publish_bytes(|out| out.write_all(bytes))?;
+            return Ok(Vec::new());
+        }
+    }
+    let mut bytes = Vec::new();
+    target.open()?.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    target.verify()?;
+    require(bytes.len() <= LIMIT as usize)?;
+    if data.is_some_and(|d| d != bytes) {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    Ok(bytes)
 }
 
 impl Drop for Transaction {

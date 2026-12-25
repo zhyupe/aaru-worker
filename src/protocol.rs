@@ -71,6 +71,8 @@ enum Reply<'a> {
     #[serde(rename = "probe.result")]
     Probe {
         inventory: Inventory,
+        #[serde(rename = "ompQuota", skip_serializing_if = "Option::is_none")]
+        quota: Option<bool>,
         #[serde(rename = "ownerPolicy", skip_serializing_if = "Option::is_none")]
         owner: Option<&'a crate::identity::Policy>,
     },
@@ -116,7 +118,8 @@ pub fn respond(
     let value: &Json = serde_json::from_slice(raw).map_err(|_| PARSE_ERROR)?;
     let [kind, id, data] = loose(value, ["type", "id", "negotiation"]).ok_or(INVALID_MESSAGE)?;
     let kind = kind.and_then(text).ok_or(INVALID_MESSAGE)?;
-    let config = executor.config.as_deref();
+    let current = executor.config.clone();
+    let config = current.as_deref();
     let parse = || serde_json::from_slice::<serde_json::Value>(raw).map_err(|_| PARSE_ERROR);
     match kind.as_ref() {
         "ping" => {
@@ -156,7 +159,11 @@ pub fn respond(
                     }
                 }
             }
+            let quota = (inventory.capabilities.contains_key("omp")
+                && parse()?["ompQuota"] == true)
+                .then_some(true);
             return encode(Reply::Probe {
+                quota,
                 inventory,
                 owner: config.map(|c| &c.policy),
             });
@@ -192,6 +199,12 @@ pub fn respond(
             }
             let req = parse()?;
             let path = config.and_then(|c| c.runner(&req, &req["runnerExclusions"]));
+            if req["ompQuota"] == true
+                && let Some(binary) = path.clone()
+                && executor.quota(id, binary)
+            {
+                return Ok(None);
+            }
             Reply::Adapter {
                 id,
                 available: path.is_some(),
@@ -250,6 +263,25 @@ pub fn respond(
                         code: "WORKER_START_FAILED",
                         message: "Worker start failed",
                     },
+                }
+            }
+            Refusal::Forbidden
+                if matches!(kind, "task.upload" | "handoff.read" | "handoff.write")
+                    && config.is_some() =>
+            {
+                let input = parse()?;
+                if let Some(reply) = config.and_then(|c| c.transfer(&input)) {
+                    let bytes = serde_json::to_vec(&reply).map_err(|_| PARSE_ERROR)?;
+                    if bytes.len() > MAX_FRAME {
+                        return Err(INVALID_MESSAGE);
+                    }
+                    return Ok(Some(bytes));
+                }
+                Reply::TaskError {
+                    id,
+                    status: 403,
+                    code: "WORKER_SCOPE_FORBIDDEN",
+                    message: "Worker file access denied",
                 }
             }
             Refusal::Forbidden => Reply::TaskError {

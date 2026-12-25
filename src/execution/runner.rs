@@ -59,13 +59,24 @@ impl Config {
         }
         let bin = self.runner(turn, &req["runnerExclusions"])?;
         let readonly = turn["writeMode"] == "readonly";
-        if req.get("additional").is_some() || (!readonly && plan["kind"] == "triage") {
+        if req.get("additional").is_some_and(|list| {
+            readonly
+                || !list.as_array().is_some_and(|entries| {
+                    entries.iter().all(|item| {
+                        plan["repos"].as_array().is_some_and(|repos| {
+                            repos.iter().any(|repo| {
+                                repo["read"] != true && repo["repoSlug"] == item["repo"]
+                            })
+                        })
+                    })
+                })
+        }) || (!readonly && plan["kind"] == "triage")
+        {
             return None;
         }
         for repo in plan["repos"].as_array()? {
             let source = Path::new(repo["sourceDir"].as_str()?);
-            if (!readonly && repo["read"] != true)
-                || !source.is_absolute()
+            if !source.is_absolute()
                 || !self
                     .policy
                     .allowed_roots

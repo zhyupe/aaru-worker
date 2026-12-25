@@ -118,7 +118,7 @@ impl Config {
     /// Only agent-bound nodes without a pin table may resolve a runner by name.
     /// A missing entry in an explicit table is a denial, never a PATH lookup.
     pub fn runner(&self, turn: &Value, exclusions: &Value) -> Option<String> {
-        if self.policy.allowed_roots.is_empty() || turn["ompQuota"] == true {
+        if self.policy.allowed_roots.is_empty() {
             return None;
         }
         let kind = turn["adapterKind"].as_str()?;

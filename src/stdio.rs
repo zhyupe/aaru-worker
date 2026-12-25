@@ -1,7 +1,4 @@
-use crate::{
-    IO_LIMIT, Session, TICK,
-    protocol::{MAX_CONTROL, MAX_FRAME},
-};
+use crate::{IO_LIMIT, Session, TICK, protocol::MAX_FRAME};
 use std::{
     fs::File,
     io::{self, Read, Write},
@@ -64,7 +61,7 @@ fn writer() -> Result<impl Fn(Vec<u8>, Instant) -> Result<(), &'static str>, &'s
         }
     });
     Ok(move |bytes: Vec<u8>, deadline: Instant| {
-        if bytes.len() > MAX_CONTROL {
+        if bytes.len() > MAX_FRAME {
             return Err(INVALID);
         }
         tx.try_send(bytes).map_err(|_| CLOSED)?;

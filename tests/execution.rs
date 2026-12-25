@@ -56,7 +56,12 @@ fn reconnect_workspace_cancellation_and_isolation() {
         fn main() {
             assert!(!std::env::args().any(|s| s=="resume"));
             let args:Vec<_> = std::env::args().collect();
-            if args.iter().any(|a| a=="rpc") {
+            if args.iter().any(|a|a=="usage"){
+assert_eq!(&args[1..], &["usage","--json","--redact","--no-extensions"]);
+println!(r#"{{"reports":[{{"limits":[{{"amount":{{"remainingFraction":0.25}}}}]}}]}}"#);
+return;
+}
+if args.iter().any(|a| a=="rpc") {
                 for flag in ["--no-extensions","--no-lsp","--no-pty","--session-dir","priority"] {
                     assert!(args.iter().any(|s| s==flag));
                 }
@@ -109,6 +114,12 @@ fn reconnect_workspace_cancellation_and_isolation() {
         read(&mut worker)["inventory"]["capabilities"]["codex"],
         "pinned"
     );
+    send(
+        &mut worker,
+        &json!({"type":"probe.adapter","id":uuid(),"adapterKind":"omp","ompQuota":true}),
+    );
+    let quota = read(&mut worker);
+    assert_eq!(quota["limits"][0]["remainingPercent"], 25., "{quota}");
     let mut run = json!({"type":"session.run","id":uuid(),"sessionId":uuid(),
         "plan":{"scope":{"projectId":"p","taskId":"t","profileId":"a"},"workspaceDir":work,"repos":[],"branch":"test"},
         "turn":{"writeMode":"write","adapterKind":"codex","command":bin,"vendorSessionId":uuid()},"prompt":"wait"});
@@ -125,7 +136,7 @@ fn reconnect_workspace_cancellation_and_isolation() {
             .read_dir()
             .unwrap()
             .flatten()
-            .filter(|e| e.path().extension().unwrap() == "pid")
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "pid"))
             .count()
     };
     let mut rpc = run.clone();
@@ -136,7 +147,7 @@ fn reconnect_workspace_cancellation_and_isolation() {
         if round == 1 {
             send(
                 &mut worker,
-                &json!({"type":"probe","managementTurnProtocol":1}),
+                &json!({"type":"probe","managementTurnProtocol":1,"ompQuota":true}),
             );
             assert_eq!(read(&mut worker)["inventory"]["managementTurnProtocol"], 1);
             rpc["type"] = json!("session.run.v1");

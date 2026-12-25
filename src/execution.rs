@@ -1,7 +1,10 @@
 mod discovery;
+mod files;
+mod quota;
 mod runner;
 #[cfg(unix)]
 mod unix;
+mod workspace;
 #[cfg(unix)]
 use unix::Tree;
 #[cfg(windows)]
@@ -106,7 +109,9 @@ impl Executor {
             return Err(429);
         }
         let (mut cmd, input, dir) = config.invocation(&request).ok_or(403u16)?;
+        let root = identity::session_directory(&dir).map_err(|_| 403u16)?;
         let workspace = identity::workspace(&dir, &mut cmd).map_err(|_| 403u16)?;
+        drop(root);
         let scope = &request["plan"]["scope"];
         let task = format!(
             "{}/{}",
@@ -144,7 +149,10 @@ impl Executor {
         };
         let handle = thread::Builder::new()
             .spawn(move || {
-                let result = run(&mut wire, &tx, &stop, lease, cmd, input, omp);
+                let result = workspace::prepare(&request["plan"],&dir,request["turn"]["writeMode"]=="write").and_then(|()| {
+ if stop.load(Ordering::Acquire) {return Err(io::ErrorKind::Interrupted.into());}
+ run(&mut wire, &tx, &stop, lease, cmd, input, omp)
+});
                 drop(session_dir);
                 drop(workspace);
                 let done=match result {
