@@ -98,11 +98,23 @@ Snapshots stay read-only. Edits remain private until successful exit and
 process-tree cleanup. A changed baseline prevents publication. Keep the
 original request ID for reconciliation after disconnect.
 
+### Isolated ACP sessions
+
+When both parties negotiate `acpPipeVersions: [1]` and read views, a new
+read-only work turn can launch the fixed `agy acp` command. Pin the
+executable as `antigravity` in pinned policies. The Server runs the same
+ACP adapter over stdio and WebSocket, using the private working directory
+reported at startup. This capability does not authorize triage, writes,
+session restoration, or additional command arguments.
+
 ### Owner-managed terminals
 
-The Worker accepts a separate `terminalVersions: [1]` offer. A successful
-terminal probe requires an owner file at `<state>/workers/terminal.json`
-and a working ConPTY or Linux PTY inside the isolated process boundary.
+The Worker accepts a separate `terminalVersions: [1]` offer. The probe
+reports platform support for a working ConPTY or Linux PTY within an
+isolated process tree with protected writes and resource coordination.
+Starting a terminal also requires an owner grant in `<state>/workers/terminal.json`.
+A missing or mismatched grant returns 403 RUNNER_NOT_AUTHORIZED. An
+authorized request without platform support returns 409 WORKER_CAPABILITY_UNAVAILABLE.
 The state directory is the configured stdio state or the remote Worker's
 Aaru home. Keep the file outside task roots with owner-only permissions
 (mode 0600 on Linux). It contains an array of objects with these fields.

@@ -219,7 +219,7 @@ impl Executor {
             let mut tools=None;
             if proof["pipe"]==true&&let Ok(coordinator)=config.coordinator(){
                 if verified {proof["protectedWrites"]=json!(true);proof["fileEditVersion"]=json!(1);}
-                if verified && pty && config.terminal_file().is_ok() && crate::isolation::terminal::probe(&config.records).is_ok() && config.current(){proof["pty"]=json!(true);}
+                if verified && pty && crate::isolation::terminal::probe(&config.records).is_ok() && config.current(){proof["pty"]=json!(true);}
                 if views && acp {proof["acpPipeVersion"]=json!(1);}
                 if views {proof["readViewVersion"]=json!(1);}
                 proof["resourceCoordinator"]=json!("node-v1");

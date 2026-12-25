@@ -352,10 +352,17 @@ pub fn respond(
             let tool = executor.claim_tools(id, now);
             let (status, code) = if !requests::exec_start(value) {
                 (400, "INVALID_WORKER_TASK")
-            } else if config.is_none_or(|cfg| {
-                cfg.directory(&request["plan"]).is_none() || !cfg.authorize_start(&mut request)
-            }) {
+            } else if config.is_none_or(|cfg| cfg.directory(&request["plan"]).is_none()) {
                 (403, "WORKER_SCOPE_FORBIDDEN")
+            } else if config.is_none_or(|cfg| !cfg.authorize_start(&mut request)) {
+                (
+                    403,
+                    if request["mode"] == "pty" {
+                        "RUNNER_NOT_AUTHORIZED"
+                    } else {
+                        "WORKER_SCOPE_FORBIDDEN"
+                    },
+                )
             } else {
                 #[cfg(any(windows, target_os = "linux"))]
                 if executor.read_pipes
