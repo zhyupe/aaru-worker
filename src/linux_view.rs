@@ -58,6 +58,7 @@ pub struct Process {
     child: Child,
     unit: String,
     finished: bool,
+    terminal: Option<fs::File>,
 }
 
 impl View {
@@ -104,6 +105,12 @@ impl View {
     /// The caller supplies a pinned binary staged as runtime/runner and its fixed template.
     /// Never pass the path to the actual checkout as the writable mount.
     pub fn launch(&self, args: &[String]) -> io::Result<Process> {
+        self.start(args, None)
+    }
+    pub fn launch_pty(&self, args: &[String], cols: u16, rows: u16) -> io::Result<Process> {
+        self.start(args, Some((cols, rows)))
+    }
+    fn start(&self, args: &[String], dimensions: Option<(u16, u16)>) -> io::Result<Process> {
         let unit = format!("aaru-run-{}.scope", Uuid::new_v4());
         let program = self.root.join("runtime/runner");
         let m = fs::symlink_metadata(&program)?;
@@ -131,7 +138,11 @@ impl View {
             "--unshare-user",
             "--unshare-all",
             "--disable-userns",
-            "--new-session",
+        ]);
+        if dimensions.is_none() {
+            cmd.arg("--new-session");
+        }
+        cmd.args([
             "--die-with-parent",
             "--cap-drop",
             "ALL",
@@ -200,11 +211,25 @@ impl View {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        let terminal = if let Some((cols, rows)) = dimensions {
+            let (master, slave) = open_terminal(cols, rows)?;
+            cmd.stdin(slave.try_clone()?)
+                .stdout(slave.try_clone()?)
+                .stderr(slave);
+            Some(master)
+        } else {
+            None
+        };
         let parent = rustix::process::getpid();
         // SAFETY: this code uses only async-signal-safe kernel calls after fork.
         unsafe {
             cmd.pre_exec(move || {
                 use rustix::process::*;
+                if dimensions.is_some()
+                    && (libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0)
+                {
+                    return Err(io::Error::last_os_error());
+                }
                 set_parent_process_death_signal(Some(Signal::KILL))?;
                 if getppid() != Some(parent) {
                     return Err(io::ErrorKind::Interrupted.into());
@@ -216,6 +241,7 @@ impl View {
             unit,
             child: cmd.spawn()?,
             finished: false,
+            terminal,
         })
     }
 }
@@ -329,5 +355,79 @@ impl Drop for Process {
         if !self.finished {
             let _ = self.terminate();
         }
+    }
+}
+fn size(cols: u16, rows: u16) -> io::Result<libc::winsize> {
+    require((1..=500).contains(&cols) && (1..=500).contains(&rows))?;
+    Ok(libc::winsize {
+        ws_col: cols,
+        ws_row: rows,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    })
+}
+
+fn open_terminal(cols: u16, rows: u16) -> io::Result<(fs::File, fs::File)> {
+    use std::os::fd::FromRawFd;
+    let size = size(cols, rows)?;
+    let flags = libc::O_CLOEXEC | libc::O_RDWR | libc::O_NOCTTY;
+    // SAFETY: each successful call transfers one new fd, opened close-on-exec.
+    // TIOCGPTPEER obtains the paired slave directly, without reopening a name.
+    unsafe {
+        let fd = libc::posix_openpt(flags);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let master = fs::File::from_raw_fd(fd);
+        if libc::grantpt(fd) < 0
+            || libc::unlockpt(fd) < 0
+            || libc::ioctl(fd, libc::TIOCSWINSZ, &size) < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let slave = libc::ioctl(fd, libc::TIOCGPTPEER, flags);
+        if slave < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((master, fs::File::from_raw_fd(slave)))
+    }
+}
+pub struct Output(fs::File);
+impl Read for Output {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.0.read(buf) {
+            Err(e) if e.raw_os_error() == Some(libc::EIO) => Ok(0),
+            result => result,
+        }
+    }
+}
+impl Process {
+    pub fn terminal(&self) -> io::Result<(fs::File, Output, io::Empty)> {
+        let master = self.terminal.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
+        Ok((
+            master.try_clone()?,
+            Output(master.try_clone()?),
+            io::empty(),
+        ))
+    }
+    pub fn resize(
+        &self,
+        cols: u16,
+        rows: u16,
+    ) -> io::Result<impl FnOnce() -> io::Result<()> + Send + use<>> {
+        use std::os::fd::AsRawFd;
+        let master = self
+            .terminal
+            .as_ref()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .try_clone()?;
+        let size = size(cols, rows)?;
+        Ok(move || {
+            // SAFETY: the owned master stays open until this operation finishes.
+            if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &size) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })
     }
 }

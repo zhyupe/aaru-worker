@@ -85,7 +85,12 @@ struct Packet {
     stream: Stream,
     data: Vec<u8>,
 }
-type Input = (u64, Option<Vec<u8>>);
+enum Operation {
+    Data(Vec<u8>),
+    Resize(Box<dyn FnOnce() -> io::Result<()> + Send>),
+    End,
+}
+type Input = (u64, Operation);
 pub struct Duplex {
     input: Option<SyncSender<Input>>,
     consumed: Receiver<Result<u64, Fault>>,
@@ -166,16 +171,16 @@ impl Duplex {
         thread::Builder::new().spawn(move || reader(stderr, Stream::Stderr, err))?;
         thread::Builder::new().spawn(move || {
             while let Ok((seq, data)) = rx.recv() {
-                let Some(data) = data else {
-                    drop(writer);
-                    let _ = ack.send(Ok(seq));
-                    return;
+                let written = match data {
+                    Operation::End => {
+                        drop(writer);
+                        let _ = ack.send(Ok(seq));
+                        return;
+                    }
+                    Operation::Data(data) => writer.write_all(&data).and_then(|()| writer.flush()),
+                    Operation::Resize(change) => change(),
                 };
-                if writer
-                    .write_all(&data)
-                    .and_then(|()| writer.flush())
-                    .is_err()
-                {
+                if written.is_err() {
                     let _ = ack.send(Err(Fault::Broken));
                     return;
                 }
@@ -213,7 +218,26 @@ impl Duplex {
         } else {
             None
         };
-        let len = data.as_ref().map_or(0, Vec::len);
+        self.enqueue(seq, data.map_or(Operation::End, Operation::Data), now)
+    }
+    pub fn resize(
+        &mut self,
+        seq: u64,
+        change: impl FnOnce() -> io::Result<()> + Send + 'static,
+        now: Instant,
+    ) -> Result<(), Fault> {
+        self.enqueue(seq, Operation::Resize(Box::new(change)), now)
+    }
+    fn enqueue(&mut self, seq: u64, data: Operation, now: Instant) -> Result<(), Fault> {
+        if seq != self.inbound.sent || self.input.is_none() {
+            return Err(Fault::State);
+        }
+        let end = matches!(data, Operation::End);
+        let len = if let Operation::Data(bytes) = &data {
+            bytes.len()
+        } else {
+            0
+        };
         if !self.inbound.permits(len) {
             return Err(Fault::State);
         }
@@ -227,7 +251,7 @@ impl Duplex {
             .map_err(|_| Fault::Broken)?;
         self.inbound.charge(len, now)?;
         self.total += len;
-        if payload.is_none() {
+        if end {
             self.input.take();
         }
         Ok(())

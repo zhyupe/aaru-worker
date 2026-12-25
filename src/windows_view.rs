@@ -17,7 +17,7 @@ use windows_sys::Win32::{
         HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     Security::{Authorization::*, Isolation::*, *},
-    System::{JobObjects::*, Threading::*},
+    System::{Console::*, JobObjects::*, Threading::*},
 };
 
 fn check(value: i32) -> io::Result<()> {
@@ -273,15 +273,51 @@ fn quote(arg: &str) -> String {
     out
 }
 
+struct Console(HPCON);
+fn size(cols: u16, rows: u16) -> io::Result<COORD> {
+    if !(1..=500).contains(&cols) || !(1..=500).contains(&rows) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(COORD {
+        X: cols as i16,
+        Y: rows as i16,
+    })
+}
+fn succeeded(hr: i32) -> io::Result<()> {
+    if hr < 0 {
+        Err(io::Error::from_raw_os_error(hr & 65535))
+    } else {
+        Ok(())
+    }
+}
+impl Drop for Console {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from CreatePseudoConsole and has one owner.
+        unsafe { ClosePseudoConsole(self.0) }
+    }
+}
 pub struct Process {
     job: OwnedHandle,
+    console: Option<std::sync::Arc<Console>>,
     _profile: Sid,
     process: OwnedHandle,
     pipes: Option<(io::PipeWriter, io::PipeReader, io::PipeReader)>,
 }
 impl View {
     pub fn launch(self, args: &[String]) -> io::Result<Process> {
-        let program = self.root.join("runtime/runner.exe");
+        self.start(args, None)
+    }
+    pub fn launch_pty(self, args: &[String], cols: u16, rows: u16) -> io::Result<Process> {
+        self.start(args, Some(size(cols, rows)?))
+    }
+    fn start(self, args: &[String], dimensions: Option<COORD>) -> io::Result<Process> {
+        let program = if dimensions.is_some() {
+            let helper = self.root.join("runtime/terminal-host.exe");
+            fs::copy(std::env::current_exe()?, &helper)?;
+            helper
+        } else {
+            self.root.join("runtime/runner.exe")
+        };
         if program.canonicalize()? != program {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -293,6 +329,7 @@ impl View {
         let cwd = native(&self.root.join("input"))?;
         let mut line = wide(
             std::iter::once("runner.exe".to_owned())
+                .chain(dimensions.map(|_| "--internal-pty-host".to_owned()))
                 .chain(args.iter().map(|a| quote(a)))
                 .collect::<Vec<_>>()
                 .join(" "),
@@ -350,24 +387,42 @@ impl View {
             };
             let mut attrs = attributes(3)?;
             let list = attrs.0.as_mut_ptr().cast();
-            for h in streams {
-                check(SetHandleInformation(
-                    h,
-                    HANDLE_FLAG_INHERIT,
-                    HANDLE_FLAG_INHERIT,
+            let console = if let Some(dimensions) = dimensions {
+                let mut h = 0;
+                succeeded(CreatePseudoConsole(
+                    dimensions, streams[0], streams[1], 0, &mut h,
                 ))?;
-            }
+                Some(std::sync::Arc::new(Console(h)))
+            } else {
+                None
+            };
+            let io_attr = if let Some(c) = &console {
+                (
+                    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                    c.0 as *const std::ffi::c_void,
+                    size_of::<HPCON>(),
+                )
+            } else {
+                for h in streams {
+                    check(SetHandleInformation(
+                        h,
+                        HANDLE_FLAG_INHERIT,
+                        HANDLE_FLAG_INHERIT,
+                    ))?;
+                }
+                (
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                    streams.as_ptr().cast(),
+                    size_of_val(&streams),
+                )
+            };
             for (attr, ptr, size) in [
                 (
                     PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
                     std::ptr::from_ref(&capabilities).cast(),
                     size_of_val(&capabilities),
                 ),
-                (
-                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                    streams.as_ptr().cast(),
-                    size_of_val(&streams),
-                ),
+                io_attr,
                 (
                     PROC_THREAD_ATTRIBUTE_JOB_LIST,
                     std::ptr::from_ref(&handle).cast(),
@@ -387,9 +442,11 @@ impl View {
             let mut startup = STARTUPINFOEXW::default();
             startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
             startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-            startup.StartupInfo.hStdInput = streams[0];
-            startup.StartupInfo.hStdOutput = streams[1];
-            startup.StartupInfo.hStdError = streams[2];
+            if console.is_none() {
+                startup.StartupInfo.hStdInput = streams[0];
+                startup.StartupInfo.hStdOutput = streams[1];
+                startup.StartupInfo.hStdError = streams[2];
+            }
             startup.lpAttributeList = list;
             let mut pi = PROCESS_INFORMATION::default();
             check(CreateProcessW(
@@ -397,8 +454,14 @@ impl View {
                 line.as_mut_ptr(),
                 null(),
                 null(),
-                1,
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                i32::from(console.is_none()),
+                EXTENDED_STARTUPINFO_PRESENT
+                    | CREATE_UNICODE_ENVIRONMENT
+                    | if console.is_some() {
+                        0
+                    } else {
+                        CREATE_NO_WINDOW
+                    },
                 environment.as_ptr().cast(),
                 cwd.as_ptr(),
                 &startup.StartupInfo,
@@ -407,6 +470,7 @@ impl View {
             .map_err(|e| io::Error::new(e.kind(), format!("container launch: {e}")))?;
             drop(OwnedHandle::from_raw_handle(pi.hThread));
             Ok(Process {
+                console,
                 job,
                 _profile: self.sid,
                 process: OwnedHandle::from_raw_handle(pi.hProcess),
@@ -449,6 +513,20 @@ impl Process {
             }
         }
         Ok(())
+    }
+    pub fn resize(
+        &self,
+        cols: u16,
+        rows: u16,
+    ) -> io::Result<impl FnOnce() -> io::Result<()> + Send + use<>> {
+        let console =
+            std::sync::Arc::downgrade(self.console.as_ref().ok_or(io::ErrorKind::InvalidInput)?);
+        let target = size(cols, rows)?;
+        Ok(move || {
+            let console = console.upgrade().ok_or(io::ErrorKind::BrokenPipe)?;
+            // SAFETY: this reference prevents close during the synchronous resize.
+            succeeded(unsafe { ResizePseudoConsole(console.0, target) })
+        })
     }
     pub fn pipes(&mut self) -> io::Result<(io::PipeWriter, io::PipeReader, io::PipeReader)> {
         self.pipes.take().ok_or(io::ErrorKind::BrokenPipe.into())
@@ -495,6 +573,7 @@ impl Process {
             }
             let mut code = 0;
             check(GetExitCodeProcess(self.process.as_raw_handle(), &mut code))?;
+            drop(self.console.take());
             Ok(code)
         }
     }

@@ -42,6 +42,20 @@ impl Session {
 
 fn run() -> Result<(), &'static str> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(windows)]
+    if args.first().is_some_and(|x| x == "--internal-pty-host") {
+        return isolation::terminal::host(&args[1..]).map_err(|_| "Terminal host failed");
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    if args.len() == 1 && args[0] == "--self-test-pty" {
+        return isolation::terminal::probe(&std::env::temp_dir())
+            .map_err(|_| "Worker PTY unavailable");
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    if args.len() == 1 && args[0] == "--internal-pty-check" {
+        isolation::terminal::child().map_err(|_| "Invalid terminal")?;
+        std::process::exit(17)
+    }
     #[cfg(any(windows, target_os = "linux"))]
     if args.len() == 1 && args[0] == "--self-test-file-view" {
         return isolation::probe_view(&std::env::temp_dir(), true)
