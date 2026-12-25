@@ -87,23 +87,12 @@ impl Config {
                 return None;
             }
             let key = uuid::Uuid::try_parse(id.as_str()?).ok()?;
-            let root = self.records.parent()?.join("node-coordinator");
-            let coordinator = self
-                .coordinator
-                .get_or_init(|| identity::Coordinator::open(root));
-            use sha2::{Digest, Sha256};
-            let scope = format!(
-                "{:x}",
-                Sha256::digest(serde_json::to_vec(&(&self.node_id, &self.records, req)).ok()?)
-            );
-            let outcome = coordinator
-                .as_ref()
-                .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))
-                .and_then(|service| {
-                    service.publish(key, scope, &path, &bytes, cancel, || {
-                        self.current() && self.directory(plan).as_ref() == Some(&dir)
-                    })
-                });
+            let scope = self.operation_scope(req).ok()?;
+            let outcome = self.coordinator().and_then(|service| {
+                service.publish(key, scope, &path, &bytes, cancel, || {
+                    self.current() && self.directory(plan).as_ref() == Some(&dir)
+                })
+            });
             match outcome {
                 Ok(_) => {
                     Some(json!({"type":if upload{"task.uploaded"}else{"handoff.written"},"id":id}))

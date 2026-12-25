@@ -37,6 +37,31 @@ pub struct Config {
     pub(crate) home: Option<PathBuf>,
 }
 
+impl Config {
+    fn coordinator(&self) -> io::Result<&identity::Coordinator> {
+        let root = self
+            .records
+            .parent()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .join("node-coordinator");
+        self.coordinator
+            .get_or_init(|| identity::Coordinator::open(root))
+            .as_ref()
+            .map_err(|_| io::ErrorKind::WouldBlock.into())
+    }
+    fn operation_scope(&self, request: &Value) -> io::Result<String> {
+        use sha2::{Digest, Sha256};
+        Ok(format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&(
+                &self.node_id,
+                &self.records,
+                request
+            ))?)
+        ))
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Record {
     pub key: String,
@@ -176,12 +201,7 @@ impl Executor {
                             return Err(io::ErrorKind::Interrupted.into());
                         }
                         {
-                            let _guard = config.lock_workspace(&dir)?;
-                            workspace::prepare(
-                                &request["plan"],
-                                &dir,
-                                request["turn"]["writeMode"] == "write",
-                            )?;
+                            config.prepare_turn(&dir, &request, &stop)?;
                         }
                         if stop.load(Ordering::Acquire) || !config.current() {
                             return Err(io::ErrorKind::Interrupted.into());

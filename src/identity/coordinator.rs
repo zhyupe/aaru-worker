@@ -33,6 +33,8 @@ struct Receipt {
     generation: u64,
     intent: Intent,
     phase: Phase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    result: Option<Value>,
 }
 
 #[derive(Default)]
@@ -132,6 +134,7 @@ impl Coordinator {
     }
 
     fn persist(&self, state: &mut State, id: &str, row: Receipt) -> io::Result<()> {
+        require(serde_json::to_vec(&row)?.len() <= 128 * 1024)?;
         if let Err(error) = store(&self.root, &format!("{id}.receipt"), &row) {
             state.poisoned = true;
             self.wake.notify_all();
@@ -172,6 +175,7 @@ impl Coordinator {
                     generation: self.generation,
                     intent,
                     phase: Phase::Started,
+                    result: None,
                 };
                 break self.persist(&mut state, id, row).map(|_| None);
             }
@@ -187,6 +191,10 @@ impl Coordinator {
     }
 
     fn finish(&self, id: &str, phase: Phase) -> io::Result<()> {
+        self.complete(id, phase, None)
+    }
+
+    fn complete(&self, id: &str, phase: Phase, result: Option<Value>) -> io::Result<()> {
         let mut state = self.state.lock().map_err(|_| io::ErrorKind::Other)?;
         let mut row = state
             .receipts
@@ -195,7 +203,74 @@ impl Coordinator {
             .clone();
         require(matches!(row.phase, Phase::Started | Phase::Unknown))?;
         row.phase = phase;
+        row.result = result;
         self.persist(&mut state, id, row)
+    }
+
+    // Never persist a command, prompt, process output, or an unfiltered request.
+    // Only the bounded preparation reply is eligible for a receipt.
+    pub(crate) fn workspace(
+        &self,
+        id: Uuid,
+        scope: String,
+        cancel: &AtomicBool,
+        resolve: impl Fn() -> io::Result<Vec<PathBuf>>,
+        run: impl FnOnce() -> io::Result<Value>,
+    ) -> io::Result<Value> {
+        let key = id.to_string();
+        let canonical_set = || -> io::Result<Vec<PathBuf>> {
+            let mut paths = resolve()?;
+            paths.sort();
+            paths.dedup();
+            require(!paths.is_empty() && paths.iter().all(|p| p.is_absolute()))?;
+            Ok(paths)
+        };
+        let paths = canonical_set()?;
+        let replay = |row: &Receipt| -> io::Result<Value> {
+            if row.intent.scope != scope || row.intent.digest != "workspace" {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            match row.phase {
+                Phase::Published => row.result.clone().ok_or(io::ErrorKind::InvalidData.into()),
+                Phase::Conflict | Phase::Aborted => Err(io::ErrorKind::PermissionDenied.into()),
+                _ => Err(io::ErrorKind::WouldBlock.into()),
+            }
+        };
+        {
+            let state = self.state.lock().map_err(|_| io::ErrorKind::Other)?;
+            if let Some(row) = state.receipts.get(&key) {
+                return replay(row);
+            }
+        }
+        let intent = Intent {
+            scope: scope.clone(),
+            paths: paths.clone(),
+            digest: "workspace".to_string(),
+        };
+        if self.begin(&key, intent, cancel)?.is_some() {
+            let state = self.state.lock().map_err(|_| io::ErrorKind::Other)?;
+            return replay(&state.receipts[&key]);
+        }
+        if cancel.load(Ordering::Acquire) || !canonical_set().is_ok_and(|current| current == paths)
+        {
+            self.finish(&key, Phase::Aborted)?;
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        match run() {
+            Ok(result) => {
+                self.complete(&key, Phase::Published, Some(result.clone()))?;
+                Ok(result)
+            }
+            Err(error) => {
+                let phase = if error.kind() == io::ErrorKind::PermissionDenied {
+                    Phase::Conflict
+                } else {
+                    Phase::Unknown
+                };
+                self.finish(&key, phase)?;
+                Err(error)
+            }
+        }
     }
 
     pub(crate) fn publish(
@@ -275,6 +350,54 @@ mod tests {
         assert!(!ready(&state, &intent(&["src"]), second));
         assert!(ready(&state, &intent(&["src/ab", "out/c"]), second));
         assert!(ready(&state, &intent(&["out/b"]), first));
+    }
+
+    #[test]
+    fn queued_checkout_does_not_block_siblings_and_cancel_releases_waiters() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = canonical(temp.path()).unwrap();
+        let owner = Coordinator::open(root.join("state")).unwrap();
+        let running = Uuid::new_v4().to_string();
+        let mut current = intent(&[]);
+        current.paths.push(root.join("repos/a"));
+        let stop = AtomicBool::new(false);
+        owner.begin(&running, current, &stop).unwrap();
+        std::thread::scope(|threads| {
+            let waiter = threads.spawn(|| {
+                owner.workspace(
+                    Uuid::new_v4(),
+                    "op".into(),
+                    &stop,
+                    || Ok(vec![root.join("repos/a/src"), root.join("refs/a")]),
+                    || panic!("cancelled waiter ran"),
+                )
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while owner.state.lock().unwrap().waiting.is_empty() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now()
+            }
+            let next = Uuid::new_v4();
+            let other = || Ok(vec![root.join("repos/ab")]);
+            let receipt = owner
+                .workspace(next, "sibling".into(), &stop, other, || {
+                    Ok(Value::Bool(true))
+                })
+                .unwrap();
+            assert_eq!(
+                owner
+                    .workspace(next, "sibling".into(), &stop, other, || panic!("duplicate"))
+                    .unwrap(),
+                receipt
+            );
+            stop.store(true, Ordering::Release);
+            assert_eq!(
+                waiter.join().unwrap().unwrap_err().kind(),
+                io::ErrorKind::Interrupted
+            );
+            assert!(owner.state.lock().unwrap().waiting.is_empty());
+        });
+        owner.finish(&running, Phase::Published).unwrap();
     }
 
     #[test]

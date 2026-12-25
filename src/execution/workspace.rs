@@ -299,16 +299,89 @@ fn resource(plan: &Value, work: &Path, options: &Value) -> io::Result<Value> {
 }
 
 impl Config {
-    pub(super) fn lock_workspace(&self, dir: &Path) -> io::Result<Lease> {
-        let mut name = dir.to_string_lossy().replace('\\', "/");
-        if cfg!(windows) {
-            name = name.to_lowercase();
+    fn targets(&self, work: &Path, input: &Value) -> io::Result<Vec<PathBuf>> {
+        let plan = &input["plan"];
+        require(self.current() && self.directory(plan).as_deref() == Some(work))?;
+        let mut paths = Vec::new();
+        for repo in plan["repos"]
+            .as_array()
+            .ok_or(io::ErrorKind::InvalidInput)?
+        {
+            let slug = repo["repoSlug"]
+                .as_str()
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            let source = Path::new(
+                repo["sourceDir"]
+                    .as_str()
+                    .ok_or(io::ErrorKind::InvalidInput)?,
+            );
+            require(
+                self.policy
+                    .allowed_roots
+                    .iter()
+                    .any(|root| contains(Path::new(root), source))
+                    && same(&canonical(source)?, source),
+            )?;
+            let git_dir = common(source)?;
+            if repo["read"] == true {
+                let options = &input["options"];
+                let base = format!(
+                    "refs/heads/{}",
+                    repo["baseBranch"]
+                        .as_str()
+                        .ok_or(io::ErrorKind::InvalidInput)?
+                );
+                let sha = commit(source, options["ref"].as_str().unwrap_or(&base))?;
+                paths.push(work.join("snapshots").join(slug).join(sha));
+                continue;
+            }
+            let target = work.join("repos").join(slug);
+            let branch = plan["branch"].as_str().ok_or(io::ErrorKind::InvalidInput)?;
+            require(
+                !branch.starts_with('/')
+                    && !branch.contains(['\\', ':'])
+                    && branch
+                        .split('/')
+                        .all(|part| !matches!(part, "" | "." | "..")),
+            )?;
+            paths.push(git_dir.join("refs/heads").join(branch));
+            if !target.try_exists()? {
+                paths.push(git_dir.join("worktrees"));
+            } else {
+                require(same(&canonical(&target)?, &target))?;
+            }
+            paths.push(target);
         }
-        Lease::acquire(
-            &self.records,
-            &format!("workspace/{name}"),
-            "00000000-0000-0000-0000-000000000000",
-        )
+        Ok(paths)
+    }
+
+    pub(super) fn prepare_turn(
+        &self,
+        work: &Path,
+        input: &Value,
+        stop: &AtomicBool,
+    ) -> io::Result<()> {
+        let plan = &input["plan"];
+        let write = input["turn"]["writeMode"] == "write";
+        if !write || plan["repos"].as_array().is_some_and(Vec::is_empty) {
+            return prepare(plan, work, write);
+        }
+        let id = uuid::Uuid::try_parse(input["id"].as_str().ok_or(io::ErrorKind::InvalidInput)?)
+            .map_err(|_| io::ErrorKind::InvalidInput)?;
+        let mut ran = false;
+        self.coordinator()?.workspace(
+            id,
+            self.operation_scope(input)?,
+            stop,
+            || self.targets(work, input),
+            || {
+                prepare(plan, work, write)?;
+                ran = true;
+                Ok(Value::Null)
+            },
+        )?;
+        // A prior preparation receipt can never authorize launching another process.
+        require(ran)
     }
 }
 fn execute_resource(
@@ -320,10 +393,19 @@ fn execute_resource(
     let plan = &input["plan"];
     let id = &input["id"];
     require(!stop.load(Ordering::Acquire) && cfg.current())?;
-    let _lease = cfg.lock_workspace(work)?;
     if input["type"] == "task.prepare" {
-        let result = resource(plan, work, &input["options"])?;
-        return Ok(json!({"type":"task.prepared","id":id,"result":result}));
+        let key = uuid::Uuid::try_parse(id.as_str().ok_or(io::ErrorKind::InvalidInput)?)
+            .map_err(|_| io::ErrorKind::InvalidInput)?;
+        return cfg.coordinator()?.workspace(
+            key,
+            cfg.operation_scope(input)?,
+            stop,
+            || cfg.targets(work, input),
+            || {
+                let result = resource(plan, work, &input["options"])?;
+                Ok(json!({"type":"task.prepared","id":id,"result":result}))
+            },
+        );
     }
     let req = &input["command"];
     let repo = &plan["repos"][0];
@@ -376,7 +458,8 @@ impl Executor {
         let thread = thread::Builder::new()
             .spawn(move || {
                 let result = execute_resource(&cfg, &input, &work, &stop);
-                let reply = result.unwrap_or_else(|_| {
+                let reply = result.unwrap_or_else(|error| {
+                    if error.kind()==io::ErrorKind::WouldBlock {return json!({"type":"task.error","id":key,"status":502,"code":"WORKER_TASK_FAILED","message":"Check original operation before retrying"})}
                     json!({
                         "type":"task.error","id":key,"status":409,
                         "code":"TASK_REPOSITORY_CHANGED",
