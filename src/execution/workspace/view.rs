@@ -124,6 +124,15 @@ fn scan(
                             && !p.ends_with([' ', '.'])
                     }),
             )?;
+            // A gitlink pins another repository, never a blob in this grant.
+            // Skip before touching the checkout, even if populated locally.
+            if let Some(oid) = object.and_then(|m| m.strip_prefix("160000 commit ")) {
+                require(
+                    snapshot.is_some_and(|sha| oid.len() == sha.len())
+                        && oid.bytes().all(|b| b.is_ascii_hexdigit()),
+                )?;
+                continue;
+            }
             let from = root.join(file);
             if object.is_none() && !from.try_exists()? {
                 continue;

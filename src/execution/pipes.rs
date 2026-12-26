@@ -333,13 +333,9 @@ impl Executor {
             .spawn(move || {
                 let result = execute(&cfg, &req, &stop, &started, &tx, rx, bound);
                 started.store(false, Ordering::Release);
-                let reply = result.unwrap_or_else(|e| {
-                    if e.kind() == io::ErrorKind::WouldBlock {
-                        error(&req, 409, "WORKER_RESULT_UNKNOWN")
-                    } else {
-                        error(&req, 502, "WORKER_TASK_FAILED")
-                    }
-                });
+                let reply = result
+                    .or_else(|e| reject_preflight(&cfg, &req, &stop, e))
+                    .unwrap_or_else(|_| error(&req, 409, "WORKER_RESULT_UNKNOWN"));
                 let _ = tx.blocking_send(Event(reply.to_string().into_bytes(), Some(id)));
             })
             .map_err(|_| 503u16)?;
@@ -347,6 +343,132 @@ impl Executor {
         self.jobs.insert(key, Job { cancel, thread });
         Ok(())
     }
+}
+
+fn reject_preflight(
+    cfg: &Config,
+    req: &Value,
+    stop: &AtomicBool,
+    failure: io::Error,
+) -> io::Result<Value> {
+    let (status, code) = match failure.kind() {
+        io::ErrorKind::PermissionDenied => (403, "WORKER_SCOPE_FORBIDDEN"),
+        io::ErrorKind::InvalidInput => (400, "INVALID_WORKER_TASK"),
+        _ => return Err(failure),
+    };
+    let id = Uuid::try_parse(req["id"].as_str().ok_or(io::ErrorKind::InvalidInput)?)
+        .map_err(|_| io::ErrorKind::InvalidInput)?;
+    // Reserve even a refusal before invocation. A separate scope prevents a
+    // changed policy from disclosing or superseding an earlier execution.
+    cfg.coordinator()?.workspace(
+        id,
+        format!("denied:{}", cfg.operation_scope(req)?),
+        stop,
+        || Ok(vec![cfg.records.join("executions").join(id.to_string())]),
+        || Ok(error(req, status, code)),
+    )
+}
+
+// Only private preparation can prove non-execution. Once checkout mutation
+// or ledger admission begins even PermissionDenied may follow side effects.
+fn pipe_outcome(
+    req: &Value,
+    run: impl FnOnce(&mut bool) -> io::Result<Value>,
+) -> impl FnOnce() -> io::Result<Value> {
+    move || {
+        let mut effects_possible = false;
+        match run(&mut effects_possible) {
+            Err(_) if !effects_possible => Ok(error(req, 502, "WORKER_PREPARATION_FAILED")),
+            Err(_) => Err(io::ErrorKind::WouldBlock.into()),
+            result => result,
+        }
+    }
+}
+
+#[test]
+fn preparation_is_replayable_but_late_errors_stay_unknown() {
+    for kind in [
+        io::ErrorKind::PermissionDenied,
+        io::ErrorKind::InvalidInput,
+        io::ErrorKind::WouldBlock,
+    ] {
+        let req = json!({"id":"request"});
+        let reply = pipe_outcome(&req, |_| Err(kind.into()))().unwrap();
+        assert_eq!(reply["code"], "WORKER_PREPARATION_FAILED");
+        assert_eq!(reply["id"], "request");
+        assert_eq!(
+            pipe_outcome(&req, |effects| {
+                *effects = true;
+                Err(kind.into())
+            })()
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[test]
+fn coordinator_replays_only_the_preparation_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = crate::identity::canonical(dir.path()).unwrap();
+    let owner = crate::identity::Coordinator::open(root.join("owner")).unwrap();
+    let stop = AtomicBool::new(false);
+    for late in [false, true] {
+        let id = Uuid::new_v4();
+        let req = json!({"id":id.to_string()});
+        let resolve = || Ok(vec![root.join("executions").join(id.to_string())]);
+        let first = owner.workspace(
+            id,
+            "scope".into(),
+            &stop,
+            resolve,
+            pipe_outcome(&req, |effects| {
+                *effects = late;
+                Err(io::ErrorKind::PermissionDenied.into())
+            }),
+        );
+        let replay = owner.workspace(id, "scope".into(), &stop, resolve, || {
+            panic!("duplicate launch")
+        });
+        assert!(
+            owner
+                .workspace(id, "denied:scope".into(), &stop, resolve, || panic!(
+                    "overwrite original receipt"
+                ))
+                .is_err()
+        );
+        if late {
+            assert_eq!(first.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(replay.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        } else {
+            assert_eq!(first.unwrap(), replay.unwrap());
+        }
+    }
+}
+
+#[test]
+fn preflight_denial_fences_later_launch_and_replays_only_for_same_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = crate::identity::canonical(dir.path()).unwrap();
+    let owner = crate::identity::Coordinator::open(root.join("owner")).unwrap();
+    let stop = AtomicBool::new(false);
+    let id = Uuid::new_v4();
+    let resolve = || Ok(vec![root.join("executions").join(id.to_string())]);
+    let denied = error(&json!({"id":id.to_string()}), 403, "WORKER_SCOPE_FORBIDDEN");
+    owner
+        .workspace(id, "denied:scope".into(), &stop, resolve, || {
+            Ok(denied.clone())
+        })
+        .unwrap();
+    let retry = |scope: &str| {
+        owner.workspace(id, scope.into(), &stop, resolve, || {
+            panic!("duplicate launch")
+        })
+    };
+    assert_eq!(retry("denied:scope").unwrap(), denied);
+    assert!(retry("scope").is_err());
+    assert!(retry("denied:other").is_err());
 }
 
 fn execute(
@@ -449,13 +571,14 @@ fn execute(
             }
             Ok(targets)
         },
-        || {
+        pipe_outcome(req, |effects| {
             let mut stage = crate::isolation::Stage::new(&cfg.records, &binary, false)?;
             if stop.load(Ordering::Acquire) || !cfg.live(req) {
                 return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
             }
             let _pins = cfg.pin_work(&work, &req["plan"])?;
             let _root = if initialize {
+                *effects = true;
                 let root = crate::identity::session_directory(&work)?;
                 super::workspace::prepare(&req["plan"], &work, true)
                     .map_err(|_| io::ErrorKind::WouldBlock)?;
@@ -530,6 +653,7 @@ fn execute(
             if let Some(config) = omp_config {
                 stage.omp_config(&config)?;
             }
+            *effects = true;
             let ledger = match cfg
                 .coordinator()?
                 .begin_turn(&cfg.records, &cfg.node_id, req)
@@ -644,7 +768,7 @@ fn execute(
                     .map(|(state, data)| (state.scope.as_str(), state.task.as_str(), data)),
             )?;
             Ok(reply)
-        },
+        }),
     )
 }
 
@@ -776,7 +900,8 @@ fn pump(
             .map_err(|_| io::ErrorKind::BrokenPipe.into())
     };
     if !cfg.live(req) {
-        return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
+        // The process already exists. A pre-start 403 would imply it never ran.
+        return Err(io::ErrorKind::WouldBlock.into());
     }
     let mut checked = Instant::now();
     let mut used = service.as_ref().is_none_or(|(_, _, b)| b.proof.cli);

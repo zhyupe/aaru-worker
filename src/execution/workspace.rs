@@ -575,6 +575,65 @@ impl Executor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn snapshot_omits_populated_gitlinks_and_checks_blobs() {
+        let root = tempfile::tempdir().unwrap();
+        let source = canonical(root.path()).unwrap();
+        git(&source, &["init", "-b", "main"]).unwrap();
+        let commit = || {
+            git(
+                &source,
+                &[
+                    "-c",
+                    "user.name=fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "commit",
+                    "-m",
+                    "fixture",
+                ],
+            )
+            .unwrap()
+        };
+        std::fs::write(source.join("tracked"), "base").unwrap();
+        git(&source, &["add", "tracked"]).unwrap();
+        commit();
+        let oid = git(&source, &["rev-parse", "HEAD"]).unwrap();
+        git(
+            &source,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "160000",
+                oid.trim(),
+                "nested",
+            ],
+        )
+        .unwrap();
+        commit();
+        let work = source.join("tasks/t");
+        let plan = json!({"branch":"task/t","repos":[{"sourceDir":source,"repoSlug":"fixture","baseBranch":"main","read":true}]});
+        let snap = resource(&plan, &work, &json!({"bound":false,"remotes":[]})).unwrap();
+        let sha = snap["sha"].as_str().unwrap();
+        let selection = json!([{"repoSlug":"fixture","snapshot":sha}]);
+        let relative = Path::new("snapshots/fixture").join(sha);
+        let checkout = work.join(&relative);
+        std::fs::create_dir_all(checkout.join("nested")).unwrap();
+        std::fs::write(checkout.join("nested/private"), "hidden").unwrap();
+        let dest = source.join("isolated");
+        let stop = AtomicBool::new(false);
+        copy_inputs(&plan, &selection, &work, &dest, &stop).unwrap();
+        assert!(!dest.join(&relative).join("nested").exists());
+        assert_eq!(
+            std::fs::read(dest.join(relative).join("tracked")).unwrap(),
+            b"base"
+        );
+        std::fs::write(checkout.join("tracked"), "changed").unwrap();
+        assert!(copy_inputs(&plan, &selection, &work, &source.join("other"), &stop).is_err());
+    }
+
     #[test]
     fn checkout_preserves_work_and_rejects_branch_drift() {
         let root = tempfile::tempdir().unwrap();

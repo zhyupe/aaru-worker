@@ -23,16 +23,45 @@ impl Stage {
         #[cfg(windows)]
         let listener = self.view.tool_listener(id)?;
         #[cfg(target_os = "linux")]
-        let listener = {
-            use std::os::unix::fs::PermissionsExt;
-            let path = self.root.join("runtime").join(id.simple().to_string());
-            let listener = Listener::bind(&path)?;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-            listener
-        };
+        let listener = bind_private(&self.root.join("runtime"), id)?;
         Ok(Endpoint { id, listener })
     }
 }
+#[cfg(target_os = "linux")]
+fn bind_private(runtime: &Path, id: Uuid) -> io::Result<Listener> {
+    use std::os::{
+        fd::AsRawFd,
+        unix::fs::{OpenOptionsExt, PermissionsExt},
+    };
+    // sockaddr_un cannot hold a full hashed session path. Keep the directory
+    // pinned through chmod. The guest still connects via /runtime/<uuid>.
+    let dir = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(runtime)?;
+    let path = format!("/proc/self/fd/{}/{}", dir.as_raw_fd(), id.simple());
+    let listener = Listener::bind(&path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn long_session_supports_distinct_private_relays() {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let root = tempfile::tempdir().unwrap();
+    let runtime = root.path().join("a".repeat(120)).join("runtime");
+    fs::create_dir_all(&runtime).unwrap();
+    let mut listeners = vec![];
+    for _ in 0..2 {
+        let id = Uuid::new_v4();
+        listeners.push(bind_private(&runtime, id).unwrap());
+        let meta = fs::symlink_metadata(runtime.join(id.simple().to_string())).unwrap();
+        assert!(meta.file_type().is_socket());
+        assert_eq!(meta.mode() & 0o777, 0o600);
+    }
+}
+
 impl Endpoint {
     pub(crate) async fn dispatch(
         self,
