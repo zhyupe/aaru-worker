@@ -19,6 +19,7 @@ pub struct Launch {
 }
 pub struct Process {
     child: Child,
+    relay: PathBuf,
 
     finished: bool,
     terminal: Option<fs::File>,
@@ -71,6 +72,7 @@ impl Launch {
         }
         Ok(Process {
             child: cmd.spawn()?,
+            relay: self.runtime.join("aaru-session"),
             finished: false,
             terminal,
         })
@@ -96,6 +98,31 @@ impl Process {
         require(
             pid > 0 && !self.finished && unsafe { libc::getpgid(pid) } == self.child.id() as i32,
         )
+    }
+    // OMP creates a new process group even for its in-process MCP host.
+    // Accept that exception only for this turn's relay, descended from
+    // the still-unreaped runner. Never accept a shared daemon or sibling.
+    pub fn check_omp_client(&self, pid: i32) -> io::Result<()> {
+        require(pid > 0 && !self.finished)?;
+        let proc = PathBuf::from(format!("/proc/{pid}"));
+        require(fs::read_link(proc.join("exe"))? == self.relay)?;
+        let mut current = pid as u32;
+        for _ in 0..32 {
+            let stat = fs::read_to_string(format!("/proc/{current}/stat"))?;
+            let parent = stat
+                .rsplit_once(')')
+                .and_then(|(_, s)| s.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u32>().ok())
+                .ok_or(io::ErrorKind::InvalidData)?;
+            if parent == self.child.id() {
+                return Ok(());
+            }
+            if parent <= 1 {
+                break;
+            }
+            current = parent;
+        }
+        Err(io::ErrorKind::PermissionDenied.into())
     }
     pub fn terminate(&mut self) -> io::Result<ExitStatus> {
         if !self.finished {
@@ -194,4 +221,21 @@ impl Process {
             Ok(())
         })
     }
+}
+
+#[test]
+fn omp_rejects_a_sibling_even_with_the_expected_image() {
+    let runner = Command::new("/bin/sleep")
+        .arg("15")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let sibling = std::process::id();
+    let process = Process {
+        child: runner,
+        relay: std::env::current_exe().unwrap(),
+        finished: false,
+        terminal: None,
+    };
+    assert!(process.check_omp_client(sibling as i32).is_err());
 }

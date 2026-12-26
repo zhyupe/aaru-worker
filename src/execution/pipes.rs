@@ -690,8 +690,11 @@ fn execute(
             );
             started.store(false, Ordering::Release);
             running.close()?;
-            let reply = result?;
+            // Reaping and business outcome are independent facts. A transport
+            // or journal I/O error must not imply a retryable startup failure.
+            let reply = result.unwrap_or_else(|_| error(req, 409, "WORKER_RESULT_UNKNOWN"));
             if reply["code"] == "WORKER_RESULT_UNKNOWN" {
+                ledger.finish(&reply, stop.load(Ordering::Acquire))?;
                 return Err(io::ErrorKind::WouldBlock.into());
             }
             ledger.finish_native(
@@ -800,6 +803,12 @@ fn inject_tools(
                     .collect::<Vec<_>>()
                     .join(","),
             ]);
+            // Keep the host in this OMP process. The shared daemon would
+            // spawn relays outside this turn's process tree and cache the catalog.
+            std::fs::write(
+                stage.launch.runtime.join("omp.yml"),
+                "mcp:\n  shared: false\n",
+            )?;
             project = Some(ProjectConfig::install(&stage.launch.cwd, &config)?);
         }
         "codex" | "antigravity" => {}
@@ -867,7 +876,13 @@ fn pump(
                 .zip(bound.channels)
                 .zip(bound.endpoints.into_values())
                 .map(move |((relay, channel), e)| {
-                    relay.dispatch(process, channel, e.max_bytes, cli)
+                    relay.dispatch(
+                        process,
+                        channel,
+                        e.max_bytes,
+                        cli,
+                        req["turn"]["adapterKind"] == "omp",
+                    )
                 }),
         );
         (runtime, Box::pin(task), bound.outbound)
@@ -909,7 +924,16 @@ fn pump(
                     .map_err(|_| io::ErrorKind::BrokenPipe)?;
             }
             if let Some(status) = finished {
-                status?;
+                if status.is_err() {
+                    // Return a terminal frame through the normal close/finish path.
+                    // A missing reap or failed ledger commit still stays unknown.
+                    return Ok(if used {
+                        // The upstream may already have accepted a tool write.
+                        error(req, 409, "WORKER_RESULT_UNKNOWN")
+                    } else {
+                        error(req, 409, "WORKER_CAPABILITY_UNAVAILABLE")
+                    });
+                }
                 dispatch = None;
             }
         }

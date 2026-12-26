@@ -76,14 +76,40 @@ if args.iter().any(|a|a=="--help"){ println!("--mode --only-mcp");return; }
 if args.iter().any(|a|a=="--only-mcp"){
     assert!(args.windows(2).any(|pair|pair==["--tools","read"]));
     assert!(args.windows(2).any(|pair|pair[0]=="--only-mcp" && pair[1].starts_with("aaru__")));
-    println!("ready");
+    let overlay=std::env::split_paths(&std::env::var_os("PI_CONFIG_FILES").unwrap()).last().unwrap();
+    assert_eq!(std::fs::read_to_string(overlay).unwrap(),"mcp:\n  shared: false\n");
+    let fail=std::path::Path::new("probe-fail").is_file();
+    if !fail{println!("ready");}
     let prompt=std::io::read_to_string(std::io::stdin()).unwrap();
     assert_eq!(prompt,"hello");
     use std::io::{BufRead,Write};
     use std::process::{Command,Stdio};
     let config=std::fs::read_to_string(".omp/mcp.json").unwrap();
     let value=|key:&str|config.split_once(key).unwrap().1.split('"').next().unwrap().replace(r"\\",r"\");
-    let mut relay=Command::new(value(r#""command":""#)).args(["--internal-mcp-relay",&value(r#""--internal-mcp-relay",""#)]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let spawn=||{
+        let mut cmd=Command::new(value(r#""command":""#));
+        #[cfg(target_os="linux")] {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        cmd.args(["--internal-mcp-relay",&value(r#""--internal-mcp-relay",""#)]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap()
+    };
+    for index in 0..if fail{3}else{2}{
+        let mut probe=spawn();
+        let input=probe.stdin.as_mut().unwrap();
+        let mut lines=std::io::BufReader::new(probe.stdout.take().unwrap()).lines();
+        if index==0{
+            writeln!(input,"{}",r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"fixture","version":"1"},"capabilities":{}}}"#).unwrap();
+            assert!(lines.next().unwrap().unwrap().contains("serverInfo"));
+            writeln!(input,"{}",r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).unwrap();
+        }
+        writeln!(input,"{}",r#"{"jsonrpc":"2.0","id":2,"method":"server/discover","params":{}}"#).unwrap();
+        assert!(lines.next().unwrap().unwrap().contains("error"));
+        drop(probe.stdin.take());
+        probe.wait().unwrap();
+    }
+    if fail{std::thread::sleep(std::time::Duration::from_secs(30));return;}
+    let mut relay=spawn();
     let mut lines=std::io::BufReader::new(relay.stdout.take().unwrap()).lines();
     let writer=relay.stdin.as_mut().unwrap();
     for msg in [r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"fixture","version":"1"},"capabilities":{}}}"#,r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"task_read","arguments":{}}}"#] {
@@ -419,6 +445,37 @@ if args.iter().any(|a| a=="rpc") {
         send(&mut worker, &pipe);
         let replay = read(&mut worker);
         assert_eq!(replay["code"], "WORKER_SCOPE_FORBIDDEN");
+        // No output, two acknowledged inputs, then MCP startup failure.
+        // Only a verified reap may settle the failure and unblock this session.
+        fs::write(work.join("probe-fail"), "").unwrap();
+        let mut broken = pipe.clone();
+        broken["id"] = json!(uuid());
+        broken["turnId"] = json!(uuid());
+        bind(&mut worker, &broken);
+        send(&mut worker, &broken);
+        assert_eq!(read(&mut worker)["type"], "exec.started");
+        for seq in 0..2 {
+            let mut frame = json!({"type":"exec.end","seq":seq,"id":broken["id"],"sessionId":broken["sessionId"],"turnId":broken["turnId"]});
+            if seq == 0 {
+                frame["type"] = json!("exec.input");
+                frame["data"] = json!("aGVsbG8=");
+            }
+            send(&mut worker, &frame);
+            let ack = read(&mut worker);
+            assert_eq!(ack["type"], "exec.ack", "{ack}");
+        }
+        let failed = read(&mut worker);
+        assert_eq!(failed["code"], "WORKER_CAPABILITY_UNAVAILABLE", "{failed}");
+        send(
+            &mut worker,
+            &json!({"type":"turn.recover","id":uuid(),"lookup":{"sessionId":broken["sessionId"],"turnId":broken["turnId"],"after":0}}),
+        );
+        let evidence = read(&mut worker);
+        assert_eq!(evidence["status"]["lastSeq"], 3, "{evidence}");
+        assert_eq!(evidence["status"]["result"], failed);
+        assert!(evidence["status"]["reaped"].is_string());
+        assert!(evidence["status"]["resultDigest"].is_string());
+        fs::remove_file(work.join("probe-fail")).unwrap();
         pipe["id"] = json!(uuid());
         pipe["turnId"] = json!(uuid());
         bind(&mut worker, &pipe);

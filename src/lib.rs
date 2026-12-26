@@ -211,6 +211,19 @@ fn agent_env(
     args: &[String],
 ) -> std::io::Result<Vec<(std::ffi::OsString, std::ffi::OsString)>> {
     let mut vars: Vec<_> = std::env::vars_os().filter(|(k, _)| !managed(k)).collect();
+    let overlay = runtime.join("omp.yml");
+    if overlay.is_file() {
+        let key = "PI_CONFIG_FILES";
+        let mut paths: Vec<_> = std::env::var_os(key)
+            .map(|v| std::env::split_paths(&v).collect())
+            .unwrap_or_default();
+        paths.push(overlay);
+        vars.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
+        vars.push((
+            key.into(),
+            std::env::join_paths(paths).map_err(std::io::Error::other)?,
+        ));
+    }
     if args == ["--sdk"] {
         vars.retain(|(k, _)| !k.eq_ignore_ascii_case("QODER_AGENT_SDK_DAEMON"));
         vars.push(("QODER_AGENT_SDK_DAEMON".into(), "1".into()));

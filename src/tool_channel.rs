@@ -34,6 +34,7 @@ struct Pending {
 #[derive(Default)]
 struct State {
     closed: bool,
+    requested: bool,
     calls: HashMap<Uuid, Pending>,
 }
 #[derive(Clone)]
@@ -108,6 +109,9 @@ impl Channel {
             write: tokio::sync::Mutex::new(()),
             outbound,
         }))
+    }
+    pub fn requested(&self) -> bool {
+        self.0.state.lock().unwrap().requested
     }
     pub fn close(&self) {
         let mut state = self.0.state.lock().unwrap();
@@ -200,7 +204,8 @@ impl PrivateChannel for Channel {
     }
     async fn request(&self, call: Uuid, request: Request) -> ToolResult {
         {
-            let state = self.0.state.lock().unwrap();
+            let mut state = self.0.state.lock().unwrap();
+            state.requested = true;
             if state.closed {
                 return failure("SESSION_ENDED");
             }

@@ -1,4 +1,4 @@
-//! Single-connection MCP or sequential scoped CLI calls, bound to a turn.
+//! Turn-bound MCP and scoped CLI relays.
 use super::*;
 use aaru_worker::duplex::Stream as StreamKind;
 use tokio::io::AsyncWriteExt;
@@ -66,6 +66,7 @@ impl Endpoint {
         channel: Channel,
         limit: usize,
         cli: bool,
+        omp: bool,
     ) -> io::Result<()> {
         if cli {
             #[cfg(windows)]
@@ -77,8 +78,55 @@ impl Endpoint {
                 let _ = serve_cli(socket, channel.clone(), limit).await;
             }
         }
+        if omp {
+            return self.omp(process, channel, limit).await;
+        }
         let stream = self.accept(process).await?;
         serve(stream, channel, limit).await
+    }
+    // OMP probes initialize + server/discover, may probe discover on a
+    // fresh connection, then starts its real MCP client. Reauthorize every
+    // connection. Never reconnect after a list or call entered the binding.
+    async fn omp(self, process: &Process, channel: Channel, limit: usize) -> io::Result<()> {
+        #[cfg(windows)]
+        let mut listener = self.listener;
+        for _ in 0..3 {
+            #[cfg(windows)]
+            let stream = {
+                listener.connect().await?;
+                process.check_tool_client(&listener)?;
+                let next = tokio::net::windows::named_pipe::ServerOptions::new()
+                    .create(aaru_worker::windows_process::tool_name(self.id))?;
+                std::mem::replace(&mut listener, next)
+            };
+            #[cfg(target_os = "linux")]
+            let stream = {
+                let (socket, _) = self.listener.accept().await?;
+                let peer = socket.peer_cred()?;
+                require(peer.uid() == rustix::process::geteuid().as_raw())?;
+                process.check_omp_client(peer.pid().ok_or(io::ErrorKind::PermissionDenied)?)?;
+                socket
+            };
+            let (read, write) = tokio::io::split(stream);
+            let result = Client::new(channel.clone(), Mode::Mcp, limit)
+                .mcp(tokio::io::BufReader::new(read), write)
+                .await;
+            if channel.requested() {
+                channel.close();
+                return result;
+            }
+            if let Err(e) = result
+                && !matches!(
+                    e.kind(),
+                    io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::UnexpectedEof
+                )
+            {
+                return Err(e);
+            }
+        }
+        Err(io::ErrorKind::InvalidData.into())
     }
     pub fn args(&self) -> [String; 2] {
         ["--internal-mcp-relay".into(), self.id.to_string()]
