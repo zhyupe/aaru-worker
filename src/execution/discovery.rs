@@ -109,28 +109,6 @@ impl Executor {
     }
 }
 
-fn model_inventory(output: &str, requested: Option<&str>) -> Option<bool> {
-    output
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find_map(|frame| {
-            if frame["type"] != "response"
-                || frame["command"] != "get_available_models"
-                || frame["success"] != true
-            {
-                return None;
-            }
-            Some(frame["data"]["models"].as_array()?.iter().any(|m| {
-                let (Some(id), Some(provider)) = (m["id"].as_str(), m["provider"].as_str()) else {
-                    return false;
-                };
-                !id.is_empty()
-                    && !provider.is_empty()
-                    && requested
-                        .is_none_or(|value| value == id || value == format!("{provider}/{id}"))
-            }))
-        })
-}
 fn executable(kind: &str) -> Option<String> {
     let stem = match kind {
         "codex" | "claude" | "omp" => kind,
@@ -247,30 +225,6 @@ fn trusted(path: &Path, name: &str, blocked: &[PathBuf]) -> Option<String> {
 }
 
 impl Config {
-    #[cfg(any(windows, target_os = "linux"))]
-    pub(super) fn isolated_model(
-        &self,
-        runner: &RunnerProof,
-        requested: Option<&str>,
-        deadline: std::time::Instant,
-    ) -> Option<bool> {
-        let cfg = self;
-        let stage = crate::isolation::Stage::new(&cfg.records, &runner.binary, false).ok()?;
-        if stage.runner_digest().ok()? != runner.digest {
-            return None;
-        }
-        let output = crate::isolation::query_stage(
-            stage,
-            &cfg.records,
-            &runner.binary,
-            deadline,
-            Some("omp"),
-            &AtomicBool::new(false),
-        )
-        .ok()?;
-        model_inventory(&output, requested)
-    }
-
     #[cfg(any(windows, target_os = "linux"))]
     pub(super) fn check_codex_tools(
         &self,
@@ -499,13 +453,6 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn isolated_model_catalog_requires_exact_provider_and_model() {
-        let frame=json!({"type":"response","command":"get_available_models","success":true,"data":{"models":[{"provider":"local","id":"demo"}]}}).to_string();
-        assert_eq!(model_inventory(&frame, Some("local/demo")), Some(true));
-        assert_eq!(model_inventory(&frame, Some("other/demo")), Some(false));
-        assert_eq!(model_inventory("invalid", None), None);
-    }
     #[test]
     fn runner_names_are_not_shell_commands() {
         assert_eq!(

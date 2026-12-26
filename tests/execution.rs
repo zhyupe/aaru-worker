@@ -95,6 +95,7 @@ if args.iter().any(|a|a=="--only-mcp"){
     return;
 }
 if args.iter().any(|a| a=="rpc") {
+                assert!(args.windows(2).any(|pair|pair==["--model","custom/unlisted"]));
                 for flag in ["--no-extensions","--no-lsp","--no-pty","--session-dir","priority"] {
                     assert!(args.iter().any(|s| s==flag));
                 }
@@ -231,7 +232,7 @@ if args.iter().any(|a| a=="rpc") {
     assert_eq!(read(&mut worker)["code"], "HANDOFF_FILE_CONFLICT");
     assert_eq!(fs::read(&file).unwrap(), b"one");
     let mut rpc = run.clone();
-    rpc["turn"] = json!({"adapterKind":"omp","command":omp,"writeMode":"readonly","vendorSessionId":uuid(),"speed":"fast"});
+    rpc["turn"] = json!({"adapterKind":"omp","command":omp,"writeMode":"readonly","vendorSessionId":uuid(),"speed":"fast","model":"custom/unlisted"});
     rpc["prompt"] = json!("line\nnext");
     for round in 0..2 {
         if round == 1 {
