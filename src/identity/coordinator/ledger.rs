@@ -225,6 +225,78 @@ impl Coordinator {
         require(ledger.owner == owner)?;
         Ok(ledger)
     }
+    // An earlier coordinator may have closed a read pipe but failed to
+    // persist its terminal frame. Retire only the old transport. Never
+    // infer delivery or retry an input from an acknowledgement.
+    fn retire_interrupted_reader(
+        &self,
+        records: &Path,
+        ledger: &Ledger,
+        session: &str,
+        turn: &str,
+    ) -> io::Result<()> {
+        let candidate = ledger.transaction(|tx| {
+            tx.query_row("SELECT generation,seq FROM turns WHERE owner=? AND session=? AND turn=? AND generation<? AND seq BETWEEN 1 AND 3 AND cancelled=0 AND result IS NULL AND result_digest IS NULL AND reaped IS NULL AND acknowledged=0",
+                params![ledger.owner,session,turn,self.generation], |r|Ok((r.get::<_,u64>(0)?,r.get::<_,u64>(1)?))).optional()
+        })?;
+        let Some((generation, seq)) = candidate else {
+            return Ok(());
+        };
+        let Some(first) = ledger.transaction(|tx| {
+            tx.query_row(
+                "SELECT body FROM events WHERE owner=? AND turn=? AND seq=1",
+                params![ledger.owner, turn],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+        })?
+        else {
+            return Ok(());
+        };
+        let start: Value = serde_json::from_slice(&first)?;
+        let Some(id) = start["id"].as_str() else {
+            return Ok(());
+        };
+        if Uuid::try_parse(id).is_err()
+            || start["sessionId"] != session
+            || start["turnId"] != turn
+            || start["type"] != "exec.started"
+        {
+            return Ok(());
+        }
+        {
+            let state = self.state.lock().map_err(|_| io::ErrorKind::Other)?;
+            let Some(receipt) = state.receipts.get(id) else {
+                return Ok(());
+            };
+            if state.poisoned
+                || receipt.phase != Phase::Unknown
+                || receipt.generation != generation
+                || receipt.intent.digest != "workspace"
+                || receipt.intent.paths != [records.join("executions").join(id)]
+            {
+                return Ok(());
+            }
+        }
+        // Phase::Unknown is written after the workspace callback returned.
+        // The generation lock excludes the previous supervisor. Preserve its
+        // events and the unknown workspace receipt, with no synthetic success.
+        let error = serde_json::json!({"type":"exec.error","id":id,"turnId":turn,"sessionId":session,
+            "code":"WORKER_RESULT_UNKNOWN","status":409,"message":"Prior read supervisor exited without a terminal result"});
+        let bytes = serde_json::to_vec(&error)?;
+        ledger.transaction(|tx|{
+            for n in 2..=seq {
+                let raw:Vec<u8>=tx.query_row("SELECT body FROM events WHERE owner=? AND turn=? AND seq=?",params![ledger.owner,turn,n],|r|r.get(0))?;
+                let ack=decode(&raw)?;
+                if ack["id"]!=id || ack["sessionId"]!=session || ack["turnId"]!=turn || ack["type"]!="exec.ack" ||
+                    ack["direction"]!="input" || ack["seq"]!=n-2 {return Ok(())}
+            }
+            tx.execute("UPDATE turns SET result=?,result_digest=?,reaped=supervisor WHERE owner=? AND session=? AND turn=? AND generation=? AND seq=? AND cancelled=0 AND result IS NULL AND result_digest IS NULL AND reaped IS NULL AND acknowledged=0",
+                params![bytes,hash(&bytes),ledger.owner,session,turn,generation,seq])?;
+            Ok(())
+        })
+    }
+
     /// Query one durable event at a time. The new wire id never enters the lookup.
     pub(crate) fn recover(
         &self,
@@ -236,6 +308,9 @@ impl Coordinator {
         let owner = &ledger.owner;
         let turn = lookup.turn_id.to_ascii_lowercase();
         let session = lookup.session_id.to_ascii_lowercase();
+        if lookup.ack.is_none() && lookup.after == Some(0) {
+            self.retire_interrupted_reader(records, ledger, &session, &turn)?;
+        }
         ledger.transaction(|tx| {
             let mut stmt=tx.prepare_cached(
                 "SELECT generation,seq,digest,input_digest,cancelled,result_digest,reaped,acknowledged,result
@@ -588,6 +663,47 @@ mod tests {
             let next = Coordinator::open(root).unwrap();
             assert!(next.begin_turn(&records, "node", &req).is_err());
             assert_eq!(file.exists(), !missing);
+        }
+    }
+    #[test]
+    fn previous_reader_releases_session_without_replaying_unknown_input() {
+        for writable in [false, true] {
+            let (_tmp, root, records, mut req) = fixture();
+            let c = Coordinator::open(root.clone()).unwrap();
+            let id = req["id"].as_str().unwrap().to_owned();
+            let turn = req["turnId"].as_str().unwrap().to_owned();
+            let session = req["sessionId"].as_str().unwrap().to_owned();
+            let mut paths = vec![records.join("executions").join(&id)];
+            if writable {
+                paths.push(records.join("repo"));
+            }
+            let cancel = AtomicBool::new(false);
+            let run = c.workspace(Uuid::try_parse(&id).unwrap(),"scope".to_owned(),&cancel,||Ok(paths.clone()),||{
+                let t=c.begin_turn(&records,"node",&req).unwrap();
+                for event in [json!({"type":"exec.started","id":id,"turnId":turn,"sessionId":session}),
+                  json!({"type":"exec.ack","direction":"input","seq":0,"id":id,"turnId":turn,"sessionId":session})] {t.event(&event).unwrap();}
+                Err(io::ErrorKind::Other.into())
+            });
+            assert!(run.is_err());
+            let lookup = Recovery {
+                session_id: session,
+                turn_id: turn,
+                after: Some(0),
+                ack: None,
+            };
+            assert!(
+                c.recover(&records, "node", &lookup).unwrap().unwrap()["resultDigest"].is_null()
+            );
+            drop(c);
+            let c = Coordinator::open(root).unwrap();
+            let result = c.recover(&records, "node", &lookup).unwrap().unwrap();
+            assert_eq!(result["resultDigest"].is_null(), writable);
+            if !writable {
+                assert_eq!(result["result"]["code"], "WORKER_RESULT_UNKNOWN");
+            }
+            assert!(c.begin_turn(&records, "node", &req).is_err());
+            req["turnId"] = json!(Uuid::new_v4().to_string());
+            assert_eq!(c.begin_turn(&records, "node", &req).is_ok(), !writable);
         }
     }
     #[test]

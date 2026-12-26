@@ -24,22 +24,47 @@ impl<R: Read> Read for OmpOutput<R> {
             self.pending.set_position(0);
             let line = self.pending.get_mut();
             line.clear();
-            // Include CRLF. A longer line reaches Duplex unchanged and trips
-            // its existing line limit, even without a newline or EOF.
+            // Keep the transport limit for ordinary frames. OMP repeats the
+            // entire transcript in agent_end, but the adapter consumes only
+            // the final message metadata. Bound the extra read to this frame.
             self.input
                 .by_ref()
                 .take(512 * 1024 + 2)
                 .read_until(b'\n', line)?;
+            if !line.ends_with(b"\n") && line.starts_with(br#"{"type":"agent_end","#) {
+                self.input
+                    .by_ref()
+                    .take(16 * 1024 * 1024 - line.len() as u64)
+                    .read_until(b'\n', line)?;
+            }
             if line.ends_with(b"\n")
-                && line.len() <= 512 * 1024 + 1 + usize::from(line.ends_with(b"\r\n"))
                 && let Ok(mut frame) = serde_json::from_slice::<Value>(line)
-                && frame["type"] == "message_update"
-                && frame["assistantMessageEvent"]["type"] == "toolcall_delta"
             {
-                for path in ["/message", "/assistantMessageEvent/partial"] {
-                    if let Some(Value::Object(snapshot)) = frame.pointer_mut(path) {
-                        snapshot.remove("content");
+                if frame["type"] == "agent_end" {
+                    if let Some(Value::Array(messages)) = frame.get_mut("messages") {
+                        let last = messages
+                            .iter_mut()
+                            .rev()
+                            .find(|m| m.is_object())
+                            .map(Value::take);
+                        messages.clear();
+                        if let Some(mut last) = last {
+                            if let Some(obj) = last.as_object_mut() {
+                                obj.remove("content");
+                            }
+                            messages.push(last);
+                        }
                     }
+                } else if frame["type"] == "message_update"
+                    && frame["assistantMessageEvent"]["type"] == "toolcall_delta"
+                {
+                    for path in ["/message", "/assistantMessageEvent/partial"] {
+                        if let Some(Value::Object(snapshot)) = frame.pointer_mut(path) {
+                            snapshot.remove("content");
+                        }
+                    }
+                } else {
+                    return self.pending.read(buf);
                 }
                 let mut bytes = serde_json::to_vec(&frame)?;
                 if bytes.len() + 1 < line.len() {
@@ -59,6 +84,19 @@ mod tests {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use serde_json::json;
     use std::time::Instant;
+
+    #[test]
+    fn large_terminal_history_keeps_actual_error_and_usage() {
+        let input = format!(
+            "{{\"type\":\"agent_end\",\"messages\":[{{\"content\":\"{}\"}},{{\"role\":\"assistant\",\"stopReason\":\"error\",\"errorMessage\":\"bad\",\"usage\":{{\"total\":3}}}}],\"isTerminal\":true}}\n",
+            "x".repeat(900_000)
+        );
+        let result: Value = serde_json::from_str(&drain(input).unwrap()).unwrap();
+        assert_eq!(result["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(result["messages"][0]["errorMessage"], "bad");
+        assert_eq!(result["messages"][0]["usage"]["total"], 3);
+        assert_eq!(result["isTerminal"], true);
+    }
 
     fn drain(stream: String) -> Result<String, Fault> {
         let mut channel =
