@@ -608,7 +608,7 @@ fn execute(
                 let kind = req["turn"]["adapterKind"]
                     .as_str()
                     .ok_or(io::ErrorKind::InvalidInput)?;
-                let injected = inject_tools(&stage, &rt, &bound, kind, &mut args)?;
+                let injected = inject_tools(&stage, &rt, &bound, kind, id, &mut args)?;
                 acp_servers = injected.acp;
                 _project = injected.project;
 
@@ -740,6 +740,7 @@ fn inject_tools(
     rt: &tokio::runtime::Runtime,
     bound: &Bound,
     kind: &str,
+    request_id: Uuid,
     args: &mut Vec<String>,
 ) -> io::Result<ToolLaunch> {
     let mut relays = Vec::new();
@@ -760,9 +761,15 @@ fn inject_tools(
         let (endpoint, command) = stage.runner_relay(namespace, bound.proof.cli)?;
         if !bound.proof.cli {
             if kind == "antigravity" {
-                acp_servers.push(
-                    json!({"name":namespace,"command":command,"args":endpoint.args(),"env":[]}),
-                );
+                // Scope the core ACP server name to this execution. An ambient MCP
+                // server named "aaru" must not inherit automatic read permissions.
+                let name = if namespace == "aaru" {
+                    format!("aaru_{}", request_id.simple())
+                } else {
+                    namespace.clone()
+                };
+                acp_servers
+                    .push(json!({"name":name,"command":command,"args":endpoint.args(),"env":[]}));
             } else {
                 let key = if kind == "omp" {
                     format!("{namespace}__{}", Uuid::new_v4().simple())
