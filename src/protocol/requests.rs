@@ -437,7 +437,7 @@ fn handoff(v: &Json, write: bool) -> bool {
         && array(files, 1, 32, bounded::<4096>)
         && bounded::<4096>(file)
         && if write {
-            kind.is_some_and(adapter)
+            kind.is_some_and(|v| adapter(v) || text(v).as_deref() == Some("antigravity"))
                 && command.is_none_or(bounded::<4096>)
                 && paths.is_none_or(exclusions)
                 && data.is_some_and(encoded)

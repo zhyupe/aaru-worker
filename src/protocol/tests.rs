@@ -337,6 +337,8 @@ fn handoff_and_upload_check_templates_not_file_contents_or_paths() {
     task_error(&input, 400);
     input["type"] = json!("handoff.write");
     task_error(&input, 400);
+    input["adapterKind"] = json!("antigravity");
+    task_error(&input, 403);
     input["adapterKind"] = json!("codex");
     task_error(&input, 403);
     input["files"] = json!(vec!["f"; 32]);
