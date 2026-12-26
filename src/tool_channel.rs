@@ -240,7 +240,10 @@ impl PrivateChannel for Channel {
                 msg = self.envelope(wire, "status");
                 msg["operationId"] = json!(id.to_string());
             } else {
-                if arguments.contains_key("operationId") {
+                // A read filter is never an envelope write ID.
+                if arguments.contains_key("operationId")
+                    && !(name == "execution_read" && *access == Access::Read)
+                {
                     return failure("INVALID_ARGUMENT");
                 }
                 msg["name"] = json!(name);

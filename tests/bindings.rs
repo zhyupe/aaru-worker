@@ -119,6 +119,10 @@ fn channel(writes: bool) -> (Channel, mpsc::Receiver<Vec<u8>>) {
     let mut b = Bindings::negotiated(2, CAPS, 4096).unwrap();
     let id = Uuid::new_v4();
     let mut f = frame(id, Uuid::new_v4());
+    f["tools"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"execution_read","access":"read"}));
     if writes {
         f["tools"]
             .as_array_mut()
@@ -218,4 +222,29 @@ async fn cross_binding_replies_and_unlisted_tools_are_rejected() {
     ch.close();
     assert!(!ch.request(Uuid::new_v4(), Request::List).await.ok);
     assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn execution_filter_does_not_become_a_write_or_status_request() {
+    let (ch, mut rx) = channel(false);
+    let id = Uuid::new_v4().to_string();
+    let args = json!({"operationId":id,"sessionId":Uuid::new_v4().to_string()});
+    let req = Request::Call {
+        name: "execution_read".into(),
+        arguments: args.as_object().unwrap().clone(),
+    };
+    let sender = ch.clone();
+    let work = tokio::spawn(async move { sender.request(Uuid::new_v4(), req).await });
+    let msg = next(&mut rx).await;
+    assert_eq!(msg["type"], "session.tools.call");
+    assert_eq!(msg["arguments"], args);
+    assert!(msg.get("operationId").is_none());
+    assert!(
+        ch.receive(
+            response(&msg, json!({"ok":true,"data":{}}))
+                .to_string()
+                .as_bytes()
+        )
+    );
+    assert!(work.await.unwrap().ok);
 }

@@ -122,31 +122,28 @@ impl<C: PrivateChannel> Client<C> {
 }
 
 impl Request {
+    // These fields identify the target of a business action, not the caller.
+    // They stay inside arguments. Session identity comes from the bound channel,
+    // and only the server validates tool payloads and authorizes their targets.
+    fn reserved(name: &str, key: &str) -> bool {
+        match key {
+            "url" => !matches!(name, "request_repository" | "link_document"),
+            "taskId" => name != "route_to_task",
+            "sessionId" | "nodeId" | "turnId" => name != "execution_read",
+            "operationId" => !matches!(name, "operation_status" | "execution_read"),
+            "user" | "role" | "permissions" | "binding" | "token" | "secret" | "callbackUrl"
+            | "_meta" => true,
+            _ => false,
+        }
+    }
+
     fn call(name: String, arguments: Map<String, Value>) -> Option<Self> {
         // Only a tool name and data cross this boundary. In particular there
         // are no flags, transport options, caller context or write IDs. The
         // server validates the complete tool-specific schema and permissions.
         if !(1..=128).contains(&name.len())
             || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            || (name != "operation_status" && arguments.contains_key("operationId"))
-            || arguments.keys().any(|key| {
-                matches!(
-                    key.as_str(),
-                    "taskId"
-                        | "sessionId"
-                        | "turnId"
-                        | "nodeId"
-                        | "user"
-                        | "role"
-                        | "permissions"
-                        | "binding"
-                        | "token"
-                        | "secret"
-                        | "url"
-                        | "callbackUrl"
-                        | "_meta"
-                )
-            })
+            || arguments.keys().any(|key| Self::reserved(&name, key))
         {
             return None;
         }

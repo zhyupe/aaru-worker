@@ -431,3 +431,73 @@ fn skill_handles_do_not_authorize_symlinks_or_devices() {
     );
     assert_eq!(result, Err(SkillError::Unavailable));
 }
+
+#[tokio::test]
+async fn business_targets_survive_both_transports_without_changing_caller_identity() {
+    let id = Uuid::new_v4().to_string();
+    for (name, args) in [
+        (
+            "request_repository",
+            json!({"repo":"matcha-overlay","url":"https://github.com/thewakingsands/matcha-overlay.git","operation":{"kind":"clone","baseBranch":"master"}}),
+        ),
+        (
+            "link_document",
+            json!({"url":"https://example.org/document"}),
+        ),
+        (
+            "execution_read",
+            json!({"sessionId":id,"nodeId":id,"turnId":id,"operationId":id}),
+        ),
+        ("route_to_task", json!({"taskId":id})),
+        ("operation_status", json!({"operationId":id})),
+    ] {
+        let success = json!({"ok":true,"data":{}});
+        let bridge = client(Mode::Mcp, 4096, [success.clone()]);
+        let terminal = client(Mode::Cli, 4096, [success]);
+        let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":args}});
+        let input = format!("{}{call}\n", initialize("2025-06-18"));
+        let replies = mcp(&bridge, input.as_bytes()).await;
+        assert_eq!(replies[1]["result"]["structuredContent"]["ok"], true);
+        assert_eq!(
+            cli(&terminal, &["call", name], args.to_string().as_bytes())
+                .await
+                .0,
+            ExitCode::SUCCESS
+        );
+        for c in [bridge, terminal] {
+            let requests = c.channel.requests.lock().unwrap();
+            assert!(
+                matches!(&requests[0].1,Request::Call{name:n,arguments:a} if n==name && args.as_object()==Some(a))
+            );
+        }
+    }
+    for name in [
+        "request_repository",
+        "link_document",
+        "execution_read",
+        "route_to_task",
+        "task_read",
+    ] {
+        for key in [
+            "token",
+            "sessionId",
+            "role",
+            "binding",
+            "operationId",
+            "nodeId",
+            "taskId",
+            "secret",
+            "callbackUrl",
+            "_meta",
+        ] {
+            if name == "execution_read" && matches!(key, "sessionId" | "operationId" | "nodeId")
+                || name == "route_to_task" && key == "taskId"
+            {
+                continue;
+            }
+            assert!(
+                Request::call(name.into(), Map::from_iter([(key.into(), json!(id))])).is_none()
+            );
+        }
+    }
+}
