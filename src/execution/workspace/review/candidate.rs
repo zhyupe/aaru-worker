@@ -10,7 +10,7 @@ fn digest(bytes: impl AsRef<[u8]>) -> String {
 }
 
 #[cfg(unix)]
-fn directory_id(path: &Path) -> io::Result<String> {
+pub(in crate::execution::workspace) fn directory_id(path: &Path) -> io::Result<String> {
     use std::os::unix::fs::MetadataExt;
     let info = fs::symlink_metadata(path)?;
     require(info.is_dir() && info.ino() != 0)?;
@@ -26,7 +26,7 @@ fn directory_id(path: &Path) -> io::Result<String> {
     ))
 }
 #[cfg(windows)]
-fn directory_id(path: &Path) -> io::Result<String> {
+pub(in crate::execution::workspace) fn directory_id(path: &Path) -> io::Result<String> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::*;
     let handle = fs::OpenOptions::new()

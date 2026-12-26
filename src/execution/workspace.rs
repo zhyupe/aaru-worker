@@ -1,5 +1,6 @@
 use super::*;
 mod cleanup;
+pub(super) mod repository;
 mod review;
 use crate::identity::{canonical, contains};
 use std::path::Path;
@@ -72,6 +73,9 @@ fn require(ok: bool) -> io::Result<()> {
 }
 
 fn git(dir: &Path, args: &[&str]) -> io::Result<String> {
+    git_output(dir, args, false)
+}
+fn git_output(dir: &Path, args: &[&str], transport: bool) -> io::Result<String> {
     #[cfg(windows)]
     let binary = PathBuf::from(std::env::var_os("ProgramFiles").ok_or(io::ErrorKind::NotFound)?)
         .join("Git/cmd/git.exe");
@@ -84,6 +88,17 @@ fn git(dir: &Path, args: &[&str]) -> io::Result<String> {
             .to_string_lossy()
             .to_ascii_uppercase()
             .starts_with("GIT_")
+            && !(transport
+                && matches!(
+                    key.to_str(),
+                    Some(
+                        "GIT_SSH_COMMAND"
+                            | "GIT_SSH_VARIANT"
+                            | "GIT_EXEC_PATH"
+                            | "GIT_CONFIG_GLOBAL"
+                            | "GIT_CONFIG_NOSYSTEM"
+                    )
+                ))
         {
             cmd.env_remove(key);
         }
@@ -116,7 +131,11 @@ fn git(dir: &Path, args: &[&str]) -> io::Result<String> {
     } else {
         None
     };
-    if merge || args.starts_with(&["worktree", "add"]) || args.starts_with(&["switch"]) {
+    if merge
+        || args.starts_with(&["read-tree"])
+        || args.starts_with(&["worktree", "add"])
+        || args.starts_with(&["switch"])
+    {
         let mut config = Command::new(cmd.get_program());
         for (key, value) in cmd.get_envs() {
             match value {
@@ -147,7 +166,22 @@ fn git(dir: &Path, args: &[&str]) -> io::Result<String> {
             cmd.arg("-c").arg(format!("{key}={value}"));
         }
     }
+    if transport {
+        cmd.args([
+            "-c",
+            "http.followRedirects=false",
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.ssh.allow=always",
+            "-c",
+            "protocol.https.allow=always",
+        ]);
+    }
     let result = cmd.args(args).output()?;
+    if transport && !result.status.success() {
+        return Err(repository::failure(&result));
+    }
     require(result.status.success() && result.stdout.len() <= 8 * 1024 * 1024)?;
     String::from_utf8(result.stdout).map_err(|_| io::ErrorKind::InvalidData.into())
 }
@@ -203,6 +237,25 @@ fn checkout(plan: &Value, dir: &Path, write: bool, start: Option<&str>) -> io::R
         let branch = plan["branch"].as_str().unwrap();
         let reference = format!("refs/heads/{branch}");
         let path = repos.join(slug);
+        if let Some(binding) = repo.get("standalone") {
+            require(same(source, &path))?;
+            repository::initial(
+                &path,
+                &path,
+                branch,
+                repo["baseBranch"]
+                    .as_str()
+                    .ok_or(io::ErrorKind::InvalidData)?,
+                binding["url"].as_str().ok_or(io::ErrorKind::InvalidData)?,
+                &binding["bindingId"],
+                Some(
+                    binding["checkoutIdentity"]
+                        .as_str()
+                        .ok_or(io::ErrorKind::InvalidData)?,
+                ),
+            )?;
+            continue;
+        }
         if !path.try_exists()? {
             if !write {
                 continue;
@@ -334,6 +387,9 @@ fn resource(plan: &Value, work: &Path, options: &Value) -> io::Result<Value> {
     let base = repo["baseBranch"].as_str().unwrap();
     let slug = repo["repoSlug"].as_str().unwrap();
     let branch = plan["branch"].as_str().unwrap();
+    if let Some(result) = repository::project(plan, work, options)? {
+        return Ok(result);
+    }
     require(!contains(work, source))?;
     common(source)?;
     let mut origins = options["remotes"]
@@ -463,6 +519,17 @@ impl Config {
                     .as_str()
                     .ok_or(io::ErrorKind::InvalidInput)?,
             );
+            if input["type"] == "task.prepare"
+                && (repository::cache(input, work, source)
+                    || input["options"].get("checkoutIdentity").is_some())
+            {
+                paths.push(source.to_owned());
+                let target = work.join("repos").join(slug);
+                if !same(source, &target) {
+                    paths.push(target);
+                }
+                continue;
+            }
             require(
                 self.policy
                     .allowed_roots
@@ -599,7 +666,9 @@ impl Executor {
                 .allowed_roots
                 .iter()
                 .any(|r| contains(Path::new(r), source))
-                || canonical(source).ok().as_deref() != Some(source)
+                || (canonical(source).ok().as_deref() != Some(source)
+                    && !(input["type"] == "task.prepare"
+                        && repository::cache(&input, &work, source)))
             {
                 return Err(403);
             }

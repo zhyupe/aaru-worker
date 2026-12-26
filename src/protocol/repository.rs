@@ -124,6 +124,7 @@ pub(super) fn preparation(v: &Json) -> bool {
             Some(idle),
             Some(bound),
             binding,
+            identity,
         ],
     ) = strict(
         v,
@@ -135,6 +136,7 @@ pub(super) fn preparation(v: &Json) -> bool {
             "idle",
             "bound",
             "bindingId",
+            "checkoutIdentity",
         ],
     )
     else {
@@ -146,6 +148,7 @@ pub(super) fn preparation(v: &Json) -> bool {
         && dir.is_none_or(absolute)
         && boolean(idle)
         && boolean(bound)
+        && identity.is_none_or(digest)
         && binding.is_none_or(|v| text(v).is_some_and(|s| uuid(&s)))
 }
 
@@ -221,14 +224,51 @@ fn authorization(v: &Json) -> bool {
     text(version).is_some_and(|s| !s.is_empty()) && expires.is_none_or(positive)
 }
 
-pub(super) fn command(v: &Json) -> bool {
-    let Some([Some(input), binding, auth]) = strict(v, ["action", "binding", "authorization"])
+fn id(v: &Json) -> bool {
+    text(v).is_some_and(|s| uuid(&s))
+}
+fn proof(v: &Json) -> bool {
+    matches!(strict(v,["sha","digest","published"]),Some([Some(s),Some(d),Some(b)]) if nullable_sha(s)&&digest(d)&&boolean(b))
+}
+fn attempt(v: &Json) -> bool {
+    let Some([Some(op), Some(a), Some(o), check]) =
+        strict(v, ["op", "attempt", "owner", "checkout"])
     else {
         return false;
     };
-    repository_request(input)
-        && binding.is_none_or(repository_request)
-        && auth.is_none_or(authorization)
+    id(a)
+        && id(o)
+        && match text(op).as_deref() {
+            Some("observe" | "verify") => check.is_none(),
+            Some("clone") => check.is_none_or(proof),
+            _ => false,
+        }
+}
+fn authority(v: &Json) -> bool {
+    matches!(strict(v,["version","nodeId","connectionId","sessionId","writeMode","allowedRoots","ownerVersion"]),Some([Some(version),Some(n),Some(c),Some(s),Some(m),Some(roots),Some(d)]) if version.get()=="2"&&id(n)&&id(c)&&id(s)&&text(m).as_deref()==Some("write")&&array(roots,1,256,absolute)&&digest(d))
+}
+fn clone_action(v: &Json) -> bool {
+    matches!(loose(v,["operation"]),Some([Some(op)]) if matches!(loose(op,["kind"]),Some([Some(k)]) if text(k).as_deref()==Some("clone")))
+}
+pub(super) fn command(v: &Json, auth: &Option<&Json>) -> bool {
+    let Some([Some(input), binding, grant, restore, identity, clone]) = strict(
+        v,
+        [
+            "action",
+            "binding",
+            "authorization",
+            "restore",
+            "checkoutIdentity",
+            "clone",
+        ],
+    ) else {
+        return false;
+    };
+    repository_request(input)&&binding.is_none_or(repository_request)&&grant.is_none_or(authorization)
+&& auth.is_some()==clone.is_some() && auth.is_none_or(authority)
+&&clone.is_none_or(|c|attempt(c)&&binding.is_none()&&clone_action(input))
+&&restore.is_none_or(|v|binding.is_some_and(clone_action)&&matches!(strict(v,["bindingId","checkoutIdentity"]),Some([Some(b),Some(d)]) if id(b)&&digest(d)))
+&&identity.is_none_or(|v|restore.is_none()&&binding.is_some_and(clone_action)&&digest(v))
 }
 
 fn origin(v: &Json) -> bool {
@@ -341,7 +381,7 @@ fn candidate(v: &Json, review: bool) -> bool {
         && remotes(urls)
 }
 
-fn standalone(v: &Json) -> bool {
+pub(super) fn standalone(v: &Json) -> bool {
     let Some([Some(binding), Some(identity), Some(url)]) =
         strict(v, ["bindingId", "checkoutIdentity", "url"])
     else {

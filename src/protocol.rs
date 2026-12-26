@@ -98,6 +98,8 @@ enum Reply<'a> {
     Probe {
         #[serde(rename = "turnEvidence", skip_serializing_if = "Option::is_none")]
         evidence: Option<serde_json::Value>,
+        #[serde(rename = "repositoryRecovery", skip_serializing_if = "Option::is_none")]
+        repository: Option<serde_json::Value>,
         inventory: Inventory,
         #[serde(rename = "ompQuota", skip_serializing_if = "Option::is_none")]
         quota: Option<bool>,
@@ -284,6 +286,7 @@ pub fn respond(
                 advertisement: executor.git_advertisement.then_some(true),
                 endpoint: executor.endpoint_inspection.then_some(true),
                 evidence: executor.reports.negotiate(config, &probe)?,
+                repository: executor.repositories.negotiate(config, &probe),
                 workspace,
                 quota,
                 inventory,
@@ -401,6 +404,13 @@ pub fn respond(
             Some(reply) => encode(reply),
             None => Ok(None),
         };
+    }
+    if kind == "task.repository_checked" {
+        if unique(value, ["type", "id", "nonce", "approved"]).is_none() {
+            return Err(INVALID_MESSAGE);
+        }
+        executor.repositories.checked(id, &parse()?);
+        return Ok(None);
     }
     if kind != "session.cancel" && executor.active(id) {
         return Err(PARSE_ERROR);
@@ -630,6 +640,17 @@ pub fn respond(
             }
         }
         kind => match requests::task(kind, value).ok_or(INVALID_MESSAGE)? {
+            Refusal::Forbidden if kind == "task.repository" && config.is_some() => {
+                let Err((status, code)) = executor.repository(id, parse()?, raw) else {
+                    return Ok(None);
+                };
+                Reply::TaskError {
+                    id,
+                    status,
+                    code,
+                    message: "Repository request refused",
+                }
+            }
             Refusal::Retired => Reply::TaskError {
                 id,
                 status: 410,

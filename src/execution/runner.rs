@@ -96,7 +96,9 @@ impl Config {
         let bin = self.runner(turn, &req["runnerExclusions"])?;
         // A repository edit describes checkout preparation, not access to task drafts.
         let readonly = read_only(req);
-        if req.get("additional").is_some() || (!readonly && plan["kind"] == "triage") {
+        if (!readonly && plan["kind"] == "triage")
+            || (req.get("additional").is_some() && (readonly || plan["kind"] == "triage"))
+        {
             return None;
         }
         for repo in plan["repos"].as_array()? {

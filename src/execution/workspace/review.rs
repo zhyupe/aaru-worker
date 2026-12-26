@@ -1,7 +1,7 @@
 //! Read-only checks of previously captured candidates. Do not refresh refs or
 //! change the index, worktree or publication policy while inspecting a commit.
 mod advertisement;
-mod candidate;
+pub(super) mod candidate;
 #[cfg(test)]
 pub(super) use advertisement::inspect_candidate;
 mod delivery;
@@ -14,7 +14,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-fn canonical_url(raw: &str) -> io::Result<String> {
+pub(super) fn canonical_url(raw: &str) -> io::Result<String> {
     require(crate::protocol::repository::valid_url(raw))?;
     let value = raw.strip_suffix('/').unwrap_or(raw);
     let normalized = if let Some(s) = value.strip_prefix("git@") {
@@ -57,7 +57,7 @@ fn remote_url(dir: &Path, item: &Value, remote: &str) -> io::Result<Option<Strin
     Ok(Some(actual))
 }
 
-fn literal_remote(dir: &Path, remote: &str) -> io::Result<String> {
+pub(super) fn literal_remote(dir: &Path, remote: &str) -> io::Result<String> {
     let fetch = git(dir, &["remote", "get-url", "--all", "--", remote])?;
     let push = git(dir, &["remote", "get-url", "--push", "--all", "--", remote])?;
     let actual = fetch.lines().next().ok_or(io::ErrorKind::InvalidData)?;
@@ -80,7 +80,7 @@ fn literal_remote(dir: &Path, remote: &str) -> io::Result<String> {
 
 // This display key is never passed to Git. Keep SCP relative paths distinct
 // from absolute SSH paths and remove HTTPS userinfo before serialization.
-fn display_endpoint(raw: &str) -> io::Result<String> {
+pub(super) fn display_endpoint(raw: &str) -> io::Result<String> {
     require(
         !raw.chars().any(|c| c.is_control() || c.is_whitespace())
             && !raw.contains(['?', '#', '\\']),

@@ -127,13 +127,13 @@ fn remote(
             &name,
             tip,
         ]);
-        return git(cwd, &args);
+        return git_output(cwd, &args, !cfg!(test));
     }
     args.push("ls-remote");
     args.extend(mode);
     args.extend(["--", &name]);
     args.extend_from_slice(refs);
-    git(cwd, &args)
+    git_output(cwd, &args, !cfg!(test))
 }
 
 fn parse(raw: &str, target: &str) -> io::Result<Value> {

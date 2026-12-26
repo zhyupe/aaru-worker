@@ -57,6 +57,23 @@ impl Config {
             .as_ref()
             .map_err(|_| io::ErrorKind::WouldBlock.into())
     }
+    fn pin_turn(&self, work: &std::path::Path, req: &Value) -> io::Result<Vec<std::fs::File>> {
+        let mut pins = self.pin_work(work, &req["plan"])?;
+        for extra in req["additional"].as_array().into_iter().flatten() {
+            let slug = extra["repo"].as_str().ok_or(io::ErrorKind::InvalidData)?;
+            if !slug
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                || slug.is_empty()
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let dir = work.join("additional").join(slug);
+            pins.push(self.coordinator()?.pin(&dir, false)?);
+            let _dir = identity::workspace(&dir.join(".git"), &mut Command::new(""))?;
+        }
+        Ok(pins)
+    }
     fn pin_work(&self, work: &std::path::Path, plan: &Value) -> io::Result<Vec<std::fs::File>> {
         let owner = self.coordinator()?;
         let mut pins = vec![owner.pin(work, false)?];
@@ -151,6 +168,7 @@ pub(crate) struct RunnerProof {
 }
 pub struct Executor {
     pub reports: reports::Reports,
+    pub(crate) repositories: workspace::repository::Recovery,
     pub discovery_offered: bool,
     pub git_advertisement: bool,
     pub base_sets: bool,
@@ -184,6 +202,7 @@ impl Executor {
         Self {
             config,
             reports: Default::default(),
+            repositories: Default::default(),
             managed: false,
             discovery_offered: false,
             git_advertisement: false,
@@ -329,6 +348,7 @@ let mut proof=json!({"pipe":config.current(),"pty":pty,"processTree":if cfg!(win
             } else {
                 #[cfg(any(windows, target_os = "linux"))]
                 self.pipes.remove(&id);
+                self.repositories.finish(&id);
                 self.jobs.remove(&id);
             }
         }
@@ -373,9 +393,7 @@ let mut proof=json!({"pipe":config.current(),"pty":pty,"processTree":if cfg!(win
         } else {
             None
         };
-        let pins = config
-            .pin_work(&dir, &request["plan"])
-            .map_err(|_| 429u16)?;
+        let pins = config.pin_turn(&dir, &request).map_err(|_| 429u16)?;
         let root = identity::session_directory(&dir).map_err(|_| 403u16)?;
         let workspace = identity::workspace(&dir, &mut cmd).map_err(|_| 403u16)?;
         drop(root);

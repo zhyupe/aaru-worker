@@ -157,15 +157,17 @@ fn branch(v: &Json) -> bool {
 fn repo(v: &Json) -> bool {
     static SLUG: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9-]{0,127}$").unwrap());
-    let Some([Some(slug), Some(dir), Some(base), read]) =
-        strict(v, ["repoSlug", "sourceDir", "baseBranch", "read"])
-    else {
+    let Some([Some(slug), Some(dir), Some(base), read, standalone]) = strict(
+        v,
+        ["repoSlug", "sourceDir", "baseBranch", "read", "standalone"],
+    ) else {
         return false;
     };
     text(slug).is_some_and(|s| SLUG.is_match(&s))
         && absolute(dir)
         && branch(base)
         && read.is_none_or(literal_true)
+        && standalone.is_none_or(repository::standalone)
 }
 
 fn plan(v: &Json) -> bool {
@@ -536,7 +538,9 @@ pub(super) fn task(kind: &str, v: &Json) -> Option<Refusal> {
             }
             _ => false,
         },
-        "task.repository" => operation(v, "command", repository::command),
+        "task.repository" => {
+            matches!(request(v,["plan","command","authority"]),Some([Some(ws),Some(cmd),auth]) if plan(ws)&&repository::command(cmd,&auth))
+        }
         "task.prepare" => operation(v, "options", repository::preparation),
         "task.git" => operation(v, "command", repository::git),
         _ => return None,
