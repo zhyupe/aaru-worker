@@ -187,30 +187,36 @@ async fn mcp_rejects_invalid_envelopes_and_negotiates_without_forwarding() {
 async fn cancellation_targets_only_the_inflight_client_call_even_at_capacity() {
     let bridge = client(Mode::Mcp, 1024, []);
     let mut input = initialize("2025-11-25");
-    for id in 2..=6 {
+    let overflow = 6 + mcp::MAX_QUEUED;
+    for id in 2..=overflow {
         input += &format!(
             "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"task_read\"}}}}\n"
         );
     }
-    input += r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"3"}}
+    input += r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}
+{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}
+{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"3"}}
 {"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}}
 "#;
     let replies = mcp(&bridge, input.as_bytes()).await;
-    assert_eq!(replies.len(), 3);
-    assert_eq!(replies[1]["id"], 6);
-    assert_eq!(
-        replies[1]["result"]["structuredContent"]["error"]["code"],
-        "BUSY"
-    );
-    assert_eq!(replies[2]["id"], 3);
-    assert_eq!(
-        replies[2]["result"]["structuredContent"]["error"]["code"],
-        "CANCELLED"
-    );
+    assert_eq!(replies.len(), 5);
+    assert_eq!(replies[1]["id"], overflow);
+    let busy = &replies[1]["result"]["structuredContent"]["error"];
+    assert_eq!(busy["code"], "BUSY");
+    assert_eq!(busy["retryable"], true);
+    assert_eq!(replies[2]["error"]["code"], -32600);
+    for (reply, id) in replies[3..].iter().zip([7, 3]) {
+        assert_eq!(reply["id"], id);
+        assert_eq!(
+            reply["result"]["structuredContent"]["error"]["code"],
+            "CANCELLED"
+        );
+    }
     let requests = bridge.channel.requests.lock().unwrap();
     let cancelled = bridge.channel.cancellations.lock().unwrap();
     assert_eq!(cancelled[0], requests[1].0);
-    assert_eq!(cancelled.len(), 4); // EOF signals the other three exactly once.
+    assert_eq!(cancelled.len(), 5); // The fifth request took the freed slot before EOF.
+    assert_eq!(requests.len(), 5);
     assert!(requests.iter().all(|(id, _)| cancelled.contains(id)));
 }
 

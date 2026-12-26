@@ -87,7 +87,7 @@ impl ToolResult {
             error: Some(ToolError {
                 code: code.into(),
                 message: message.into(),
-                retryable: false,
+                retryable: code == "BUSY",
                 next_action: None,
                 field: None,
             }),

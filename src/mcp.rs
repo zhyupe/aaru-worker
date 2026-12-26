@@ -1,12 +1,19 @@
 use crate::{Client, Mode, PrivateChannel, Request, ToolResult, emit, encode, input};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use std::{future::poll_fn, io, pin::Pin, task::Poll};
+use std::{collections::VecDeque, future::poll_fn, io, pin::Pin, task::Poll, time::Duration};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite};
 use uuid::Uuid;
 
 const LATEST: &str = "2025-11-25";
 const MAX_PENDING: usize = 4;
+pub(crate) const MAX_QUEUED: usize = 8;
+
+struct Queued {
+    id: Value,
+    request: Request,
+    deadline: tokio::time::Instant,
+}
 
 #[derive(Default)]
 struct Protocol {
@@ -321,8 +328,36 @@ impl<C: PrivateChannel> Client<C> {
         }
         let mut protocol = Protocol::default();
         let mut pending = Vec::new();
+        let mut queue = VecDeque::<Queued>::new();
         let mut line = Vec::new();
         loop {
+            // Queue raw requests only. Authorization, write locking and operation
+            // registration still happen exclusively in the private channel.
+            let deadline = queue.front().map(|q| q.deadline);
+            if let Some(at) = deadline {
+                if at <= tokio::time::Instant::now() {
+                    let q = queue.pop_front().unwrap();
+                    let busy = ToolResult::failure("BUSY", "Session tool queue timed out");
+                    let bytes = protocol.reply(
+                        &q.id,
+                        matches!(q.request, Request::List),
+                        busy,
+                        self.limit,
+                    )?;
+                    emit(&mut output, &bytes).await?;
+                    continue;
+                }
+                if pending.len() < MAX_PENDING {
+                    let Queued { id, request, .. } = queue.pop_front().unwrap();
+                    let call_id = Uuid::new_v4();
+                    pending.push(Pending {
+                        id,
+                        list: matches!(request, Request::List),
+                        cancel: Some((&self.channel, call_id)),
+                        response: Box::pin(self.channel.request(call_id, request)),
+                    });
+                }
+            }
             let action = tokio::select! {
                 biased;
                 (index, result) = completed(&mut pending), if !pending.is_empty() => {
@@ -330,6 +365,7 @@ impl<C: PrivateChannel> Client<C> {
                     call.cancel = None;
                     Action::Reply(protocol.reply(&call.id, call.list, result, self.limit)?)
                 }
+                _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if !queue.is_empty() => continue,
                 read = read_line(&mut input, &mut line, self.limit) => {
                     if !read? { return Ok(()); }
                     let action = protocol.dispatch(&line, self.limit)?;
@@ -343,11 +379,22 @@ impl<C: PrivateChannel> Client<C> {
                 Action::Cancel(id) => {
                     if let Some(call) = pending.iter_mut().find(|call| call.id == id) {
                         call.cancel();
+                    } else if let Some(index) = queue.iter().position(|q| q.id == id) {
+                        let q = queue.remove(index).unwrap();
+                        let result = ToolResult::failure("CANCELLED", "Cancelled");
+                        let bytes = protocol.reply(
+                            &id,
+                            matches!(q.request, Request::List),
+                            result,
+                            self.limit,
+                        )?;
+                        emit(&mut output, &bytes).await?;
                     }
                 }
                 Action::Submit(id, request) => {
                     let list = matches!(request, Request::List);
-                    if pending.iter().any(|call| call.id == id) {
+                    if pending.iter().any(|call| call.id == id) || queue.iter().any(|q| q.id == id)
+                    {
                         let error = encode(
                             &json!({"jsonrpc":"2.0","id":null,"error":{
                                 "code":-32600,"message":"Duplicate request ID"
@@ -355,17 +402,15 @@ impl<C: PrivateChannel> Client<C> {
                             self.limit,
                         )?;
                         emit(&mut output, &error).await?;
-                    } else if pending.len() >= MAX_PENDING {
+                    } else if queue.len() >= MAX_QUEUED {
                         let busy = ToolResult::failure("BUSY", "Too many session tool requests");
                         let bytes = protocol.reply(&id, list, busy, self.limit)?;
                         emit(&mut output, &bytes).await?;
                     } else {
-                        let call_id = Uuid::new_v4();
-                        pending.push(Pending {
+                        queue.push_back(Queued {
                             id,
-                            list,
-                            cancel: Some((&self.channel, call_id)),
-                            response: Box::pin(self.channel.request(call_id, request)),
+                            request,
+                            deadline: tokio::time::Instant::now() + Duration::from_secs(30),
                         });
                     }
                 }
