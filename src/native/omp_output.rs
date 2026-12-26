@@ -55,6 +55,18 @@ impl<R: Read> Read for OmpOutput<R> {
                             messages.push(last);
                         }
                     }
+                } else if matches!(
+                    frame["type"].as_str(),
+                    Some("tool_stream_update" | "tool_execution_update")
+                ) {
+                    // OMP repeats cumulative tool snapshots. The adapter only
+                    // consumes the start/end payloads, but keep progress frames
+                    // for liveness and correlation.
+                    if let Some(obj) = frame.as_object_mut() {
+                        obj.remove("update");
+                        obj.remove("partialResult");
+                        obj.remove("args");
+                    }
                 } else if frame["type"] == "message_update"
                     && frame["assistantMessageEvent"]["type"] == "toolcall_delta"
                 {
@@ -112,6 +124,27 @@ mod tests {
                 _ => std::thread::yield_now(),
             }
         }
+    }
+
+    #[test]
+    fn cumulative_tool_progress_stays_bounded_without_losing_results() {
+        let snapshot = "x".repeat(32000);
+        let progress = format!(
+            "{}\n{}\n",
+            json!({"type":"tool_stream_update","toolCallId":"a","update":snapshot}),
+            json!({"type":"tool_execution_update","toolCallId":"a","partialResult":snapshot,"args":snapshot})
+        );
+        let end =
+            json!({"type":"tool_execution_end","toolCallId":"a","isError":true,"result":"failure"});
+        let output = drain(format!("{}{end}\n", progress.repeat(200))).unwrap();
+        let events: Vec<Value> = output
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(events.len(), 401);
+        assert!(events.iter().all(|e| e["toolCallId"] == "a"));
+        assert_eq!(events.last(), Some(&end));
+        assert!(output.len() < 32000);
     }
 
     #[test]
