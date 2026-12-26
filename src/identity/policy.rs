@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -51,25 +50,6 @@ fn device_name(stem: &str) -> bool {
     }
 }
 
-fn runner(adapter: &str, path: &str) -> bool {
-    let adapter = match adapter {
-        "antigravity" => "agy",
-        "codex" | "claude" | "omp" => adapter,
-        _ => return false,
-    };
-    if !absolute_node_path(path) {
-        return false;
-    }
-    let name = path.rsplit(['/', '\\']).next().unwrap();
-    if path.starts_with('/') {
-        name == adapter
-    } else {
-        name.rsplit_once('.').is_some_and(|(base, ext)| {
-            base.eq_ignore_ascii_case(adapter) && ext.eq_ignore_ascii_case("exe")
-        })
-    }
-}
-
 // Optional means absent, not JSON null. Do not add an implicit scopeMode when
 // measuring the canonical form of an older, implicitly explicit policy.
 fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
@@ -89,12 +69,6 @@ pub(crate) struct Policy {
     pub(crate) task_ids: Vec<String>,
     pub(crate) profile_ids: Vec<String>,
     pub(crate) allowed_roots: Vec<String>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(crate) pinned_runners: Option<BTreeMap<String, String>>,
 }
 
 impl Policy {
@@ -113,9 +87,6 @@ impl Policy {
             require(group.len() <= 512 && group.iter().all(|id| bounded(id, 128)))?;
         }
         require(policy.allowed_roots.len() <= 128)?;
-        if let Some(pins) = &policy.pinned_runners {
-            require(pins.iter().all(|(adapter, path)| runner(adapter, path)))?;
-        }
         Ok(policy)
     }
 
@@ -126,7 +97,6 @@ impl Policy {
             task_ids: Vec::new(),
             profile_ids: Vec::new(),
             allowed_roots: vec![root(path)?],
-            pinned_runners: None,
         })
     }
 }

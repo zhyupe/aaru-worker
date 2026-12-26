@@ -88,6 +88,35 @@ pub(super) fn adapter_probe(v: &Json) -> bool {
         && quota.is_none_or(|q| literal_true(q) && text(kind).as_deref() == Some("omp"))
 }
 
+pub(super) fn remote_context(v: &Json) -> bool {
+    let Some([Some(ctx), None, None]) = super::json::loose(
+        v,
+        ["remoteToolContext", "localDiscovery", "localToolContext"],
+    ) else {
+        return false;
+    };
+    let Some([Some(kind), command, Some(paths), Some(binding), model]) = strict(
+        ctx,
+        [
+            "adapterKind",
+            "command",
+            "runnerExclusions",
+            "scope",
+            "model",
+        ],
+    ) else {
+        return false;
+    };
+    scope(binding)
+        && array(paths, 0, 129, absolute)
+        && matches!(
+            text(kind).as_deref(),
+            Some("codex" | "omp" | "claude" | "antigravity")
+        )
+        && command.is_none_or(bounded::<4096>)
+        && model.is_none_or(bounded::<512>)
+}
+
 fn scope_id(v: &Json) -> bool {
     text(v).is_some_and(|s| {
         (1..=128).contains(&s.len())

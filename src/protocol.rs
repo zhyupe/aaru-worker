@@ -200,7 +200,19 @@ pub fn respond(
             executor.withdraw_tools();
             let mut inventory = inventory();
             let probe = parse()?;
-            let local = if let Some(context) = probe
+            let local = if let Some(ctx) = probe.get("remoteToolContext") {
+                if !executor.discovery_offered
+                    || probe["discoveryProtocol"] != 1
+                    || raw.len() > MAX_CONTROL
+                    || !requests::remote_context(value)
+                    || config.is_none_or(|cfg| {
+                        cfg.node_id == "stdio" || cfg.authorize_scope(ctx).is_none()
+                    })
+                {
+                    return Err(INVALID_MESSAGE);
+                }
+                Some(ctx.clone())
+            } else if let Some(context) = probe
                 .get("localDiscovery")
                 .or_else(|| probe.get("localToolContext"))
             {
@@ -243,15 +255,9 @@ pub fn respond(
                         )
                         .is_some()
                     {
-                        inventory.capabilities.insert(
-                            kind.into(),
-                            if cfg.policy.pinned_runners.is_some() {
-                                "pinned"
-                            } else {
-                                "discovered"
-                            }
-                            .into(),
-                        );
+                        inventory
+                            .capabilities
+                            .insert(kind.into(), "discovered".into());
                     }
                 }
             }
@@ -309,9 +315,7 @@ pub fn respond(
             let bytes = serde_json::to_vec(&reply).map_err(|_| PARSE_ERROR)?;
             #[cfg(any(windows, target_os = "linux"))]
             if probe == serde_json::json!({"type":"probe"})
-                && config.is_some_and(|cfg| {
-                    cfg.node_id != "stdio" && cfg.policy.pinned_runners.is_some()
-                })
+                && config.is_some_and(|cfg| cfg.node_id != "stdio")
                 && bytes.len() + 4096 <= MAX_CONTROL
             {
                 executor.legacy_versions(serde_json::to_value(&reply).map_err(|_| PARSE_ERROR)?)?;
@@ -417,19 +421,21 @@ pub fn respond(
                 .filter(|x| requests::uuid(x))
                 .ok_or(INVALID_MESSAGE)?;
             #[cfg(any(windows, target_os = "linux"))]
-            let edit_tools = negotiation.edit_tools()
-                && request["mode"] == "pipe"
+            let edit_tools = (if request.get("edit").is_some() {
+                negotiation.edit_tools()
+            } else {
+                negotiation.business()
+            }) && request["mode"] == "pipe"
                 && request["turn"]["writeMode"] == "write"
                 && executor
                     .tool_proofs
-                    .contains_key(request["turn"]["adapterKind"].as_str().unwrap_or(""))
-                && request.get("edit").is_some();
+                    .contains_key(request["turn"]["adapterKind"].as_str().unwrap_or(""));
             #[cfg(any(windows, target_os = "linux"))]
             let tool = {
                 // Read-only workspaces may emit bounded coordination intents.
                 // They use the same durable journal as edit turns. No plugin
                 // mutations, repository operations or permission grants here.
-                let coordination = negotiation.edit_tools()
+                let coordination = (negotiation.edit_tools() || negotiation.business())
                     && request["mode"] == "pipe"
                     && request["turn"]["writeMode"] == "readonly";
                 executor
@@ -450,6 +456,8 @@ pub fn respond(
                                                 matches!(name, "dispatch_task" | "route_to_task")
                                             } else {
                                                 matches!(name, "return_to_sender" | "ask_user")
+                                                    || (name == "submit_code_review"
+                                                        && negotiation.business())
                                             }))
                                     {
                                         return Err(());
@@ -494,6 +502,9 @@ pub fn respond(
                     && (request["mode"] != "pty" || executor.pty)
                     && match request["turn"]["writeMode"].as_str() {
                         Some("readonly") => request.get("edit").is_none(),
+                        Some("write") if request.get("edit").is_none() => {
+                            edit_tools && request["plan"]["kind"] != "triage"
+                        }
                         Some("write") => {
                             executor.file_edits
                                 && (request["edit"].is_object()
@@ -516,15 +527,15 @@ pub fn respond(
                     })
                 {
                     let Ok(tool) = tool.and_then(|t| {
-                        if t.is_none()
-                            || (executor.tools_current()
+                        if (t.is_none() && request["mode"] == "pty")
+                            || (t
+                                .as_ref()
+                                .is_some_and(|bindings| bindings.contains_key("aaru"))
+                                && executor.tools_current()
                                 && negotiation.tool_limit().is_some()
                                 && executor.tool_proofs.contains_key(
                                     request["turn"]["adapterKind"].as_str().unwrap_or(""),
-                                )
-                                && config.is_some_and(|c| {
-                                    c.policy.pinned_runners.is_some() || c.node_id == "stdio"
-                                }))
+                                ))
                         {
                             Ok(t)
                         } else {

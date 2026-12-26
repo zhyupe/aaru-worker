@@ -255,8 +255,11 @@ impl Executor {
                 if adapters && views && response["inventory"]["discovery"].is_object(){
                     let deadline=std::time::Instant::now()+Duration::from_secs(8);
                     for kind in ["claude","omp","antigravity","qoder"] {
-                        if local.as_ref().is_some_and(|t|t["adapterKind"]!=kind) || (local.is_none() && (kind=="qoder" || config.policy.pinned_runners.is_none())) || (kind=="antigravity" && !acp) || (kind=="qoder" && !qoder) {continue;}
+                        if local.as_ref().is_some_and(|t|t["adapterKind"]!=kind) || (local.is_none() && kind=="qoder") || (kind=="antigravity" && !acp) || (kind=="qoder" && !qoder) {continue;}
                         if let Some(p)=config.adapter_tools(kind,local.as_ref(),deadline){
+                            if kind=="omp" && cfg!(target_os="linux") && local.as_ref().is_some_and(|t|t.get("scope").is_some()){
+                                proof["ompModel"]=json!(match config.isolated_model(&p,local.as_ref().and_then(|t|t["model"].as_str()),deadline){Some(true)=>"listed",Some(false)=>"missing",None=>"unknown"});
+                            }
                             proof["toolModes"][kind]=json!(if p.cli{"cli"}else{"mcp"});
                             if kind!="qoder"{
                                 let row=&mut response["inventory"]["discovery"][kind]["sessionTools"];

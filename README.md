@@ -34,24 +34,19 @@ project `p` to use a locally installed OMP executable on Linux, use
   "projectIds": ["p"],
   "taskIds": [],
   "profileIds": [],
-  "allowedRoots": ["/srv/aaru-work"],
-  "pinnedRunners": {"omp": "/opt/bin/omp"}
+  "allowedRoots": ["/srv/aaru-work"]
 }
 ```
 
 Start with `aaru-worker --server https://your-server.example --policy /etc/aaru/worker.json`.
 For the private launcher set `AARU_WORKER_POLICY` to the file path and use
-`aaru-worker --stdio`. Restart after changing policy. Explicit policies require pins unless they use
-`scopeMode: "agent_bound"`. Alternatively use `--home <workspace-root>` to
-allow profile-bound tasks with trusted executable discovery. Setting an
-explicit pin table disables discovery even for missing entries. The policy and resolved runner paths are reported
-to the paired server. Use a dedicated unprivileged account, private
+`aaru-worker --stdio`. Restart after changing policy. Unknown fields fail closed. For an old runner table, stop dispatch, review scopes and roots, transfer paths to Profiles and remove the table. Narrow grants to individual Profiles first if the old table limited adapters. Both explicit and agent-bound scopes use trusted discovery. Use a dedicated unprivileged account, private
 `AARU_HOME` and trusted binaries and parent directories outside all allowed
 roots. The runner inherits the Worker account and environment. Only authorize
 trusted projects for write access, especially when using OMP with its tools.
 
-* Pin native executables named `omp`, `codex` or `claude` (with `.exe` on
-  Windows). A supplied command must equal the pin. The Worker constructs
+* Use native executables named `omp`, `codex` or `claude` (with `.exe` on
+  Windows). Use matching absolute paths or standard directories and PATH. The Worker constructs
   arguments and writes prompt data to stdin without invoking a shell.
 * Use a workspace directory under an allowed root, ending in
   `tasks/<taskId>` or `.aaru/triage/<projectId>` for read-only triage.
@@ -101,8 +96,7 @@ original request ID for reconciliation after disconnect.
 ### Isolated ACP sessions
 
 When both parties negotiate `acpPipeVersions: [1]` and read views, a new
-read-only work turn can launch the fixed `agy acp` command. Pin the
-executable as `antigravity` in pinned policies. The Server runs the same
+read-only work turn can launch the fixed `agy acp` command. Configure agy on the Profile. The Server runs the same
 ACP adapter over stdio and WebSocket, using the private working directory
 reported at startup. This capability does not authorize triage, writes,
 session restoration, or additional command arguments.

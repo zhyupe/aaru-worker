@@ -168,7 +168,6 @@ fn policy_precedence_root_boundaries_and_strict_schema() {
     let valid = json!({
         "projectIds": ["é".repeat(128)], "taskIds": [], "profileIds": [],
         "allowedRoots": [root, root],
-        "pinnedRunners": {"omp": "d:/Bin/OMP.EXE", "codex":"/bin/codex"}
     });
     let write = |data: &Value| fs::write(&policy, serde_json::to_vec(data).unwrap()).unwrap();
     write(&valid);
@@ -191,11 +190,6 @@ fn policy_precedence_root_boundaries_and_strict_schema() {
         ("allowedRoots", json!(["relative"])),
         ("allowedRoots", json!([missing])),
         ("allowedRoots", json!([policy])),
-        ("pinnedRunners", json!(null)),
-        ("pinnedRunners", json!({"omp":null})),
-        ("pinnedRunners", json!({"other":"/bin/other"})),
-        ("pinnedRunners", json!({"codex":"/bin/Codex"})),
-        ("pinnedRunners", json!({"claude":"C:/Bin/claude"})),
     ] {
         let mut data = valid.clone();
         data[field] = invalid;

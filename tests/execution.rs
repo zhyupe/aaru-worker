@@ -10,6 +10,14 @@ use uuid::Uuid;
 
 fn launch(root: &Path) -> Child {
     let mut worker = Command::new(env!("CARGO_BIN_EXE_aaru-worker"))
+        .env(
+            "PATH",
+            std::env::join_paths(
+                std::iter::once(root.to_owned())
+                    .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+            )
+            .unwrap(),
+        )
         .env("AARU_HOME", root.join("state"))
         .env("AARU_WORKER_POLICY", root.join("policy.json"))
         .stdin(Stdio::piped())
@@ -60,6 +68,31 @@ fn reconnect_workspace_cancellation_and_isolation() {
 assert_eq!(&args[1..], &["usage","--json","--redact","--no-extensions"]);
 println!(r#"{{"generatedAt":1800000000000,"capacity":{{"omp":[{{"window":"5h","accounts":2,"remainingAccounts":0.5}}]}}}}"#);
 return;
+}
+if args.iter().any(|a|a=="--help"){ println!("--mode --only-mcp");return; }
+if args.iter().any(|a|a=="--only-mcp"){
+    assert!(args.windows(2).any(|pair|pair==["--tools","read"]));
+    assert!(args.windows(2).any(|pair|pair[0]=="--only-mcp" && pair[1].starts_with("aaru__")));
+    println!("ready");
+    let prompt=std::io::read_to_string(std::io::stdin()).unwrap();
+    assert_eq!(prompt,"hello");
+    use std::io::{BufRead,Write};
+    use std::process::{Command,Stdio};
+    let config=std::fs::read_to_string(std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".omp/agent/mcp.json")).unwrap();
+    let value=|key:&str|config.split_once(key).unwrap().1.split('"').next().unwrap().replace(r"\\",r"\");
+    let mut relay=Command::new(value(r#""command":""#)).args(["--internal-mcp-relay",&value(r#""--internal-mcp-relay",""#)]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut lines=std::io::BufReader::new(relay.stdout.take().unwrap()).lines();
+    let writer=relay.stdin.as_mut().unwrap();
+    for msg in [r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"fixture","version":"1"},"capabilities":{}}}"#,r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"task_read","arguments":{}}}"#] {
+        writeln!(writer,"{msg}").unwrap();
+    }
+    assert!(lines.next().unwrap().unwrap().contains("serverInfo"));
+    assert!(lines.next().unwrap().unwrap().contains("verified"));
+    relay.kill().ok();
+    relay.wait().unwrap();
+    assert!(std::fs::write("denied","bad").is_err());
+    println!("received");
+    return;
 }
 if args.iter().any(|a| a=="rpc") {
                 for flag in ["--no-extensions","--no-lsp","--no-pty","--session-dir","priority"] {
@@ -113,7 +146,7 @@ if args.iter().any(|a| a=="rpc") {
     fs::write(
         root.join("policy.json"),
         json!({"projectIds":["p"],"taskIds":[],"profileIds":[],
-        "allowedRoots":[root.join("work")],"pinnedRunners":{"codex":bin,"omp":omp}})
+        "allowedRoots":[root.join("work")]})
         .to_string(),
     )
     .unwrap();
@@ -121,11 +154,11 @@ if args.iter().any(|a| a=="rpc") {
     send(&mut worker, &json!({"type":"probe"}));
     assert_eq!(
         read(&mut worker)["inventory"]["capabilities"]["codex"],
-        "pinned"
+        "discovered"
     );
     send(
         &mut worker,
-        &json!({"type":"probe.adapter","id":uuid(),"adapterKind":"omp","ompQuota":true}),
+        &json!({"type":"probe.adapter","id":uuid(),"adapterKind":"omp","command":omp,"ompQuota":true}),
     );
     let quota = read(&mut worker);
     assert_eq!(quota["limits"][0]["remainingPercent"], 25., "{quota}");
@@ -198,8 +231,7 @@ if args.iter().any(|a| a=="rpc") {
     assert_eq!(read(&mut worker)["code"], "HANDOFF_FILE_CONFLICT");
     assert_eq!(fs::read(&file).unwrap(), b"one");
     let mut rpc = run.clone();
-    rpc["turn"] =
-        json!({"adapterKind":"omp","writeMode":"readonly","vendorSessionId":uuid(),"speed":"fast"});
+    rpc["turn"] = json!({"adapterKind":"omp","command":omp,"writeMode":"readonly","vendorSessionId":uuid(),"speed":"fast"});
     rpc["prompt"] = json!("line\nnext");
     for round in 0..2 {
         if round == 1 {
@@ -274,7 +306,7 @@ if args.iter().any(|a| a=="rpc") {
     );
     send(
         &mut worker,
-        &json!({"type":"probe","executionVersions":[2]}),
+        &json!({"type":"probe","executionVersions":[2],"discoveryProtocol":1,"toolAdapterVersions":[1],"readViewVersions":[1],"turnRecoveryVersions":[1],"localToolContext":{"adapterKind":"omp","command":omp,"runnerExclusions":[work]}}),
     );
     let proof = read(&mut worker);
     assert_eq!(proof["executionVersion"], 2, "{proof}");
@@ -295,7 +327,41 @@ if args.iter().any(|a| a=="rpc") {
     if proof["executionCapabilities"]["pipe"] == true {
         let mut pipe = start_frame.clone();
         pipe["id"] = json!(uuid());
-        pipe["turn"]["writeMode"] = json!("readonly");
+        pipe["turn"] = json!({"adapterKind":"omp","command":omp,"writeMode":"readonly"});
+        send(&mut worker, &pipe);
+        assert_eq!(read(&mut worker)["code"], "WORKER_SCOPE_FORBIDDEN");
+        assert_eq!(
+            proof["executionCapabilities"]["toolModes"]["omp"], "mcp",
+            "{proof}"
+        );
+        let caps = json!([
+            "process.duplex.v1",
+            "workspace.isolation.v1",
+            "session.tools.v1",
+            "session.tools.manifest.v1",
+            "session.tools.business.v1"
+        ]);
+        let round = uuid();
+        send(
+            &mut worker,
+            &json!({"type":"ping","negotiation":{"id":round,"phase":"offer","versions":[1],"capabilities":caps,"maxBytes":65536}}),
+        );
+        let answer = read(&mut worker);
+        assert_eq!(answer["negotiation"]["capabilities"], caps);
+        send(
+            &mut worker,
+            &json!({"type":"ping","negotiation":{"id":round,"phase":"confirm","version":1,"capabilities":caps,"maxBytes":65536}}),
+        );
+        assert_eq!(read(&mut worker)["type"], "pong");
+        let bind = |worker: &mut Child, pipe: &Value| {
+            send(
+                worker,
+                &json!({"type":"session.tools.bind","version":1,"binding":uuid(),"executionRequestId":pipe["id"],"requestId":uuid(),"mode":"mcp","maxBytes":65536,"tools":[{"name":"task_read","access":"read"},{"name":"prepare_repository","access":"write"}]}),
+            )
+        };
+        pipe["id"] = json!(uuid());
+        pipe["turn"]["writeMode"] = json!("write");
+        bind(&mut worker, &pipe);
         let key = json!({"id":pipe["id"],"sessionId":pipe["sessionId"],"turnId":pipe["turnId"]});
         let control = |fields: Value| {
             let mut frame = key.clone();
@@ -314,7 +380,9 @@ if args.iter().any(|a| a=="rpc") {
         loop {
             use base64::{Engine, engine::general_purpose::STANDARD};
             let frame = read(&mut worker);
-            assert_eq!(frame["turnId"], pipe["turnId"]);
+            if frame["type"] != "session.tools.call" {
+                assert_eq!(frame["turnId"], pipe["turnId"]);
+            }
             match frame["type"].as_str().unwrap() {
                 "exec.output" => {
                     output.extend(STANDARD.decode(frame["data"].as_str().unwrap()).unwrap());
@@ -333,6 +401,13 @@ if args.iter().any(|a| a=="rpc") {
                         sent = true
                     }
                 }
+                "session.tools.call" => {
+                    assert_eq!(frame["name"], "task_read");
+                    send(
+                        &mut worker,
+                        &json!({"type":"session.tools.result","version":1,"binding":frame["binding"],"requestId":frame["requestId"],"result":{"ok":true,"data":{"challenge":"verified"}}}),
+                    );
+                }
                 "exec.ack" => acks.push(frame["seq"].as_u64().unwrap()),
                 "exec.done" => {
                     assert_eq!(frame["result"]["exitCode"], 0, "{frame}");
@@ -348,12 +423,10 @@ if args.iter().any(|a| a=="rpc") {
         );
         send(&mut worker, &pipe);
         let replay = read(&mut worker);
-        assert_eq!(
-            replay,
-            json!({"type":"exec.done","id":pipe["id"],"sessionId":pipe["sessionId"],"turnId":pipe["turnId"],"result":{"exitCode":0,"signal":null,"stderr":""}})
-        );
+        assert_eq!(replay["code"], "WORKER_SCOPE_FORBIDDEN");
         pipe["id"] = json!(uuid());
         pipe["turnId"] = json!(uuid());
+        bind(&mut worker, &pipe);
         send(&mut worker, &pipe);
         assert_eq!(read(&mut worker)["type"], "exec.started");
         assert_eq!(read(&mut worker)["type"], "exec.output");
@@ -366,7 +439,7 @@ if args.iter().any(|a| a=="rpc") {
         assert_eq!(stopped["type"], "exec.error", "{stopped}");
         assert_eq!(stopped["code"], "WORKER_TURN_CANCELLED");
         send(&mut worker, &pipe);
-        assert_eq!(read(&mut worker), stopped);
+        assert_eq!(read(&mut worker)["code"], "WORKER_SCOPE_FORBIDDEN");
     }
     let mut oversized = run.clone();
     oversized["id"] = json!(uuid());

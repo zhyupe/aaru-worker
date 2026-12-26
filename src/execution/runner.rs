@@ -3,7 +3,7 @@ use crate::identity::{absolute_node_path, canonical, contains};
 use std::path::Path;
 
 impl Config {
-    pub(super) fn authorize_scope(&self, plan: &Value) -> Option<()> {
+    pub(crate) fn authorize_scope(&self, plan: &Value) -> Option<()> {
         let scope = &plan["scope"];
         let policy = &self.policy;
         let task = scope["taskId"].as_str()?;
@@ -79,7 +79,8 @@ impl Config {
             return None;
         }
         let bin = self.runner(turn, &req["runnerExclusions"])?;
-        let readonly = turn["writeMode"] == "readonly";
+        let readonly =
+            turn["writeMode"] == "readonly" || (req["mode"] == "pipe" && req.get("edit").is_none());
         if req.get("additional").is_some() || (!readonly && plan["kind"] == "triage") {
             return None;
         }

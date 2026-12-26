@@ -414,9 +414,7 @@ impl Turn<'_> {
                 && matches!(
                     req["turn"]["adapterKind"].as_str(),
                     Some("codex" | "claude" | "omp" | "antigravity" | "qoder")
-                )
-                && req["turn"]["writeMode"] == "write"
-                && req.get("edit").is_some(),
+                ),
         )?;
         let uuid = |v: &Value| {
             Uuid::try_parse(v.as_str().unwrap_or_default()).map_err(|_| io::ErrorKind::InvalidInput)

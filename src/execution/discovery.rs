@@ -76,7 +76,7 @@ impl Executor {
                 .spawn(move || {
                     let deadline = std::time::Instant::now() + Duration::from_secs(5);
                     for kind in ["codex", "claude", "omp"] {
-                        if response["inventory"]["capabilities"][kind] != "pinned"
+                        if response["inventory"]["capabilities"][kind] != "discovered"
                             || std::time::Instant::now() >= deadline
                             || !config.current()
                         {
@@ -109,6 +109,28 @@ impl Executor {
     }
 }
 
+fn model_inventory(output: &str, requested: Option<&str>) -> Option<bool> {
+    output
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|frame| {
+            if frame["type"] != "response"
+                || frame["command"] != "get_available_models"
+                || frame["success"] != true
+            {
+                return None;
+            }
+            Some(frame["data"]["models"].as_array()?.iter().any(|m| {
+                let (Some(id), Some(provider)) = (m["id"].as_str(), m["provider"].as_str()) else {
+                    return false;
+                };
+                !id.is_empty()
+                    && !provider.is_empty()
+                    && requested
+                        .is_none_or(|value| value == id || value == format!("{provider}/{id}"))
+            }))
+        })
+}
 fn executable(kind: &str) -> Option<String> {
     let stem = match kind {
         "codex" | "claude" | "omp" => kind,
@@ -146,6 +168,9 @@ fn directories() -> Vec<PathBuf> {
         }
         #[cfg(unix)]
         roots.push(home.join(".npm-global/bin"));
+    }
+    if let Some(path) = env::var_os("PATH") {
+        roots.extend(env::split_paths(&path));
     }
     roots.retain(|p| p.is_absolute());
     roots
@@ -222,15 +247,37 @@ fn trusted(path: &Path, name: &str, blocked: &[PathBuf]) -> Option<String> {
 }
 
 impl Config {
-    // Only probe a pinned, authorized CLI on an opted-in isolated connection.
-    // A PATH lookup alone must never run code on a node heartbeat.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn isolated_model(
+        &self,
+        runner: &RunnerProof,
+        requested: Option<&str>,
+        deadline: std::time::Instant,
+    ) -> Option<bool> {
+        let cfg = self;
+        let stage = crate::isolation::Stage::new(&cfg.records, &runner.binary, false).ok()?;
+        if stage.runner_digest().ok()? != runner.digest {
+            return None;
+        }
+        let output = crate::isolation::query_stage(
+            stage,
+            &cfg.records,
+            &runner.binary,
+            deadline,
+            Some("omp"),
+            &AtomicBool::new(false),
+        )
+        .ok()?;
+        model_inventory(&output, requested)
+    }
+
     #[cfg(any(windows, target_os = "linux"))]
     pub(super) fn check_codex_tools(
         &self,
         inventory: &mut Value,
         local: Option<Value>,
     ) -> Option<RunnerProof> {
-        if (inventory["capabilities"]["codex"] != "pinned"
+        if (inventory["capabilities"]["codex"] != "discovered"
             && !(self.node_id == "stdio" && local.is_some()))
             || inventory["discovery"]["codex"]["sessionTools"]["managedMcpStdio"] != "unknown"
             || !self.current()
@@ -353,32 +400,19 @@ impl Config {
             when: std::time::Instant::now(),
         })
     }
-    /// Only agent-bound nodes without a pin table may resolve a runner by name.
-    /// A missing entry in an explicit table is a denial, never a PATH lookup.
     pub fn runner(&self, turn: &Value, exclusions: &Value) -> Option<String> {
         if self.policy.allowed_roots.is_empty() {
             return None;
         }
         let kind = turn["adapterKind"].as_str()?;
-        let name =
-            if kind == "qoder" && self.node_id == "stdio" && self.policy.pinned_runners.is_none() {
-                format!("qodercli{}", env::consts::EXE_SUFFIX)
-            } else {
-                executable(kind)?
-            };
+        let name = if kind == "qoder" && self.node_id == "stdio" {
+            format!("qodercli{}", env::consts::EXE_SUFFIX)
+        } else {
+            executable(kind)?
+        };
         let command = turn.get("command").and_then(Value::as_str);
         let blocked = self.exclusions(exclusions)?;
         let resolve = |p: &Path| trusted(p, &name, &blocked);
-        if let Some(table) = &self.policy.pinned_runners {
-            let pin = table.get(kind)?;
-            if command.is_some_and(|c| c != pin) {
-                return None;
-            }
-            return resolve(Path::new(pin));
-        }
-        if self.policy.scope_mode.as_deref() != Some("agent_bound") {
-            return None;
-        }
         if let Some(cmd) = command.filter(|c| !matches_name(c, &name)) {
             return resolve(Path::new(cmd));
         }
@@ -415,7 +449,6 @@ impl Config {
     }
     pub(crate) fn local_terminal(&self, req: &Value, command: &str) -> Option<String> {
         if self.node_id != "stdio"
-            || self.policy.pinned_runners.is_some()
             || self.policy.scope_mode.as_deref() != Some("agent_bound")
             || self.policy.allowed_roots.is_empty()
         {
@@ -466,6 +499,13 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn isolated_model_catalog_requires_exact_provider_and_model() {
+        let frame=json!({"type":"response","command":"get_available_models","success":true,"data":{"models":[{"provider":"local","id":"demo"}]}}).to_string();
+        assert_eq!(model_inventory(&frame, Some("local/demo")), Some(true));
+        assert_eq!(model_inventory(&frame, Some("other/demo")), Some(false));
+        assert_eq!(model_inventory("invalid", None), None);
+    }
     #[test]
     fn runner_names_are_not_shell_commands() {
         assert_eq!(
