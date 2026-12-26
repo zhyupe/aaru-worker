@@ -542,13 +542,15 @@ pub(super) fn git(v: &Json) -> bool {
             strict(v, ["op", "repo", "branch", "item"]).is_some_and(|f| f[3].is_some_and(item))
         }
         Some("check") => {
-            let Some([_, _, _, Some(input), Some(candidates), Some(force)]) = strict(
+            let Some([_, _, _, Some(input), Some(candidates), force]) = strict(
                 v,
                 ["op", "repo", "branch", "item", "candidates", "forcePush"],
             ) else {
                 return false;
             };
-            item(input) && array(candidates, 0, usize::MAX, pair) && boolean(force)
+            item(input)
+                && array(candidates, 0, usize::MAX, pair)
+                && force.is_none_or(|v| v.get() == "false")
         }
         _ => false,
     }

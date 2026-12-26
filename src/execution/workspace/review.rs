@@ -61,7 +61,19 @@ fn remote_url(dir: &Path, item: &Value, remote: &str) -> io::Result<Option<Strin
 pub(super) fn literal_remote(dir: &Path, remote: &str) -> io::Result<String> {
     let fetch = fetch_remote(dir, remote)?;
     let push = git(dir, &["remote", "get-url", "--push", "--all", "--", remote])?;
-    require(push.lines().eq(std::iter::once(fetch.as_str())))?;
+    let mut lines = push.lines();
+    let target = lines.next().ok_or(io::ErrorKind::InvalidData)?;
+    require(
+        lines.next().is_none()
+            && (target == fetch
+                || fetch
+                    .strip_prefix("https://github.com/")
+                    .is_some_and(|path| {
+                        !path.is_empty()
+                            && !path.contains(['?', '#', '@'])
+                            && target.strip_prefix("git@github.com:") == Some(path)
+                    })),
+    )?;
     Ok(fetch)
 }
 
@@ -182,7 +194,12 @@ fn head(
     Ok((dir, sha))
 }
 
-fn inspect(plan: &Value, work: &Path, request: &Value, stop: &AtomicBool) -> io::Result<Value> {
+pub(super) fn inspect(
+    plan: &Value,
+    work: &Path,
+    request: &Value,
+    stop: &AtomicBool,
+) -> io::Result<Value> {
     let branch = plan["branch"].as_str().ok_or(io::ErrorKind::InvalidInput)?;
     require(request["branch"] == branch && !stop.load(Ordering::Acquire))?;
     let mut repos = HashMap::new();
@@ -240,7 +257,42 @@ fn inspect(plan: &Value, work: &Path, request: &Value, stop: &AtomicBool) -> io:
         let (_, sha) = head(work, get(&request["repo"])?, branch, &request["head"])?;
         return Ok(json!({"op":"verify","sha":sha}));
     }
-    require(request["op"] == "review" && request["items"][0]["repo"] == request["repo"])?;
+    if request["op"] == "check" {
+        let item = &request["item"];
+        let repo = get(&request["repo"])?;
+        let (dir, _) = head(work, repo, branch, &item["candidateSha"])?;
+        let observed = delivery::read(work, repo, branch, request, stop)?;
+        require(
+            observed["sha"] == item["expectedRemoteSha"]
+                && observed["defaultRef"] != item["targetRef"],
+        )?;
+        for link in item["submoduleLinks"]
+            .as_array()
+            .ok_or(io::ErrorKind::InvalidInput)?
+        {
+            let candidate = request["candidates"]
+                .as_array()
+                .and_then(|v| v.iter().find(|pair| pair[0] == link["repoSlug"]))
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            let path = link["path"].as_str().ok_or(io::ErrorKind::InvalidInput)?;
+            let oid = git(
+                &dir,
+                &[
+                    "--no-replace-objects",
+                    "rev-parse",
+                    "--verify",
+                    &format!("HEAD:{path}"),
+                ],
+            )?;
+            require(candidate[1] == oid.trim_end())?;
+        }
+        return Ok(json!({"op":"check","defaultRef":observed["defaultRef"]}));
+    }
+    let prepare = request["op"] == "prepare";
+    let capture = prepare || request["capture"] == true;
+    require(
+        (request["op"] == "review" || prepare) && request["items"][0]["repo"] == request["repo"],
+    )?;
     let mut items = vec![];
     let mut locations = vec![];
     let mut seen = HashSet::new();
@@ -267,14 +319,17 @@ fn inspect(plan: &Value, work: &Path, request: &Value, stop: &AtomicBool) -> io:
         git(&dir, &["check-ref-format", &base_ref])?;
         git(&dir, &["check-ref-format", &remote_ref])?;
         let url = remote_url(&dir, item, remote)?;
-        if request["capture"] == true {
+        if capture {
             let origin = url
                 .as_deref()
                 .or_else(|| repo["sourceDir"].as_str())
                 .ok_or(io::ErrorKind::InvalidInput)?;
             locations.push(graph::Location::parse(origin, &dir, None)?);
         }
-        let digest = format!("{:x}", Sha256::digest(url.unwrap_or_default().as_bytes()));
+        let digest = format!(
+            "{:x}",
+            Sha256::digest(url.as_deref().unwrap_or_default().as_bytes())
+        );
         let mut row = json!({"repo":item["repo"],"head":sha,"baseBranch":base,"baseHead":commit(&dir,&base_ref)?,
             "dependsOnRepos":item["dependsOnRepos"],"remoteUrlDigest":digest});
         if git(&dir, &["for-each-ref", "--format=%(refname)", &remote_ref])?
@@ -284,10 +339,45 @@ fn inspect(plan: &Value, work: &Path, request: &Value, stop: &AtomicBool) -> io:
             row["remoteBaseHead"] = json!(commit(&dir, &remote_ref)?);
             row["remoteBaseRef"] = json!(remote_ref);
         }
+        if prepare {
+            require(item.get("branch").is_none_or(|b| b == branch))?;
+            let endpoint = literal_remote(&dir, remote)?;
+            require(
+                url.as_deref() == Some(endpoint.as_str())
+                    && crate::protocol::repository::valid_url(&endpoint),
+            )?;
+            let target = format!("refs/heads/{branch}");
+            let state = delivery::observe(&endpoint, &target)?;
+            require(state["defaultRef"] != target)?;
+            if let Some(previous) = state["sha"].as_str() {
+                git(
+                    &dir,
+                    &[
+                        "--no-replace-objects",
+                        "merge-base",
+                        "--is-ancestor",
+                        previous,
+                        &sha,
+                    ],
+                )?;
+            }
+            row["expectedRemoteSha"] = state["sha"].clone();
+            row["remoteName"] = json!(remote);
+            row["submoduleLinks"] = json!([]);
+        }
         items.push(row);
     }
-    if request["capture"] == true {
+    if capture {
         graph::capture(work, &mut items, locations, stop)?;
+    }
+    if prepare {
+        let prepared=items.iter().enumerate().map(|(idx,i)|json!({
+            "seq":idx,"repoSlug":i["repo"],"branch":branch,"remoteName":i["remoteName"],
+            "targetRef":format!("refs/heads/{branch}"),"remoteUrlDigest":i["remoteUrlDigest"],
+            "candidateSha":i["head"],"expectedRemoteSha":i["expectedRemoteSha"],
+            "dependsOnRepos":i["dependsOnRepos"],"submoduleLinks":i["submoduleLinks"]
+        })).collect::<Vec<_>>();
+        return Ok(json!({"op":"prepare","items":prepared}));
     }
     Ok(json!({"op":"review","items":items}))
 }
@@ -301,6 +391,44 @@ pub(super) fn check(
     let mut result = inspect(plan, work, request, stop)?;
     if request["op"] != "read" && request["op"] != "advertisement" && request["op"] != "candidate" {
         require(result == inspect(plan, work, request, stop)?)?;
+    }
+    if request["op"] == "review" && request["capture"] == true {
+        let branch = plan["branch"].as_str().ok_or(io::ErrorKind::InvalidInput)?;
+        for row in result["items"]
+            .as_array_mut()
+            .ok_or(io::ErrorKind::InvalidData)?
+        {
+            let item = request["items"]
+                .as_array()
+                .and_then(|a| a.iter().find(|i| i["repo"] == row["repo"]))
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            let dir = work
+                .join("repos")
+                .join(row["repo"].as_str().ok_or(io::ErrorKind::InvalidInput)?);
+            let url = remote_url(
+                &dir,
+                item,
+                item["remote"].as_str().ok_or(io::ErrorKind::InvalidInput)?,
+            )?
+            .ok_or(io::ErrorKind::NotFound)?;
+            require(
+                crate::protocol::repository::valid_url(&url)
+                    && row["remoteUrlDigest"] == format!("{:x}", Sha256::digest(url.as_bytes())),
+            )?;
+            let target = format!("refs/heads/{branch}");
+            let base = format!(
+                "refs/heads/{}",
+                row["baseBranch"]
+                    .as_str()
+                    .ok_or(io::ErrorKind::InvalidInput)?
+            );
+            let raw = delivery::advertise(&url, Some("--heads"), &[&target, &base])?;
+            row["publishedHead"] = delivery::parse(&raw, &target)?["sha"].clone();
+            row["liveBase"] = delivery::parse(&raw, &base)?["sha"].clone();
+        }
+    }
+    if request["op"] != "review" {
+        return Ok(result);
     }
     if let Some(items) = result.get_mut("items").and_then(Value::as_array_mut) {
         let now = SystemTime::now()

@@ -43,7 +43,7 @@ pub(super) fn read(
     Ok(observed)
 }
 
-fn observe(url: &str, target: &str) -> io::Result<Value> {
+pub(super) fn observe(url: &str, target: &str) -> io::Result<Value> {
     parse(
         &advertise(url, Some("--symref"), &["HEAD", target])?,
         target,
@@ -136,7 +136,7 @@ fn remote(
     git_output(cwd, &args, !cfg!(test))
 }
 
-fn parse(raw: &str, target: &str) -> io::Result<Value> {
+pub(super) fn parse(raw: &str, target: &str) -> io::Result<Value> {
     let mut sha = None;
     let mut default = None;
     for line in raw.lines() {

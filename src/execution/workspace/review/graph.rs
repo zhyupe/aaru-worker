@@ -207,10 +207,12 @@ pub(super) fn capture(
                 deps.push(value);
             }
         }
+        let mut links = Vec::new();
         for (path, (sha, url)) in &current {
             if let Some(matched) = url.as_ref().and_then(|key| by_location.get(key)) {
                 let name = matched.as_ref().ok_or_else(invalid)?;
                 require(heads.get(name) == Some(sha))?;
+                links.push(json!({"path":path,"repoSlug":name}));
                 if !deps.contains(name) {
                     deps.push(name.clone());
                 }
@@ -231,6 +233,9 @@ pub(super) fn capture(
             ],
         )?;
         row["dependsOnRepos"] = json!(deps);
+        if row.get("submoduleLinks").is_some() {
+            row["submoduleLinks"] = json!(links);
+        }
     }
     order(rows)
 }

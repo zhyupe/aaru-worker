@@ -750,7 +750,7 @@ mod tests {
             assert_eq!(check(&verify).unwrap(), json!({"op":"verify","sha":head}));
             let mut review = json!({"op":"review","repo":"fixture","branch":"task/t","capture":false,"items":[{"repo":"fixture","candidateSha":head,"remote":"origin","remotes":[],"dependsOnRepos":[]} ]});
             review["capture"] = json!(true);
-            assert_eq!(check(&review).unwrap()["items"][0]["head"], head);
+            assert!(check(&review).is_err()); // local-only HEAD cannot be externally reviewed
             review["capture"] = json!(false);
             let local = check(&review).unwrap();
             assert_eq!(local["items"][0]["baseHead"], head);
@@ -826,7 +826,10 @@ mod tests {
             .unwrap();
             // A distinct push URL must not block a read-only review or change its baseline.
             review["capture"] = json!(true);
-            assert_eq!(check(&review).unwrap()["items"][0]["remoteBaseHead"], head);
+            assert_eq!(
+                review::inspect(&plan, &work, &review, &stop).unwrap()["items"][0]["remoteBaseHead"],
+                head
+            );
             review["capture"] = json!(false);
             assert_eq!(check(&review).unwrap()["items"][0]["remoteBaseHead"], head);
             assert!(check(&endpoint).is_err());

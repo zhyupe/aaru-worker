@@ -511,6 +511,8 @@ fn git_allows_extra_delivery_item_fields_but_not_extra_command_or_origin_fields(
         .unwrap()
         .remove("requireNonDefault");
     task_error(&input, 403);
+    input["command"].as_object_mut().unwrap().remove("forcePush");
+    task_error(&input, 403);
     input["command"]["item"]["origin"] =
         json!({"protocol":"https", "hostname":"example.org", "port":"", "path":"repo", "extra":1});
     task_error(&input, 400);
