@@ -47,7 +47,8 @@ fn remote_url(dir: &Path, item: &Value, remote: &str) -> io::Result<Option<Strin
     if remote == "origin" && expected.is_none() && !names.lines().any(|n| n == remote) {
         return Ok(None);
     }
-    let actual = literal_remote(dir, remote)?;
+    // A review reads the fetch baseline, never publishes to the push endpoint.
+    let actual = fetch_remote(dir, remote)?;
     if let Some(expected) = expected {
         require(
             canonical_url(&actual)?
@@ -58,13 +59,18 @@ fn remote_url(dir: &Path, item: &Value, remote: &str) -> io::Result<Option<Strin
 }
 
 pub(super) fn literal_remote(dir: &Path, remote: &str) -> io::Result<String> {
-    let fetch = git(dir, &["remote", "get-url", "--all", "--", remote])?;
+    let fetch = fetch_remote(dir, remote)?;
     let push = git(dir, &["remote", "get-url", "--push", "--all", "--", remote])?;
+    require(push.lines().eq(std::iter::once(fetch.as_str())))?;
+    Ok(fetch)
+}
+
+fn fetch_remote(dir: &Path, remote: &str) -> io::Result<String> {
+    let fetch = git(dir, &["remote", "get-url", "--all", "--", remote])?;
     let actual = fetch.lines().next().ok_or(io::ErrorKind::InvalidData)?;
     require(
         !actual.is_empty()
             && fetch.lines().count() == 1
-            && fetch == push
             && git(
                 dir,
                 &[

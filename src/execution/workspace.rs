@@ -824,8 +824,14 @@ mod tests {
                 ],
             )
             .unwrap();
-            assert!(check(&review).is_err());
+            // A distinct push URL must not block a read-only review or change its baseline.
+            review["capture"] = json!(true);
+            assert_eq!(check(&review).unwrap()["items"][0]["remoteBaseHead"], head);
+            review["capture"] = json!(false);
+            assert_eq!(check(&review).unwrap()["items"][0]["remoteBaseHead"], head);
             assert!(check(&endpoint).is_err());
+            review["items"][0]["remotes"][0]["url"] = json!("https://example.invalid/different");
+            assert!(check(&review).is_err());
             git(&source, &["remote", "remove", "origin"]).unwrap();
             let marker = std::path::PathBuf::from(
                 git(&path, &["rev-parse", "--absolute-git-dir"])
