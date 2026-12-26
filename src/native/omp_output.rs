@@ -3,6 +3,34 @@
 use serde_json::Value;
 use std::io::{self, BufRead, BufReader, Read};
 
+const FRAME_LIMIT: usize = 512 * 1024;
+const SNAPSHOT_LIMIT: usize = 16 * 1024 * 1024;
+
+// OMP writes the event type first. Only read past the transport limit
+// for events with a known redundant snapshot, never for arbitrary stdout.
+fn has_snapshot(line: &[u8]) -> bool {
+    matches!(
+        line.strip_prefix(br#"{"type":""#)
+            .and_then(|rest| rest.split(|&b| b == b'"').next()),
+        Some(
+            b"agent_end"
+                | b"tool_stream_update"
+                | b"tool_execution_update"
+                | b"tool_execution_end"
+                | b"message_update"
+                | b"message_start"
+                | b"message_end"
+                | b"turn_end"
+        )
+    )
+}
+
+fn remove_trace(result: &mut Value) {
+    if let Some(Value::Object(details)) = result.get_mut("details") {
+        details.remove("trace");
+    }
+}
+
 struct OmpOutput<R> {
     input: BufReader<R>,
     pending: io::Cursor<Vec<u8>>,
@@ -24,17 +52,14 @@ impl<R: Read> Read for OmpOutput<R> {
             self.pending.set_position(0);
             let line = self.pending.get_mut();
             line.clear();
-            // Keep the transport limit for ordinary frames. OMP repeats the
-            // entire transcript in agent_end, but the adapter consumes only
-            // the final message metadata. Bound the extra read to this frame.
             self.input
                 .by_ref()
-                .take(512 * 1024 + 2)
+                .take((FRAME_LIMIT + 2) as u64)
                 .read_until(b'\n', line)?;
-            if !line.ends_with(b"\n") && line.starts_with(br#"{"type":"agent_end","#) {
+            if !line.ends_with(b"\n") && has_snapshot(line) {
                 self.input
                     .by_ref()
-                    .take(16 * 1024 * 1024 - line.len() as u64)
+                    .take((SNAPSHOT_LIMIT - line.len()) as u64)
                     .read_until(b'\n', line)?;
             }
             if line.ends_with(b"\n")
@@ -74,6 +99,29 @@ impl<R: Read> Read for OmpOutput<R> {
                         if let Some(Value::Object(snapshot)) = frame.pointer_mut(path) {
                             snapshot.remove("content");
                         }
+                    }
+                } else if line.len() > FRAME_LIMIT + 1 {
+                    // OMP copies the Bash trace into multiple result envelopes.
+                    // Preserve actual output, error flags and all other metadata.
+                    match frame["type"].as_str() {
+                        Some("tool_execution_end") => {
+                            if let Some(result) = frame.get_mut("result") {
+                                remove_trace(result);
+                            }
+                        }
+                        Some("message_start" | "message_end") => {
+                            if let Some(message) = frame.get_mut("message")
+                                && message["role"] == "toolResult"
+                            {
+                                remove_trace(message);
+                            }
+                        }
+                        Some("turn_end") => {
+                            if let Some(Value::Array(results)) = frame.get_mut("toolResults") {
+                                results.iter_mut().for_each(remove_trace);
+                            }
+                        }
+                        _ => return self.pending.read(buf),
                     }
                 } else {
                     return self.pending.read(buf);
@@ -145,6 +193,57 @@ mod tests {
         assert!(events.iter().all(|e| e["toolCallId"] == "a"));
         assert_eq!(events.last(), Some(&end));
         assert!(output.len() < 32000);
+    }
+
+    #[test]
+    fn oversized_bash_snapshots_keep_results_and_errors() {
+        let trace = "x".repeat(660_000);
+        let mut result = json!({"role":"toolResult","content":[{"text":"failed"}],
+            "isError":true,"details":{"exitCode":2,"trace":trace}});
+        let mut input = String::new();
+        for (kind, field) in [
+            ("tool_execution_update", "partialResult"),
+            ("tool_stream_update", "update"),
+            ("tool_execution_end", "result"),
+            ("message_start", "message"),
+            ("message_end", "message"),
+        ] {
+            input.push_str(&format!(
+                "{{\"type\":\"{kind}\",\"toolCallId\":\"a\",\"{field}\":{result}}}\n"
+            ));
+        }
+        input.push_str(&format!(
+            "{{\"type\":\"turn_end\",\"toolResults\":[{result}]}}\n"
+        ));
+        let output = drain(input).unwrap();
+        let events: Vec<Value> = output
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(events.len(), 6);
+        assert!(output.len() < 1024);
+        assert!(events[..5].iter().all(|e| e["toolCallId"] == "a"));
+        result["details"].as_object_mut().unwrap().remove("trace");
+        assert_eq!(events[2]["result"], result);
+        assert_eq!(events[3]["message"], result);
+        assert_eq!(events[4]["message"], result);
+        assert_eq!(events[5]["toolResults"][0], result);
+    }
+
+    #[test]
+    fn oversized_content_invalid_or_unbounded_snapshots_still_fail() {
+        let data = "x".repeat(FRAME_LIMIT + 1);
+        for input in [
+            format!("{{\"type\":\"tool_execution_end\",\"result\":{{\"content\":\"{data}\"}}}}\n"),
+            format!("{{\"type\":\"tool_execution_update\",\"partialResult\":\"{data}"),
+            format!("{{\"type\":\"tool_execution_update\",\"partialResult\":\"{data}\"BROKEN}}\n"),
+            format!(
+                "{{\"type\":\"tool_stream_update\",\"update\":\"{}\"}}\n",
+                "x".repeat(SNAPSHOT_LIMIT)
+            ),
+        ] {
+            assert_eq!(drain(input), Err(Fault::OutputLimit));
+        }
     }
 
     #[test]
