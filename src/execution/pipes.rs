@@ -278,7 +278,10 @@ impl Executor {
             let channels = endpoints
                 .values()
                 .map(|e| {
-                    if req["turn"]["writeMode"] == "write" {
+                    if req["turn"]["writeMode"] == "write"
+                        || e.tools()
+                            .any(|(_, access)| access == aaru_worker::bindings::Access::Write)
+                    {
                         Channel::for_edit(e, out.clone())
                     } else {
                         Channel::new(e, true, None, out.clone())

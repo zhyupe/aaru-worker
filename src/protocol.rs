@@ -425,8 +425,41 @@ pub fn respond(
                     .contains_key(request["turn"]["adapterKind"].as_str().unwrap_or(""))
                 && request.get("edit").is_some();
             #[cfg(any(windows, target_os = "linux"))]
-            let tool =
-                executor.claim_pipe_tools(id, now, original.get("toolBindings"), !edit_tools);
+            let tool = {
+                // Read-only workspaces may emit bounded coordination intents.
+                // They use the same durable journal as edit turns. No plugin
+                // mutations, repository operations or permission grants here.
+                let coordination = negotiation.edit_tools()
+                    && request["mode"] == "pipe"
+                    && request["turn"]["writeMode"] == "readonly";
+                executor
+                    .claim_pipe_tools(
+                        id,
+                        now,
+                        original.get("toolBindings"),
+                        !edit_tools && !coordination,
+                    )
+                    .and_then(|bindings| {
+                        if coordination && let Some(endpoints) = &bindings {
+                            let triage = request["plan"]["kind"] == "triage";
+                            for (namespace, endpoint) in endpoints {
+                                for (name, access) in endpoint.tools() {
+                                    if access == aaru_worker::bindings::Access::Write
+                                        && (namespace != "aaru"
+                                            || !(if triage {
+                                                matches!(name, "dispatch_task" | "route_to_task")
+                                            } else {
+                                                matches!(name, "return_to_sender" | "ask_user")
+                                            }))
+                                    {
+                                        return Err(());
+                                    }
+                                }
+                            }
+                        }
+                        Ok(bindings)
+                    })
+            };
             let (status, code) = if !requests::exec_start(value) {
                 (400, "INVALID_WORKER_TASK")
             } else if config.is_none_or(|cfg| cfg.directory(&request["plan"]).is_none()) {
@@ -450,7 +483,8 @@ pub fn respond(
                     && (request.get("history").is_none()
                         || (executor.native_history
                             && request["mode"] == "pipe"
-                            && request["plan"]["kind"] != "triage"))
+                            && (request["plan"]["kind"] != "triage"
+                                || request["turn"]["writeMode"] == "readonly")))
                     && (request["turn"]["adapterKind"] != "qoder"
                         || (executor.qoder_pipe
                             && config.is_some_and(|c| c.node_id == "stdio")
@@ -488,7 +522,6 @@ pub fn respond(
                                 && executor.tool_proofs.contains_key(
                                     request["turn"]["adapterKind"].as_str().unwrap_or(""),
                                 )
-                                && request["plan"]["kind"] != "triage"
                                 && config.is_some_and(|c| {
                                     c.policy.pinned_runners.is_some() || c.node_id == "stdio"
                                 }))
