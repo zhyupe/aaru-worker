@@ -499,6 +499,31 @@ fn verify(path: &Path, branch: &str, url: &str) -> io::Result<()> {
             && review::literal_remote(path, "origin")? == url,
     )
 }
+pub(in crate::execution) fn verify_input(
+    dir: &Path,
+    plan: &Value,
+    extra: &Value,
+) -> io::Result<()> {
+    let branch = text(&plan["branch"])?;
+    let url = text(&extra["url"])?;
+    if let Some(id) = extra.get("checkoutIdentity") {
+        initial(
+            dir,
+            dir,
+            branch,
+            text(&extra["baseBranch"])?,
+            url,
+            &extra["bindingId"],
+            Some(text(id)?),
+        )?;
+    } else {
+        verify(dir, branch, url)?;
+        if let Some(id) = extra.get("cloneIdentity") {
+            require(text(id)? == identity_of(dir)?)?;
+        }
+    }
+    Ok(())
+}
 fn identity_of(dir: &Path) -> io::Result<String> {
     let admin = dir.join(".git");
     Ok(hash(format!(
@@ -507,6 +532,32 @@ fn identity_of(dir: &Path) -> io::Result<String> {
         directory_id(dir)?,
         directory_id(&admin)?
     )))
+}
+#[test]
+fn pipe_reopens_additional_checkout_without_adopting_replacements() {
+    let temp = tempfile::tempdir().unwrap();
+    let work = canonical(temp.path()).unwrap();
+    let dir = work.join("additional/tools");
+    let url = "https://example.invalid/tools.git";
+    let create = || {
+        fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "--template=", "-b", "test"]).unwrap();
+        git(&dir, &["remote", "add", "origin", url]).unwrap();
+    };
+    create();
+    let plan = json!({"branch":"test", "repos":[]});
+    let extra = json!({"bindingId":Uuid::new_v4().to_string(),"url":url,"baseBranch":"main","cloneIdentity":identity_of(&dir).unwrap()});
+    let mut request = json!({"plan":plan,"inputs":[{"repoSlug":"tools","additional":extra,"paths":["src"]}],"edit":{"repoSlug":"tools","path":"src/app.rs"}});
+    assert_eq!(
+        FileEdit::targets(&request, &work).unwrap(),
+        vec![dir.join("src/app.rs")]
+    );
+    request["edit"]["path"] = json!("outside");
+    assert!(FileEdit::targets(&request, &work).is_err());
+    verify_input(&dir, &plan, &extra).unwrap();
+    fs::rename(&dir, work.join("original")).unwrap();
+    create();
+    assert!(verify_input(&dir, &plan, &extra).is_err());
 }
 fn receipt(
     path: &Path,

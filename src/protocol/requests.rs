@@ -278,11 +278,14 @@ fn binding(v: &Json, session: &Json) -> bool {
 }
 
 fn view_input(v: &Json) -> bool {
-    let Some([Some(slug), snapshot, paths]) = strict(v, ["repoSlug", "snapshot", "paths"]) else {
+    let Some([Some(slug), snapshot, paths, additional]) =
+        strict(v, ["repoSlug", "snapshot", "paths", "additional"])
+    else {
         return false;
     };
     repository::repository_slug(slug)
         && snapshot.is_none_or(repository::sha)
+        && additional.is_none_or(|a| snapshot.is_none() && repository::additional_input(a))
         && paths.is_none_or(|a| array(a, 0, 250, repository::resource_path))
 }
 

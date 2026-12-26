@@ -59,6 +59,18 @@ impl Config {
     }
     fn pin_turn(&self, work: &std::path::Path, req: &Value) -> io::Result<Vec<std::fs::File>> {
         let mut pins = self.pin_work(work, &req["plan"])?;
+        // A pipe turn may select existing additional checkouts alongside
+        // project worktrees. Pin the actual directories for the entire turn.
+        for input in req["inputs"].as_array().into_iter().flatten() {
+            if let Some(extra) = input.get("additional") {
+                let slug = input["repoSlug"]
+                    .as_str()
+                    .ok_or(io::ErrorKind::InvalidData)?;
+                let dir = work.join("additional").join(slug);
+                pins.push(self.coordinator()?.pin(&dir, false)?);
+                workspace::repository::verify_input(&dir, &req["plan"], extra)?;
+            }
+        }
         for extra in req["additional"].as_array().into_iter().flatten() {
             let slug = extra["repo"].as_str().ok_or(io::ErrorKind::InvalidData)?;
             if !slug

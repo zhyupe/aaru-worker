@@ -381,6 +381,28 @@ fn candidate(v: &Json, review: bool) -> bool {
         && remotes(urls)
 }
 
+pub(super) fn additional_input(v: &Json) -> bool {
+    let Some([Some(binding), Some(url), Some(base), checkout, clone, read]) = strict(
+        v,
+        [
+            "bindingId",
+            "url",
+            "baseBranch",
+            "checkoutIdentity",
+            "cloneIdentity",
+            "read",
+        ],
+    ) else {
+        return false;
+    };
+    id(binding)
+        && repository_url(url)
+        && reference(base)
+        && checkout.is_none_or(digest)
+        && clone.is_none_or(digest)
+        && !(checkout.is_some() && clone.is_some())
+        && read.is_none_or(|v| v.get() == "true")
+}
 pub(super) fn standalone(v: &Json) -> bool {
     let Some([Some(binding), Some(identity), Some(url)]) =
         strict(v, ["bindingId", "checkoutIdentity", "url"])

@@ -29,15 +29,20 @@ impl FileEdit {
             } else {
                 entry["path"].as_str().ok_or(io::ErrorKind::InvalidInput)?
             };
-            let index = inputs
+            let input = inputs
                 .iter()
-                .position(|i| i["repoSlug"] == slug)
+                .find(|i| i["repoSlug"] == slug)
                 .ok_or(io::ErrorKind::PermissionDenied)?;
-            let input = &inputs[index];
+            let source = req["plan"]["repos"]
+                .as_array()
+                .and_then(|repos| repos.iter().find(|r| r["repoSlug"] == slug));
+            let root = match (source, input.get("additional")) {
+                (Some(repo), None) if repo["read"] != true => "repos",
+                (None, Some(extra)) if extra["read"] != true => "additional",
+                _ => return Err(io::ErrorKind::PermissionDenied.into()),
+            };
             require(
-                req["plan"]["repos"][index]["repoSlug"] == slug
-                    && input["snapshot"].is_null()
-                    && req["plan"]["repos"][index]["read"] != true
+                input["snapshot"].is_null()
                     && input["paths"].as_array().is_none_or(|paths| {
                         paths.is_empty()
                             || !tree
@@ -47,7 +52,7 @@ impl FileEdit {
                                 })
                     }),
             )?;
-            let mut path = work.join("repos").join(slug);
+            let mut path = work.join(root).join(slug);
             if !tree {
                 path.push(file);
             }

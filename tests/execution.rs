@@ -360,6 +360,7 @@ if args.iter().any(|a| a=="rpc") {
             "workspace.native.v1",
             "session.tools.v1",
             "session.tools.manifest.v1",
+            "session.tools.edit.v1",
             "session.tools.business.v1"
         ]);
         let round = uuid();
@@ -478,22 +479,80 @@ if args.iter().any(|a| a=="rpc") {
         assert!(evidence["status"]["reaped"].is_string());
         assert!(evidence["status"]["resultDigest"].is_string());
         fs::remove_file(work.join("probe-fail")).unwrap();
-        pipe["id"] = json!(uuid());
-        pipe["turnId"] = json!(uuid());
-        bind(&mut worker, &pipe);
-        send(&mut worker, &pipe);
-        assert_eq!(read(&mut worker)["type"], "exec.started");
-        assert_eq!(read(&mut worker)["type"], "exec.output");
-        // Cancellation must preempt output credit and the stalled child stdin.
-        send(
-            &mut worker,
-            &json!({"type":"exec.cancel","id":pipe["id"],"sessionId":pipe["sessionId"],"turnId":pipe["turnId"]}),
+        // The extra is already checked out, while the project needs its first
+        // linked worktree. The extra intentionally precedes the project input.
+        let extra = work.join("additional/tools");
+        let source = root.join("work/project");
+        let git = |dir: &Path, args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .current_dir(dir)
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        };
+        for repo in [&extra, &source] {
+            fs::create_dir_all(repo).unwrap();
+            git(repo, &["init", "--template=", "-b", "main"]);
+        }
+        let url = "https://example.invalid/tools.git";
+        git(&extra, &["remote", "add", "origin", url]);
+        git(&extra, &["symbolic-ref", "HEAD", "refs/heads/test"]);
+        fs::write(extra.join("draft"), "keep").unwrap();
+        git(
+            &source,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "baseline",
+            ],
         );
-        let stopped = read(&mut worker);
-        assert_eq!(stopped["type"], "exec.error", "{stopped}");
-        assert_eq!(stopped["code"], "WORKER_TURN_CANCELLED");
-        send(&mut worker, &pipe);
-        assert_eq!(read(&mut worker)["code"], "WORKER_SCOPE_FORBIDDEN");
+        pipe["inputs"] = json!([{"repoSlug":"tools","additional":{"bindingId":uuid(),"baseBranch":"main","url":url}}]);
+        pipe["edit"] = json!([{"repoSlug":"tools","tree":true}]);
+        for mixed in [false, true] {
+            if mixed {
+                pipe["plan"]["repos"] =
+                    json!([{"repoSlug":"app","sourceDir":source,"baseBranch":"main"}]);
+                pipe["inputs"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"repoSlug":"app"}));
+                pipe["edit"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"repoSlug":"app","tree":true}));
+            }
+            pipe["id"] = json!(uuid());
+            pipe["turnId"] = json!(uuid());
+            bind(&mut worker, &pipe);
+            send(&mut worker, &pipe);
+            let start = read(&mut worker);
+            assert_eq!(start["type"], "exec.started", "{start}");
+            assert_eq!(fs::read(extra.join("draft")).unwrap(), b"keep");
+            assert!(!work.join("repos/tools").exists());
+            assert_eq!(work.join("repos/app/.git").is_file(), mixed);
+            assert_eq!(read(&mut worker)["type"], "exec.output");
+            // Cancellation must preempt output credit and the stalled child stdin.
+            send(
+                &mut worker,
+                &json!({"type":"exec.cancel","id":pipe["id"],"sessionId":pipe["sessionId"],"turnId":pipe["turnId"]}),
+            );
+            let stopped = read(&mut worker);
+            assert_eq!(stopped["type"], "exec.error", "{stopped}");
+            assert_eq!(stopped["code"], "WORKER_TURN_CANCELLED");
+            send(&mut worker, &pipe);
+            assert_eq!(read(&mut worker)["code"], "WORKER_SCOPE_FORBIDDEN");
+        }
     }
     let mut oversized = run.clone();
     oversized["id"] = json!(uuid());
