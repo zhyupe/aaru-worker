@@ -36,13 +36,13 @@ fn pending() -> Session {
 }
 
 #[test]
-fn isolated_process_selection_requires_both_names_and_a_live_proof() {
+fn native_process_selection_requires_both_names_and_a_live_proof() {
     use crate::protocol::json::Json;
     let now = Instant::now();
     let mut request = offer(ID);
-    let pair = json!(["workspace.isolation.v1", "process.duplex.v1"]);
+    let pair = json!(["workspace.native.v1", "process.duplex.v1"]);
     request["negotiation"]["capabilities"] =
-        json!(["workspace.isolation.v1", "unknown", "process.duplex.v1"]);
+        json!(["workspace.native.v1", "unknown", "process.duplex.v1"]);
     let raw = to_vec(&request["negotiation"]).unwrap();
     let value: &Json = serde_json::from_slice(&raw).unwrap();
     for ready in [false, true] {
@@ -78,7 +78,7 @@ fn tool_grant_requires_manifest_live_proof_and_successful_final_send() {
         let mut request = offer(ID);
         let mut caps = vec![
             "session.tools.v1",
-            "workspace.isolation.v1",
+            "workspace.native.v1",
             "process.duplex.v1",
         ];
         if manifest {
@@ -95,7 +95,7 @@ fn tool_grant_requires_manifest_live_proof_and_successful_final_send() {
             if grant {
                 json!(caps)
             } else {
-                json!(["workspace.isolation.v1", "process.duplex.v1"])
+                json!(["workspace.native.v1", "process.duplex.v1"])
             }
         );
         n.sent(now).unwrap();

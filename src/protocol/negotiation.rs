@@ -1,4 +1,4 @@
-//! Only a successful transport write advances a round. Select the isolated
+//! Only a successful transport write advances a round. Select the native
 //! process capabilities as a pair, after a successful per-connection probe.
 use super::json::{Json, array, text, unique};
 use super::{INVALID_MESSAGE, MAX_FRAME, Reply, requests};
@@ -52,7 +52,7 @@ fn offer(
     ready: bool,
     tools: bool,
 ) -> Option<(bool, Vec<&'static str>)> {
-    const PAIR: [&str; 2] = ["process.duplex.v1", "workspace.isolation.v1"];
+    const PAIR: [&str; 2] = ["process.duplex.v1", "workspace.native.v1"];
     const TOOLS: [&str; 2] = ["session.tools.v1", "session.tools.manifest.v1"];
     let mut selected = Vec::new();
     let mut numbers = HashSet::new();

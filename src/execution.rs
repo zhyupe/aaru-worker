@@ -157,13 +157,10 @@ pub struct Executor {
     pub endpoint_inspection: bool,
     pub execution_v2: bool,
     pub read_pipes: bool,
-    pub read_views: bool,
     pub acp_pipe: bool,
     pub qoder_pipe: bool,
     pub local_probe: bool,
     pub turn_recovery: bool,
-    pub file_edits: bool,
-    pub edit_sets: bool,
     pub pty: bool,
     pub model_probe: bool,
     pub local_pty: bool,
@@ -194,13 +191,10 @@ impl Executor {
             endpoint_inspection: false,
             execution_v2: false,
             read_pipes: false,
-            read_views: false,
             acp_pipe: false,
             qoder_pipe: false,
             local_probe: false,
             turn_recovery: false,
-            file_edits: false,
-            edit_sets: false,
             pty: false,
             model_probe: false,
             local_pty: false,
@@ -218,13 +212,11 @@ impl Executor {
     }
 
     #[cfg(any(windows, target_os = "linux"))]
-    pub fn check_isolation(
+    pub fn negotiate_execution(
         &mut self,
         mut response: Value,
-        views: bool,
-        edits: bool,
         pty: bool,
-        extensions: (bool, bool, bool, bool, bool, bool, bool, bool),
+        extensions: (bool, bool, bool, bool, bool, bool, bool),
         adapters: bool,
         local: Option<Value>,
     ) -> Result<(), u16> {
@@ -232,27 +224,21 @@ impl Executor {
         let config = self.config.clone().ok_or(4008u16)?;
         let tx = self.tx.clone();
         self.pending_check=Some(thread::Builder::new().spawn(move||{
-            let (acp,recovery,qoder,probe,sets,local_pty,history,models)=extensions;
-            let write_proof=(views&&edits).then(||crate::isolation::probe_view(&config.records,true).ok()).flatten();
-            let verified=write_proof.is_some();
-            let mut proof=write_proof.map(Ok).unwrap_or_else(||crate::isolation::probe(&config.records)).ok().filter(|_|config.current()).unwrap_or_else(||json!({
-                "pipe":false,"pty":false,"processTree":"none","fsIsolation":"none","protectedWrites":false,"resourceCoordinator":"none"
-            }));
+            let (acp,recovery,qoder,probe,local_pty,history,models)=extensions;
+let mut proof=json!({"pipe":config.current(),"pty":pty,"processTree":if cfg!(windows){"windows-job"}else{"process-group"},"resourceCoordinator":"none"});
             let mut tools=HashMap::new();
             if proof["pipe"]==true&&let Ok(coordinator)=config.coordinator(){
-                if verified {proof["protectedWrites"]=json!(true);proof["fileEditVersion"]=json!(1);}
-                if verified && pty && crate::isolation::terminal::probe(&config.records).is_ok() && config.current(){proof["pty"]=json!(true);}
                 if local_pty && proof["pty"]==true && recovery && config.node_id=="stdio" {proof["localPtyVersion"]=json!(1);}
                 if recovery {proof["turnRecoveryVersion"]=json!(1);if history {proof["nativeHistoryVersion"]=json!(1);}}
-                if verified && sets && recovery && views {proof["editSetVersion"]=json!(1);}
+
                 if probe && config.node_id=="stdio" {proof["localProbeVersion"]=json!(1);if models {proof["modelProbeVersion"]=json!(1);}}
-                if views && recovery && qoder && config.node_id=="stdio" {proof["localQoderVersion"]=json!(1);}
-                if views && acp {proof["acpPipeVersion"]=json!(1);}
-                if views {proof["readViewVersion"]=json!(1);}
+                if recovery && qoder && config.node_id=="stdio" {proof["localQoderVersion"]=json!(1);}
+                if acp {proof["acpPipeVersion"]=json!(1);}
+
                 proof["resourceCoordinator"]=json!("node-v1");
                 proof["coordinationDomain"]=json!(coordinator.domain());
                 if local.as_ref().is_none_or(|t|t["adapterKind"]=="codex") && let Some(p)=config.check_codex_tools(&mut response["inventory"],local.clone()){tools.insert("codex".into(),p);}
-                if adapters && views && response["inventory"]["discovery"].is_object(){
+                if adapters && response["inventory"]["discovery"].is_object(){
                     let deadline=std::time::Instant::now()+Duration::from_secs(8);
                     for kind in ["claude","omp","antigravity","qoder"] {
                         if local.as_ref().is_some_and(|t|t["adapterKind"]!=kind) || (local.is_none() && kind=="qoder") || (kind=="antigravity" && !acp) || (kind=="qoder" && !qoder) {continue;}
@@ -315,24 +301,17 @@ impl Executor {
                 self.read_pipes = self.execution_v2
                     && proof["pipe"] == true
                     && proof["resourceCoordinator"] == "node-v1";
-                self.read_views = self.read_pipes && proof["readViewVersion"] == 1;
                 self.turn_recovery = self.read_pipes && proof["turnRecoveryVersion"] == 1;
                 self.local_probe = self.read_pipes && proof["localProbeVersion"] == 1;
-                self.qoder_pipe =
-                    self.turn_recovery && self.read_views && proof["localQoderVersion"] == 1;
-                self.acp_pipe = self.read_views && proof["acpPipeVersion"] == 1;
-                self.file_edits = self.read_views
-                    && proof["fileEditVersion"] == 1
-                    && proof["protectedWrites"] == true;
+                self.qoder_pipe = self.turn_recovery && proof["localQoderVersion"] == 1;
+                self.acp_pipe = proof["acpPipeVersion"] == 1;
                 let tools = self
                     .pending_check
                     .take()
                     .and_then(|check| check.join().ok())
                     .unwrap_or_default();
                 let discovery = &result["inventory"]["discovery"]["codex"]["sessionTools"];
-                self.edit_sets =
-                    self.file_edits && self.turn_recovery && proof["editSetVersion"] == 1;
-                self.pty = self.file_edits && proof["pty"] == true;
+                self.pty = self.read_pipes && proof["pty"] == true;
                 self.native_history = self.turn_recovery && proof["nativeHistoryVersion"] == 1;
                 self.model_probe = self.local_probe && proof["modelProbeVersion"] == 1;
                 self.local_pty = self.pty && self.turn_recovery && proof["localPtyVersion"] == 1;
@@ -833,8 +812,8 @@ mod output_tests {
             &mut executor,
         );
         assert_eq!(result, Err(4008));
-        executor.output(Event(br#"{"executionVersion":2,"executionCapabilities":{"pipe":true,"readViewVersion":1,"resourceCoordinator":"none"}}"#.to_vec(),Some("probe.result".into())));
-        assert!(!executor.probing() && !executor.read_pipes && !executor.read_views);
+        executor.output(Event(br#"{"executionVersion":2,"executionCapabilities":{"pipe":true,"resourceCoordinator":"none"}}"#.to_vec(),Some("probe.result".into())));
+        assert!(!executor.probing() && !executor.read_pipes);
     }
     #[test]
     fn diagnostics_keep_hosts_and_guard_paths_and_credentials() {

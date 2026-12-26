@@ -1,4 +1,4 @@
-//! Single-connection MCP or sequential scoped CLI calls, bound to a private view.
+//! Single-connection MCP or sequential scoped CLI calls, bound to a turn.
 use super::*;
 use aaru_worker::duplex::Stream as StreamKind;
 use tokio::io::AsyncWriteExt;
@@ -21,7 +21,9 @@ impl Stage {
     pub fn endpoint(&self) -> io::Result<Endpoint> {
         let id = Uuid::new_v4();
         #[cfg(windows)]
-        let listener = self.view.tool_listener(id)?;
+        let listener = tokio::net::windows::named_pipe::ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(aaru_worker::windows_process::tool_name(id))?;
         #[cfg(target_os = "linux")]
         let listener = bind_private(&self.root.join("runtime"), id)?;
         Ok(Endpoint { id, listener })
@@ -29,17 +31,8 @@ impl Stage {
 }
 #[cfg(target_os = "linux")]
 fn bind_private(runtime: &Path, id: Uuid) -> io::Result<Listener> {
-    use std::os::{
-        fd::AsRawFd,
-        unix::fs::{OpenOptionsExt, PermissionsExt},
-    };
-    // sockaddr_un cannot hold a full hashed session path. Keep the directory
-    // pinned through chmod. The guest still connects via /runtime/<uuid>.
-    let dir = fs::File::options()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(runtime)?;
-    let path = format!("/proc/self/fd/{}/{}", dir.as_raw_fd(), id.simple());
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, path) = pinned_socket(runtime, id)?;
     let listener = Listener::bind(&path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     Ok(listener)
@@ -56,6 +49,10 @@ async fn long_session_supports_distinct_private_relays() {
     for _ in 0..2 {
         let id = Uuid::new_v4();
         listeners.push(bind_private(&runtime, id).unwrap());
+        let (_dir, path) = pinned_socket(&runtime, id).unwrap();
+        let _client = Stream::connect(&path).await.unwrap();
+        listeners.last().unwrap().accept().await.unwrap();
+        let _sync = std::os::unix::net::UnixStream::connect(path).unwrap();
         let meta = fs::symlink_metadata(runtime.join(id.simple().to_string())).unwrap();
         assert!(meta.file_type().is_socket());
         assert_eq!(meta.mode() & 0o777, 0o600);
@@ -104,9 +101,11 @@ impl Endpoint {
 pub async fn relay(id: Uuid) -> io::Result<()> {
     #[cfg(windows)]
     let stream = tokio::net::windows::named_pipe::ClientOptions::new()
-        .open(aaru_worker::windows_view::tool_name(id))?;
+        .open(aaru_worker::windows_process::tool_name(id))?;
     #[cfg(target_os = "linux")]
-    let stream = Stream::connect(Path::new("/runtime").join(id.simple().to_string())).await?;
+    let (_dir, path) = socket_path(id)?;
+    #[cfg(target_os = "linux")]
+    let stream = Stream::connect(path).await?;
     let (mut reader, mut writer) = tokio::io::split(stream);
     let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
@@ -127,8 +126,9 @@ async fn serve(stream: Stream, channel: Channel, limit: usize) -> io::Result<()>
 }
 
 pub async fn probe() -> io::Result<()> {
-    let stage = Stage::new(&std::env::temp_dir(), &std::env::current_exe()?, false)?;
-    let endpoint = stage.endpoint()?;
+    let mut stage = Stage::new(&std::env::temp_dir(), &std::env::current_exe()?)?;
+    let (endpoint, command) = stage.runner_relay("aaru", false)?;
+    stage.launch.program = command.into();
     let mut running = stage.launch(&endpoint.args())?;
     let result = tokio::time::timeout(Duration::from_secs(8), async {
         let stream=endpoint.accept(&running.child).await?;
@@ -136,7 +136,7 @@ pub async fn probe() -> io::Result<()> {
         let id=Uuid::new_v4();
         let now=Instant::now();
         const LIMIT:usize=4096;
-        let mut bindings=Bindings::negotiated(2,&["process.duplex.v1","workspace.isolation.v1","session.tools.v1","session.tools.manifest.v1"],LIMIT).map_err(|_|io::ErrorKind::InvalidData)?;
+        let mut bindings=Bindings::negotiated(2,&["process.duplex.v1","workspace.native.v1","session.tools.v1","session.tools.manifest.v1"],LIMIT).map_err(|_|io::ErrorKind::InvalidData)?;
         let bind=json!({"type":"session.tools.bind","version":1,"binding":binding,"requestId":Uuid::new_v4().to_string(),"executionRequestId":id.to_string(),"maxBytes":LIMIT,"mode":"mcp","tools":[{"name":"task_read","access":"read"}]});
         bindings.bind(bind.to_string().as_bytes(),now,|_|None).map_err(|_|io::ErrorKind::InvalidData)?;
         bindings.start(id,None,true,now).map_err(|_|io::ErrorKind::InvalidData)?;
@@ -199,7 +199,7 @@ pub async fn probe() -> io::Result<()> {
     result.map_err(|_| io::ErrorKind::TimedOut)?
 }
 
-// Offline adapter check. An isolated CLI must fetch the unpredictable catalogue
+// Offline adapter check. An native CLI must fetch the unpredictable catalogue
 // and return a private challenge in an ephemeral thread. Never submit a turn.
 struct Catalog {
     name: String,
@@ -237,11 +237,7 @@ impl Stage {
     pub(crate) fn runner_digest(&self) -> io::Result<[u8; 32]> {
         use sha2::Digest;
         let mut digest = sha2::Sha256::new();
-        let mut file = fs::File::open(
-            self.root
-                .join("runtime")
-                .join(format!("runner{}", std::env::consts::EXE_SUFFIX)),
-        )?;
+        let mut file = fs::File::open(&self.program)?;
         io::copy(&mut file, &mut digest)?;
         Ok(digest.finalize().into())
     }
@@ -258,16 +254,6 @@ impl Stage {
             json!(tools)
         );
         Ok((endpoint, config))
-    }
-    pub(crate) fn omp_config(&self, config: &Value) -> io::Result<()> {
-        use std::io::Write;
-        let home = self.root.join("temp");
-        if !home.try_exists()? {
-            self.history_home()?;
-        }
-        let dir = home.join(".omp").join("agent");
-        fs::create_dir_all(&dir)?;
-        fs::File::create_new(dir.join("mcp.json"))?.write_all(&serde_json::to_vec(config)?)
     }
     pub(crate) fn runner_relay(
         &self,
@@ -298,7 +284,7 @@ impl Stage {
             .trim_start_matches(r"\\?\")
             .to_owned();
         #[cfg(target_os = "linux")]
-        let command = format!("/runtime/{filename}");
+        let command = target.to_string_lossy().into_owned();
         if cli {
             fs::write(
                 target.with_extension("binding"),
@@ -310,7 +296,7 @@ impl Stage {
 }
 pub async fn codex_catalog(binary: &Path) -> io::Result<[u8; 32]> {
     require(binary.is_absolute())?;
-    let stage = Stage::new(&std::env::temp_dir(), binary, false)?;
+    let stage = Stage::new(&std::env::temp_dir(), binary)?;
     let digest = stage.runner_digest()?;
     let name = format!("probe_{}", Uuid::new_v4().simple());
     let (endpoint, config) = stage.codex_relay("aaru", &[&name])?;
@@ -513,7 +499,6 @@ async fn serve_cli(mut socket: Stream, channel: Channel, limit: usize) -> io::Re
 #[cfg(target_os = "linux")]
 pub fn cli(exe: &Path, args: &[std::ffi::OsString]) -> io::Result<bool> {
     use std::io::{Read, Write};
-    require(exe.parent() == Some(Path::new("/runtime")))?;
     let id = Uuid::try_parse(&fs::read_to_string(exe.with_extension("binding"))?)
         .map_err(|_| io::ErrorKind::InvalidData)?;
     let argv = serde_json::to_vec(
@@ -528,9 +513,8 @@ pub fn cli(exe: &Path, args: &[std::ffi::OsString]) -> io::Result<bool> {
         .take((1 << 20) + 1)
         .read_to_end(&mut input)?;
     require(input.len() <= 1 << 20)?;
-    let mut stream = std::os::unix::net::UnixStream::connect(
-        Path::new("/runtime").join(id.simple().to_string()),
-    )?;
+    let (_dir, path) = socket_path(id)?;
+    let mut stream = std::os::unix::net::UnixStream::connect(path)?;
     stream.set_read_timeout(Some(Duration::from_secs(120)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     for part in [argv, input] {
@@ -546,4 +530,24 @@ pub fn cli(exe: &Path, args: &[std::ffi::OsString]) -> io::Result<bool> {
     let result: Value = serde_json::from_slice(&output)?;
     std::io::stdout().write_all(&output)?;
     Ok(result["ok"] == true)
+}
+
+#[cfg(target_os = "linux")]
+fn socket_path(id: Uuid) -> io::Result<(fs::File, PathBuf)> {
+    pinned_socket(
+        std::env::current_exe()?
+            .parent()
+            .ok_or(io::ErrorKind::InvalidInput)?,
+        id,
+    )
+}
+#[cfg(target_os = "linux")]
+fn pinned_socket(runtime: &Path, id: Uuid) -> io::Result<(fs::File, PathBuf)> {
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    let dir = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(runtime)?;
+    let path = format!("/proc/self/fd/{}/{}", dir.as_raw_fd(), id.simple());
+    Ok((dir, path.into()))
 }

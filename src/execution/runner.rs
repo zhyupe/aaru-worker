@@ -100,9 +100,8 @@ impl Config {
         let mut cmd = Command::new(bin);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .env_remove("AARU_HOME")
-            .env_remove("AARU_WORKER_POLICY");
+            .stderr(Stdio::piped());
+        aaru_worker::strip_management_env(&mut cmd);
         if qoder {
             let tools = if readonly {
                 "Read,Glob,Grep"
@@ -135,7 +134,6 @@ impl Config {
             cmd.args([
                 "acp",
                 "--disable-telemetry",
-                "--sandbox",
                 "--include-default-customizations=false",
             ]);
             return Some((cmd, String::new(), dir));
@@ -144,13 +142,7 @@ impl Config {
         let speed = turn["speed"].as_str();
         // Work turns always start from the current workspace. Triage IDs are checked before spawn.
         let input = if turn["adapterKind"] == "codex" {
-            cmd.args([
-                "exec",
-                "--json",
-                "--skip-git-repo-check",
-                "--ignore-user-config",
-                "--ignore-rules",
-            ]);
+            cmd.args(["exec", "--json", "--skip-git-repo-check", "--ignore-rules"]);
             for feature in [
                 "hooks",
                 "plugins",
@@ -163,16 +155,17 @@ impl Config {
                 "multi_agent",
                 "code_mode",
             ] {
-                cmd.args(["--disable", feature]);
+                if readonly || !matches!(feature, "shell_tool" | "unified_exec") {
+                    cmd.args(["--disable", feature]);
+                }
             }
             for setting in [
                 "mcp_servers={}",
                 r#"web_search="disabled""#,
-                "sandbox_workspace_write.network_access=false",
                 if readonly {
                     r#"sandbox_mode="read-only""#
                 } else {
-                    r#"sandbox_mode="workspace-write""#
+                    r#"sandbox_mode="danger-full-access""#
                 },
                 r#"approval_policy="never""#,
             ] {
@@ -233,8 +226,6 @@ impl Config {
                 "--mcp-config",
                 r#"{"mcpServers":{}}"#,
                 "--disable-slash-commands",
-                "--setting-sources",
-                "",
                 "--settings",
             ])
             .arg(settings.to_string());

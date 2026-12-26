@@ -167,6 +167,11 @@ fn workspace(work: &Path) -> io::Result<()> {
         let item = item?;
         let path = item.path();
         let name = item.file_name();
+        if name == ".omp" {
+            require(dir(&path)?)?;
+            fs::remove_dir(path)?;
+            continue;
+        }
         if name == "repos" {
             continue;
         }

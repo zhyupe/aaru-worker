@@ -3,10 +3,10 @@
 pub mod bindings;
 pub mod duplex;
 #[cfg(target_os = "linux")]
-pub mod linux_view;
+pub mod linux_process;
 pub mod tool_channel;
 #[cfg(windows)]
-pub mod windows_view;
+pub mod windows_process;
 
 mod cli;
 mod input;
@@ -192,4 +192,37 @@ async fn emit(out: &mut (impl AsyncWrite + Unpin), frame: &[u8]) -> io::Result<(
     out.write_all(frame).await?;
     out.write_all(b"\n").await?;
     out.flush().await
+}
+
+pub fn strip_management_env(cmd: &mut std::process::Command) {
+    for (k, _) in std::env::vars_os() {
+        if managed(&k) {
+            cmd.env_remove(k);
+        }
+    }
+}
+fn managed(k: &std::ffi::OsStr) -> bool {
+    k.to_string_lossy()
+        .to_ascii_uppercase()
+        .starts_with("AARU_")
+}
+fn agent_env(
+    runtime: &std::path::Path,
+    args: &[String],
+) -> std::io::Result<Vec<(std::ffi::OsString, std::ffi::OsString)>> {
+    let mut vars: Vec<_> = std::env::vars_os().filter(|(k, _)| !managed(k)).collect();
+    if args == ["--sdk"] {
+        vars.retain(|(k, _)| !k.eq_ignore_ascii_case("QODER_AGENT_SDK_DAEMON"));
+        vars.push(("QODER_AGENT_SDK_DAEMON".into(), "1".into()));
+    }
+    for (k, v) in &mut vars {
+        if k.eq_ignore_ascii_case("PATH") && runtime.join("aaru-session.binding").is_file() {
+            *v = std::env::join_paths(
+                std::iter::once(runtime.to_owned()).chain(std::env::split_paths(v)),
+            )
+            .map_err(std::io::Error::other)?;
+        }
+    }
+    vars.sort_by_key(|(k, _)| k.to_string_lossy().to_ascii_uppercase());
+    Ok(vars)
 }

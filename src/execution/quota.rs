@@ -47,9 +47,8 @@ fn query(config: &Config, path: &str, cancel: &AtomicBool) -> io::Result<Vec<Val
     cmd.args(["usage", "--json", "--redact", "--no-extensions"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .env_remove("AARU_HOME")
-        .env_remove("AARU_WORKER_POLICY");
+        .stderr(Stdio::null());
+    aaru_worker::strip_management_env(&mut cmd);
     let cwd = config.records.join("quota");
     let _pin = identity::session_directory(&cwd)?;
     let _dir = identity::workspace(&cwd, &mut cmd)?;

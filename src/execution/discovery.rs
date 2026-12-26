@@ -30,7 +30,7 @@ impl Executor {
                     let usage =
                         format!("{}-usage", req["adapterKind"].as_str().unwrap_or_default());
                     if current()
-                        && let Ok(raw) = crate::isolation::query(
+                        && let Ok(raw) = crate::native::query(
                             &config.records,
                             Path::new(&binary),
                             std::time::Instant::now() + Duration::from_secs(8),
@@ -47,7 +47,7 @@ impl Executor {
                         reply["output"] = json!(raw);
                     }
                 } else if current()
-                    && let Ok(version) = crate::isolation::version(
+                    && let Ok(version) = crate::native::version(
                         &config.records,
                         Path::new(&binary),
                         std::time::Instant::now() + Duration::from_secs(5),
@@ -87,7 +87,7 @@ impl Executor {
                             continue;
                         };
                         if let Ok(version) =
-                            crate::isolation::version(&config.records, Path::new(&binary), deadline)
+                            crate::native::version(&config.records, Path::new(&binary), deadline)
                             && config.current()
                             && config.runner(&turn, &Value::Null).as_ref() == Some(&binary)
                             && diagnostic(version.as_bytes(), false)
@@ -247,7 +247,7 @@ impl Config {
         else {
             return None;
         };
-        let result = rt.block_on(crate::isolation::tool::codex_catalog(Path::new(&path)));
+        let result = rt.block_on(crate::native::tool::codex_catalog(Path::new(&path)));
         rt.shutdown_background();
         if self.current() && self.runner(&turn, exclusions).as_ref() == Some(&path) {
             let row = &mut inventory["discovery"]["codex"];
@@ -276,7 +276,7 @@ impl Config {
         local: Option<&Value>,
         deadline: std::time::Instant,
     ) -> Option<RunnerProof> {
-        use crate::isolation::{Stage, query_stage};
+        use crate::native::{Stage, query_stage};
         let default = json!({"adapterKind":kind});
         let turn = local.unwrap_or(&default);
         let resolve = || {
@@ -287,7 +287,7 @@ impl Config {
             return None;
         }
         let binary = resolve()?;
-        let stage = Stage::new(&self.records, &binary, false).ok()?;
+        let stage = Stage::new(&self.records, &binary).ok()?;
         let digest = stage.runner_digest().ok()?;
         let help = query_stage(
             stage,
@@ -331,14 +331,14 @@ impl Config {
             {
                 false
             }
+
             "omp" if has("--only-mcp") && has("--mode") => false,
             "omp"
                 if cfg!(target_os = "linux")
                     && has("--mode")
                     && has("--tools")
                     && has("bash")
-                    && has("--no-mcp")
-                    && !has("--only-mcp") =>
+                    && has("--no-mcp") =>
             {
                 true
             }

@@ -1,8 +1,6 @@
-//! Per-turn AppContainer without additional capabilities. The only writable objects are fresh private
-//! output, temporary directories and individually selected staged files. Never apply these descriptors to a checkout.
 use std::{
-    ffi::{OsStr, OsString},
-    fs, io,
+    ffi::OsStr,
+    io,
     os::windows::{
         ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -16,7 +14,7 @@ use windows_sys::Win32::{
     Foundation::{
         HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
-    Security::{Authorization::*, Isolation::*, *},
+    Security::{Authorization::*, *},
     System::{Console::*, JobObjects::*, Threading::*},
 };
 
@@ -34,17 +32,6 @@ fn wide(text: impl AsRef<OsStr>) -> io::Result<Vec<u16>> {
     }
     chars.push(0);
     Ok(chars)
-}
-
-struct Sid(PSID, Vec<u16>);
-impl Drop for Sid {
-    fn drop(&mut self) {
-        // SAFETY: this random profile is owned by this view alone.
-        unsafe {
-            FreeSid(self.0);
-            DeleteAppContainerProfile(self.1.as_ptr());
-        }
-    }
 }
 
 unsafe fn sid_text(sid: PSID) -> io::Result<String> {
@@ -88,31 +75,6 @@ pub fn protect_state_directory(path: &Path) -> io::Result<()> {
     set_security(path, &sddl, false)
 }
 
-fn protect(path: &Path, owner: &str, container: &str, write: bool) -> io::Result<()> {
-    protect_entry(path, owner, container, write, false)
-}
-fn protect_entry(
-    path: &Path,
-    owner: &str,
-    container: &str,
-    write: bool,
-    tree: bool,
-) -> io::Result<()> {
-    let file = path.is_file() && !tree;
-    let access = if write && file {
-        "FRFW"
-    } else if write {
-        "0x1301bf"
-    } else {
-        "FRFX"
-    };
-    let label = if write { "S:(ML;OICI;NW;;;LW)" } else { "" };
-    let sddl = wide(format!(
-        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{owner})(A;OICI;{access};;;{container}){label}"
-    ))?;
-    set_security(path, &sddl, write)
-}
-
 fn set_security(path: &Path, sddl: &[u16], write: bool) -> io::Result<()> {
     let path = wide(path)?;
     // SAFETY: caller owns the newly created directory and no child exists yet.
@@ -133,152 +95,11 @@ fn set_security(path: &Path, sddl: &[u16], write: bool) -> io::Result<()> {
     }
 }
 
-pub struct View {
-    root: PathBuf,
-    sid: Sid,
+pub struct Launch {
+    pub program: PathBuf,
+    pub cwd: PathBuf,
+    pub runtime: PathBuf,
 }
-impl View {
-    /// parent must be a private Worker staging directory outside all task roots.
-    pub fn create(parent: &Path, writable: bool) -> io::Result<Self> {
-        let key = Uuid::new_v4().simple().to_string();
-        let profile = format!("Aaru.Worker.{key}");
-        let name = wide(&profile)?;
-        let mut raw = null_mut();
-        // SAFETY: unique temporary profile with no capabilities.
-        let hr = unsafe {
-            CreateAppContainerProfile(
-                name.as_ptr(),
-                name.as_ptr(),
-                name.as_ptr(),
-                null(),
-                0,
-                &mut raw,
-            )
-        };
-        if hr < 0 {
-            return Err(io::Error::from_raw_os_error(hr));
-        }
-        let sid = Sid(raw, name);
-        // SAFETY: held by the Sid owner until process creation.
-        let identity = unsafe { sid_text(sid.0) }?;
-        let owner = user()?;
-        let root = parent.canonicalize()?.join(key);
-        fs::create_dir(&root)?;
-        protect(&root, &owner, &identity, false)?;
-        for dir in ["runtime", "input", "output", "temp"] {
-            let path = root.join(dir);
-            fs::create_dir(&path)?;
-            protect(
-                &path,
-                &owner,
-                &identity,
-                dir == "temp" || dir == "output" && writable,
-            )?;
-        }
-        // AppContainer redirects GetTempPath into the per-package tree under
-        // LOCALAPPDATA. Provision it inside this turn's scratch area only.
-        fs::create_dir_all(root.join("temp/Packages").join(profile).join("AC/Temp"))?;
-        Ok(Self { root, sid })
-    }
-    /// Called only before launch on a file copied to the private input tree.
-    pub fn grant_tree(&mut self, relative: &Path) -> io::Result<()> {
-        let root = self.root.join("input").join(relative);
-        let owner = user()?;
-        // SAFETY: the view owns the SID until it is dropped.
-        let container = unsafe { sid_text(self.sid.0)? };
-        let mut dirs = vec![root];
-        while let Some(dir) = dirs.pop() {
-            if dir.canonicalize()? != dir || !dir.symlink_metadata()?.is_dir() {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
-            protect(&dir, &owner, &container, true)?;
-            for item in fs::read_dir(&dir)? {
-                let entry = item?;
-                if entry.file_type()?.is_dir() {
-                    dirs.push(entry.path());
-                } else {
-                    self.grant_entry(
-                        entry
-                            .path()
-                            .strip_prefix(self.root.join("input"))
-                            .map_err(|_| io::ErrorKind::PermissionDenied)?,
-                        true,
-                    )?;
-                }
-            }
-        }
-        Ok(())
-    }
-    pub fn grant_file(&mut self, relative: &Path) -> io::Result<()> {
-        self.grant_entry(relative, false)
-    }
-    fn grant_entry(&self, relative: &Path, tree: bool) -> io::Result<()> {
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-        };
-        if relative.components().any(|c| {
-            !matches!(c, std::path::Component::Normal(_))
-                || c.as_os_str().eq_ignore_ascii_case(".git")
-        }) {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        let path = self.root.join("input").join(relative);
-        if path.canonicalize()? != path || !path.symlink_metadata()?.is_file() {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        let file = fs::File::open(&path)?;
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: an open file handle and the container SID remain live throughout.
-        let container = unsafe {
-            check(GetFileInformationByHandle(file.as_raw_handle(), &mut info))?;
-            sid_text(self.sid.0)?
-        };
-        if info.nNumberOfLinks != 1 {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        protect_entry(&path, &user()?, &container, true, tree)
-    }
-    pub fn tool_listener(
-        &self,
-        id: Uuid,
-    ) -> io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
-        use tokio::net::windows::named_pipe::ServerOptions;
-        // Only the fresh AppContainer and its owner can open this local pipe.
-        // The connected process is separately checked against the owning job.
-        let owner = user()?;
-        // SAFETY: this profile's SID lives at least as long as the view.
-        let container = unsafe { sid_text(self.sid.0) }?;
-        let sddl = wide(format!(
-            "D:P(A;;GA;;;{owner})(A;;GRGW;;;{container})S:(ML;;NW;;;LW)"
-        ))?;
-        // SAFETY: the descriptor is retained for CreateNamedPipeW and freed once.
-        unsafe {
-            let mut desc = null_mut();
-            check(ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut desc,
-                null_mut(),
-            ))?;
-            let mut attrs = SECURITY_ATTRIBUTES {
-                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: desc,
-                bInheritHandle: 0,
-            };
-            let pipe = ServerOptions::new()
-                .first_pipe_instance(true)
-                .reject_remote_clients(true)
-                .max_instances(1)
-                .create_with_security_attributes_raw(tool_name(id), (&raw mut attrs).cast());
-            LocalFree(desc);
-            pipe
-        }
-    }
-    pub fn directory(&self) -> &Path {
-        &self.root
-    }
-}
-
 struct Attributes(Vec<usize>);
 impl Drop for Attributes {
     fn drop(&mut self) {
@@ -350,11 +171,10 @@ impl Drop for Console {
 pub struct Process {
     job: OwnedHandle,
     console: Option<std::sync::Arc<Console>>,
-    _profile: Sid,
     process: OwnedHandle,
     pipes: Option<(io::PipeWriter, io::PipeReader, io::PipeReader)>,
 }
-impl View {
+impl Launch {
     pub fn launch(self, args: &[String]) -> io::Result<Process> {
         self.start(args, None)
     }
@@ -363,51 +183,33 @@ impl View {
     }
     fn start(self, args: &[String], dimensions: Option<COORD>) -> io::Result<Process> {
         let program = if dimensions.is_some() {
-            let helper = self.root.join("runtime/terminal-host.exe");
-            fs::copy(std::env::current_exe()?, &helper)?;
-            helper
+            std::env::current_exe()?
         } else {
-            self.root.join("runtime/runner.exe")
+            self.program.clone()
         };
-        if program.canonicalize()? != program {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
         let native = |path: &Path| -> io::Result<Vec<u16>> {
             let text = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
             wide(text.strip_prefix(r"\\?\").unwrap_or(text))
         };
         let binary = native(&program)?;
-        let cwd = native(&self.root.join("input"))?;
+        let cwd = native(&self.cwd)?;
         let mut line = wide(
-            std::iter::once("runner.exe".to_owned())
-                .chain(dimensions.map(|_| "--internal-pty-host".to_owned()))
+            std::iter::once(quote(&program.to_string_lossy()))
+                .chain(dimensions.map(|_| {
+                    format!(
+                        "--internal-pty-host {}",
+                        quote(&self.program.to_string_lossy())
+                    )
+                }))
                 .chain(args.iter().map(|a| quote(a)))
                 .collect::<Vec<_>>()
                 .join(" "),
         )?;
-        let temp = self.root.join("temp");
         let mut environment = Vec::new();
-        for var in [
-            "APPDATA",
-            "CODEX_HOME",
-            "HOME",
-            "LOCALAPPDATA",
-            "SystemRoot",
-            "TEMP",
-            "TMP",
-            "USERPROFILE",
-            "windir",
-        ] {
-            if var == "SystemRoot" && dimensions.is_none() && args == ["--sdk"] {
-                environment.extend(wide("QODER_AGENT_SDK_DAEMON=1")?);
-            }
-            let mut pair = OsString::from(var);
+        for (key, value) in crate::agent_env(&self.runtime, args)? {
+            let mut pair = key;
             pair.push("=");
-            if matches!(var, "SystemRoot" | "windir") {
-                pair.push(std::env::var_os(var).ok_or(io::ErrorKind::NotFound)?)
-            } else {
-                pair.push(&temp)
-            }
+            pair.push(value);
             environment.extend(wide(pair)?);
         }
         environment.push(0);
@@ -435,11 +237,7 @@ impl View {
                 std::ptr::from_ref(&info).cast(),
                 size_of_val(&info) as u32,
             ))?;
-            let capabilities = SECURITY_CAPABILITIES {
-                AppContainerSid: self.sid.0,
-                ..Default::default()
-            };
-            let mut attrs = attributes(3)?;
+            let mut attrs = attributes(2)?;
             let list = attrs.0.as_mut_ptr().cast();
             let console = if let Some(dimensions) = dimensions {
                 let mut h = 0;
@@ -471,11 +269,6 @@ impl View {
                 )
             };
             for (attr, ptr, size) in [
-                (
-                    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-                    std::ptr::from_ref(&capabilities).cast(),
-                    size_of_val(&capabilities),
-                ),
                 io_attr,
                 (
                     PROC_THREAD_ATTRIBUTE_JOB_LIST,
@@ -526,7 +319,6 @@ impl View {
             Ok(Process {
                 console,
                 job,
-                _profile: self.sid,
                 process: OwnedHandle::from_raw_handle(pi.hProcess),
                 pipes: Some((input, output, errors)),
             })

@@ -88,7 +88,7 @@ impl Ledger {
             builder.recursive(false).create(&dir)?;
             base_guard.verify()?;
             #[cfg(windows)]
-            aaru_worker::windows_view::protect_state_directory(&dir)?;
+            aaru_worker::windows_process::protect_state_directory(&dir)?;
         }
         let guard = Directory::open(dir.clone(), false)?;
         private_dir(&dir)?;

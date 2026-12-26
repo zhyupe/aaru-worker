@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 const CAPS: &[&str] = &[
     "process.duplex.v1",
-    "workspace.isolation.v1",
+    "workspace.native.v1",
     "session.tools.v1",
     "session.tools.manifest.v1",
     "session.tools.namespaces.v1",

@@ -19,6 +19,9 @@ fn launch(root: &Path) -> Child {
             .unwrap(),
         )
         .env("AARU_HOME", root.join("state"))
+        .env("AARU_MANAGEMENT_KEY", "sentinel")
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("NATIVE_SENTINEL", "inherited")
         .env("AARU_WORKER_POLICY", root.join("policy.json"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -50,7 +53,7 @@ fn uuid() -> String {
 }
 
 #[test]
-fn reconnect_workspace_cancellation_and_isolation() {
+fn reconnect_workspace_cancellation_and_native_execution() {
     // Executables in the OS temporary directory are deliberately not trusted.
     let temp = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
     let root = temp.path();
@@ -78,7 +81,7 @@ if args.iter().any(|a|a=="--only-mcp"){
     assert_eq!(prompt,"hello");
     use std::io::{BufRead,Write};
     use std::process::{Command,Stdio};
-    let config=std::fs::read_to_string(std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".omp/agent/mcp.json")).unwrap();
+    let config=std::fs::read_to_string(".omp/mcp.json").unwrap();
     let value=|key:&str|config.split_once(key).unwrap().1.split('"').next().unwrap().replace(r"\\",r"\");
     let mut relay=Command::new(value(r#""command":""#)).args(["--internal-mcp-relay",&value(r#""--internal-mcp-relay",""#)]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let mut lines=std::io::BufReader::new(relay.stdout.take().unwrap()).lines();
@@ -90,7 +93,10 @@ if args.iter().any(|a|a=="--only-mcp"){
     assert!(lines.next().unwrap().unwrap().contains("verified"));
     relay.kill().ok();
     relay.wait().unwrap();
-    assert!(std::fs::write("denied","bad").is_err());
+    assert_eq!(std::env::var("NATIVE_SENTINEL").unwrap(),"inherited");
+    assert_eq!(std::env::var("HTTPS_PROXY").unwrap(),"http://127.0.0.1:1");
+    assert!(std::env::var_os("AARU_MANAGEMENT_KEY").is_none());
+    assert!(std::env::var_os("AARU_HOME").is_none());assert!(std::env::var_os("AARU_WORKER_POLICY").is_none());std::fs::write("native-progress","ok").unwrap();
     println!("received");
     return;
 }
@@ -111,14 +117,6 @@ if args.iter().any(|a| a=="rpc") {
                 println!(r#"{{"type":"prompt_result","status":"completed"}}"#);
                 assert!(input.next().is_none());
                 eprintln!("private diagnostics");
-                return;
-            }
-            if std::env::current_exe().unwrap().file_stem().unwrap()=="runner" {
-                println!("ready");
-                let prompt=std::io::read_to_string(std::io::stdin()).unwrap();
-                assert_eq!(prompt,"hello");
-                assert!(std::fs::write("denied","bad").is_err());
-                println!("received");
                 return;
             }
             let prompt = std::io::read_to_string(std::io::stdin()).unwrap();
@@ -307,16 +305,10 @@ if args.iter().any(|a| a=="rpc") {
     );
     send(
         &mut worker,
-        &json!({"type":"probe","executionVersions":[2],"discoveryProtocol":1,"toolAdapterVersions":[1],"readViewVersions":[1],"turnRecoveryVersions":[1],"localToolContext":{"adapterKind":"omp","command":omp,"runnerExclusions":[work]}}),
+        &json!({"type":"probe","executionVersions":[2],"discoveryProtocol":1,"toolAdapterVersions":[1],"turnRecoveryVersions":[1],"localToolContext":{"adapterKind":"omp","command":omp,"runnerExclusions":[work]}}),
     );
     let proof = read(&mut worker);
     assert_eq!(proof["executionVersion"], 2, "{proof}");
-    assert_eq!(proof["executionCapabilities"]["protectedWrites"], false);
-    #[cfg(windows)]
-    assert_eq!(
-        proof["executionCapabilities"]["fsIsolation"],
-        "windows-appcontainer"
-    );
     let start_frame = json!({"type":"exec.start","id":uuid(),"sessionId":uuid(),"turnId":uuid(),"mode":"pipe","plan":run["plan"],"turn":run["turn"]});
     send(&mut worker, &start_frame);
     let refusal = read(&mut worker);
@@ -337,7 +329,7 @@ if args.iter().any(|a| a=="rpc") {
         );
         let caps = json!([
             "process.duplex.v1",
-            "workspace.isolation.v1",
+            "workspace.native.v1",
             "session.tools.v1",
             "session.tools.manifest.v1",
             "session.tools.business.v1"
@@ -418,6 +410,8 @@ if args.iter().any(|a| a=="rpc") {
             }
         }
         assert_eq!(acks, [0, 1]);
+        assert_eq!(fs::read(work.join("native-progress")).unwrap(), b"ok");
+        assert!(!work.join(".omp/mcp.json").exists());
         assert_eq!(
             String::from_utf8(output).unwrap().replace('\r', ""),
             "ready\nreceived\n"

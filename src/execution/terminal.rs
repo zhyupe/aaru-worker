@@ -47,7 +47,7 @@ impl Config {
             }
             let binary = PathBuf::from(self.local_terminal(req, command)?);
             let args = serde_json::from_value(req["turn"]["argv"].clone()).ok()?;
-            // Bind the staged executable to the file checked before admission.
+            // Bind the executable to the file checked before admission.
             let sha256 = req["_terminal"].as_str()?.to_owned();
             return Some(Program {
                 binary,

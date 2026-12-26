@@ -1,7 +1,7 @@
 mod execution;
 mod identity;
 #[cfg(any(windows, target_os = "linux"))]
-mod isolation;
+mod native;
 mod protocol;
 mod remote;
 mod stdio;
@@ -50,7 +50,7 @@ fn run() -> Result<(), &'static str> {
             .is_some_and(|n| n == "aaru-session" || n.starts_with("aaru-session-"))
         && exe.with_extension("binding").is_file()
     {
-        let ok = isolation::tool::cli(&exe, &args).map_err(|_| "Session channel unavailable")?;
+        let ok = native::tool::cli(&exe, &args).map_err(|_| "Session channel unavailable")?;
         if !ok {
             std::process::exit(1)
         }
@@ -58,34 +58,17 @@ fn run() -> Result<(), &'static str> {
     }
     #[cfg(windows)]
     if args.first().is_some_and(|x| x == "--internal-pty-host") {
-        return isolation::terminal::host(&args[1..]).map_err(|_| "Terminal host failed");
+        return native::terminal::host(&args[1..]).map_err(|_| "Terminal host failed");
     }
     #[cfg(any(windows, target_os = "linux"))]
     if args.len() == 1 && args[0] == "--self-test-pty" {
-        return isolation::terminal::probe(&std::env::temp_dir())
+        return native::terminal::probe(&std::env::temp_dir())
             .map_err(|_| "Worker PTY unavailable");
     }
     #[cfg(any(windows, target_os = "linux"))]
     if args.len() == 1 && args[0] == "--internal-pty-check" {
-        isolation::terminal::child().map_err(|_| "Invalid terminal")?;
+        native::terminal::child().map_err(|_| "Invalid terminal")?;
         std::process::exit(17)
-    }
-    #[cfg(any(windows, target_os = "linux"))]
-    if args.len() == 1 && args[0] == "--self-test-file-view" {
-        return isolation::probe_view(&std::env::temp_dir(), true)
-            .map(|_| ())
-            .map_err(|_| "Worker file isolation unavailable");
-    }
-    #[cfg(any(windows, target_os = "linux"))]
-    if args.len() == 1 && args[0] == "--self-test-isolation" {
-        let proof =
-            isolation::probe(&std::env::temp_dir()).map_err(|_| "Worker isolation unavailable")?;
-        println!("{proof}");
-        return Ok(());
-    }
-    #[cfg(any(windows, target_os = "linux"))]
-    if args.len() == 1 && args[0] == "--internal-view-check" {
-        return isolation::child().map_err(|_| "Worker view check failed");
     }
     #[cfg(any(windows, target_os = "linux"))]
     if args.first().is_some_and(|s| {
@@ -96,12 +79,10 @@ fn run() -> Result<(), &'static str> {
             .build()
             .map_err(|_| "runtime unavailable")?;
         let result = if args.len() == 1 && args[0] == "--self-test-tool-pipe" {
-            runtime.block_on(isolation::tool::probe())
+            runtime.block_on(native::tool::probe())
         } else if args.len() == 2 && args[0] == "--self-test-codex-mcp" {
             return runtime
-                .block_on(isolation::tool::codex_catalog(std::path::Path::new(
-                    &args[1],
-                )))
+                .block_on(native::tool::codex_catalog(std::path::Path::new(&args[1])))
                 .map(|_| ())
                 .map_err(|_| "Codex managed MCP unavailable");
         } else if args.len() == 2 && args[0] == "--internal-mcp-relay" {
@@ -109,7 +90,7 @@ fn run() -> Result<(), &'static str> {
                 .to_str()
                 .and_then(|s| uuid::Uuid::try_parse(s).ok())
                 .ok_or("invalid binding")?;
-            runtime.block_on(isolation::tool::relay(id))
+            runtime.block_on(native::tool::relay(id))
         } else {
             return Err("invalid endpoint");
         };

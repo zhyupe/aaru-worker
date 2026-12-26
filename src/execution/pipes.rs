@@ -1,4 +1,4 @@
-//! Runtime for a single isolated execution. I/O never runs on the control thread.
+//! Runtime for a single native execution. I/O never runs on the control thread.
 mod history;
 use super::*;
 use aaru_worker::duplex::{Event as PipeEvent, Fault, Stream};
@@ -104,7 +104,7 @@ impl Executor {
                     2,
                     &[
                         "process.duplex.v1",
-                        "workspace.isolation.v1",
+                        "workspace.native.v1",
                         "session.tools.v1",
                         "session.tools.manifest.v1",
                         "session.tools.namespaces.v1",
@@ -508,20 +508,18 @@ fn execute(
                     .ok_or(io::ErrorKind::InvalidInput)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        // Never pass a host workspace name to the private process.
-        if req["turn"]["adapterKind"] == "codex" {
-            let index = args.len() - 2;
-            args[index] = ".".into();
-        } else if req["turn"]["adapterKind"] == "omp" {
-            // No host session path crosses into a private view.
-            let logs = if cfg!(windows) {
-                "../temp/logs/omp-sessions"
-            } else if req.get("history").is_some() {
-                "/tmp/home/logs/omp-sessions"
-            } else {
-                "/tmp/logs/omp-sessions"
-            };
-            args.extend(["--session-dir".to_owned(), logs.to_owned()]);
+        if req["turn"]["adapterKind"] == "omp" {
+            let sid = req["sessionId"]
+                .as_str()
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            Uuid::parse_str(sid).map_err(|_| io::ErrorKind::InvalidInput)?;
+            args.extend([
+                "--session-dir".into(),
+                work.join("logs")
+                    .join(format!("{sid}.omp-session"))
+                    .to_string_lossy()
+                    .into_owned(),
+            ]);
         }
         (binary, args, work)
     };
@@ -572,39 +570,23 @@ fn execute(
             Ok(targets)
         },
         pipe_outcome(req, |effects| {
-            let mut stage = crate::isolation::Stage::new(&cfg.records, &binary, false)?;
+            let mut stage = crate::native::Stage::new(&cfg.records, &binary)?;
             if stop.load(Ordering::Acquire) || !cfg.live(req) {
                 return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
             }
             let _pins = cfg.pin_work(&work, &req["plan"])?;
-            let _root = if initialize {
+            let _root = identity::session_directory(&work)?;
+            if initialize {
                 *effects = true;
-                let root = crate::identity::session_directory(&work)?;
+
                 super::workspace::prepare(&req["plan"], &work, true)
                     .map_err(|_| io::ErrorKind::WouldBlock)?;
-                Some(root)
             } else {
-                None
-            };
-            let baseline = super::workspace::copy_inputs(
-                &req["plan"],
-                &req["inputs"],
-                &work,
-                &stage.input(),
-                stop,
-            )?;
-            if stop.load(Ordering::Acquire) || !cfg.live(req) {
-                return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
+                super::workspace::prepare(&req["plan"], &work, false)?;
             }
-            let edit = if req.get("edit").is_some() {
-                Some(super::workspace::FileEdit::prepare(
-                    req, &work, &mut stage, baseline,
-                )?)
-            } else {
-                None
-            };
+            stage.launch.cwd = work.clone();
             let mut acp_servers = Vec::new();
-            let mut omp_config = None;
+            let mut _project = None;
             let service = if let Some(bound) = bound {
                 if bound.proof.binary != binary
                     || bound.proof.when.elapsed() >= TOOL_PROOF_TTL
@@ -620,18 +602,15 @@ fn execute(
                     .ok_or(io::ErrorKind::InvalidInput)?;
                 let injected = inject_tools(&stage, &rt, &bound, kind, &mut args)?;
                 acp_servers = injected.acp;
-                omp_config = injected.omp;
+                _project = injected.project;
+
                 let relays = injected.relays;
                 Some((rt, relays, bound))
             } else {
                 None
             };
             let acp_cwd = if req["turn"]["adapterKind"] == "antigravity" {
-                Some(if cfg!(windows) {
-                    crate::identity::canonical(&stage.input())?
-                } else {
-                    PathBuf::from("/workspace")
-                })
+                Some(work.clone())
             } else {
                 None
             };
@@ -650,9 +629,6 @@ fn execute(
                 Ok(state) => state,
                 Err(_) => return Ok(error(req, 409, "WORKER_HISTORY_MISMATCH")),
             };
-            if let Some(config) = omp_config {
-                stage.omp_config(&config)?;
-            }
             *effects = true;
             let ledger = match cfg
                 .coordinator()?
@@ -709,53 +685,12 @@ fn execute(
                     service,
                     acp_servers,
                     acp_cwd,
+                    fresh: history.as_ref().is_some_and(|h| h.fresh),
                 },
             );
             started.store(false, Ordering::Release);
-            let mut snapshot = None;
-            let pending = running.finish(|| {
-                if let Some(state) = &history
-                    && result.as_ref().is_ok_and(|r| {
-                        r["type"] == "exec.done"
-                            && r["result"]["exitCode"] == 0
-                            && r["result"]["signal"].is_null()
-                    })
-                {
-                    snapshot = Some(state.capture()?);
-                }
-                if let Some((mut edit, copy)) = edit
-                    && result.as_ref().is_ok_and(|r| {
-                        r["type"] == "exec.done"
-                            && r["result"]["exitCode"] == 0
-                            && r["result"]["signal"].is_null()
-                    })
-                {
-                    let mut total = 0;
-                    let data = copy
-                        .into_iter()
-                        .map(|c| {
-                            let bytes = c.contents()?;
-                            total += bytes.len();
-                            if total > 64 * 1024 * 1024 {
-                                return Err(io::ErrorKind::InvalidData.into());
-                            }
-                            Ok(bytes)
-                        })
-                        .collect::<io::Result<Vec<_>>>()?;
-                    edit.collect(total)?;
-                    return Ok(Some((edit, data)));
-                }
-                Ok(None)
-            })?;
-            let mut reply = result?;
-            if let Some((edit, data)) = pending
-                && let Err(e) = edit.publish(cfg, req, &work, stop, data)
-            {
-                reply = match e.kind() {
-                    io::ErrorKind::PermissionDenied => error(req, 409, "TARGET_CHANGED"),
-                    _ => error(req, 409, "WORKER_RESULT_UNKNOWN"),
-                };
-            }
+            running.close()?;
+            let reply = result?;
             if reply["code"] == "WORKER_RESULT_UNKNOWN" {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
@@ -764,21 +699,33 @@ fn execute(
                 stop.load(Ordering::Acquire),
                 history
                     .as_ref()
-                    .zip(snapshot.as_deref())
-                    .map(|(state, data)| (state.scope.as_str(), state.task.as_str(), data)),
+                    .filter(|_| {
+                        reply["type"] == "exec.done"
+                            && reply["result"]["exitCode"] == 0
+                            && reply["result"]["signal"].is_null()
+                    })
+                    .map(|state| {
+                        (
+                            state.scope.as_str(),
+                            state.task.as_str(),
+                            b"native-v1".as_slice(),
+                        )
+                    }),
             )?;
             Ok(reply)
         }),
     )
 }
 
+mod omp;
+use omp::ProjectConfig;
 struct ToolLaunch {
-    relays: Vec<crate::isolation::tool::Endpoint>,
+    project: Option<ProjectConfig>,
+    relays: Vec<crate::native::tool::Endpoint>,
     acp: Vec<Value>,
-    omp: Option<Value>,
 }
 fn inject_tools(
-    stage: &crate::isolation::Stage,
+    stage: &crate::native::Stage,
     rt: &tokio::runtime::Runtime,
     bound: &Bound,
     kind: &str,
@@ -786,7 +733,7 @@ fn inject_tools(
 ) -> io::Result<ToolLaunch> {
     let mut relays = Vec::new();
     let mut acp_servers = Vec::new();
-    let mut omp_config = None;
+
     let mut servers = json!({});
     let mut allowed = Vec::new();
     for (namespace, e) in &bound.endpoints {
@@ -806,12 +753,8 @@ fn inject_tools(
                     json!({"name":namespace,"command":command,"args":endpoint.args(),"env":[]}),
                 );
             } else {
-                // Keep project-level OMP definitions from shadowing a bound name.
                 let key = if kind == "omp" {
-                    format!(
-                        "{namespace}__{}",
-                        &Uuid::new_v4().simple().to_string()[..16]
-                    )
+                    format!("{namespace}__{}", Uuid::new_v4().simple())
                 } else {
                     namespace.clone()
                 };
@@ -822,6 +765,7 @@ fn inject_tools(
         relays.push(endpoint);
     }
     let config = json!({"mcpServers":servers});
+    let mut project = None;
     match kind {
         "claude" | "qoder" => {
             let option = if kind == "claude" {
@@ -850,21 +794,21 @@ fn inject_tools(
                 "--only-mcp".into(),
                 config["mcpServers"]
                     .as_object()
-                    .ok_or(io::ErrorKind::InvalidData)?
+                    .unwrap()
                     .keys()
                     .cloned()
                     .collect::<Vec<_>>()
                     .join(","),
             ]);
-            omp_config = Some(config);
+            project = Some(ProjectConfig::install(&stage.launch.cwd, &config)?);
         }
         "codex" | "antigravity" => {}
         _ => return Err(io::ErrorKind::Unsupported.into()),
     }
     Ok(ToolLaunch {
+        project,
         relays,
         acp: acp_servers,
-        omp: omp_config,
     })
 }
 
@@ -872,16 +816,17 @@ struct Inputs<'a> {
     ledger: &'a identity::Turn<'a>,
     acp_servers: Vec<Value>,
     acp_cwd: Option<PathBuf>,
+    fresh: bool,
     rx: Receiver<Value>,
     service: Option<(
         tokio::runtime::Runtime,
-        Vec<crate::isolation::tool::Endpoint>,
+        Vec<crate::native::tool::Endpoint>,
         Bound,
     )>,
 }
 fn pump(
     cfg: &Config,
-    run: &mut crate::isolation::Running,
+    run: &mut crate::native::Running,
     req: &Value,
     stop: &AtomicBool,
     started: &AtomicBool,
@@ -892,6 +837,7 @@ fn pump(
         service,
         acp_servers,
         acp_cwd,
+        fresh,
     }: Inputs<'_>,
 ) -> io::Result<Value> {
     let send = |value: Value| -> io::Result<()> {
@@ -927,7 +873,10 @@ fn pump(
         (runtime, Box::pin(task), bound.outbound)
     });
     started.store(true, Ordering::Release);
-    let start = acp_cwd.map_or_else(|| json!({}), |cwd| json!({"acpCwd":cwd}));
+    let mut start = acp_cwd.map_or_else(|| json!({}), |cwd| json!({"acpCwd":cwd}));
+    if fresh {
+        start["historyUnavailable"] = json!(true);
+    }
     send(frame(req, "started", start))?;
     loop {
         if stop.load(Ordering::Acquire) {

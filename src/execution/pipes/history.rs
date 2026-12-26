@@ -1,11 +1,8 @@
-//! Only native conversation data survives the disposable view. Never persist
-//! the whole home, credentials, launch settings, extensions, or shell files.
 use super::*;
 use sha2::{Digest, Sha256};
+use std::fs;
 use std::path::Path;
-use std::{collections::BTreeMap, fs};
 
-type Archive = BTreeMap<String, String>;
 const LIMIT: usize = 32 * 1024 * 1024;
 fn check(ok: bool) -> io::Result<()> {
     if ok {
@@ -56,7 +53,7 @@ fn allowed(kind: &str, path: &str) -> bool {
 // Never accept a caller-selected archive or scan arbitrary directories.
 // Old local CLIs wrote JSON transcripts under the service account. Require
 // both the native conversation id and the original task cwd in the header.
-fn import_local(req: &Value, kind: &str, vendor: &str) -> io::Result<(Archive, String)> {
+fn verify_native(req: &Value, kind: &str, vendor: &str) -> io::Result<()> {
     let cwd = PathBuf::from(
         req["plan"]["workspaceDir"]
             .as_str()
@@ -76,13 +73,21 @@ fn import_local(req: &Value, kind: &str, vendor: &str) -> io::Result<(Archive, S
     } else {
         for root in roots(kind) {
             if *root != "sessions" {
-                pending.push((user.join(root), root.to_string(), 0));
+                let path = if kind == "codex" {
+                    std::env::var_os("CODEX_HOME")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| user.join(".codex"))
+                        .join("sessions")
+                } else {
+                    user.join(root)
+                };
+                pending.push((path, root.to_string(), 0));
             }
         }
     }
     let mut budget = 50000;
-    let mut found = None;
-    let requested = PathBuf::from(vendor);
+    let mut found = false;
+
     while let Some((dir, rel, depth)) = pending.pop() {
         if !dir.try_exists()? {
             continue;
@@ -102,13 +107,7 @@ fn import_local(req: &Value, kind: &str, vendor: &str) -> io::Result<(Archive, S
                 pending.push((path, relative, depth + 1));
                 continue;
             }
-            if !entry.file_type()?.is_file()
-                || !allowed(kind, &relative)
-                || !(if kind == "omp" && requested.is_absolute() {
-                    path == requested
-                } else {
-                    name.contains(vendor)
-                })
+            if !entry.file_type()?.is_file() || !allowed(kind, &relative) || !name.contains(vendor)
             {
                 continue;
             }
@@ -136,39 +135,28 @@ fn import_local(req: &Value, kind: &str, vendor: &str) -> io::Result<(Archive, S
                 .or_else(|| meta["id"].as_str())
                 .ok_or(io::ErrorKind::InvalidData)?;
             check(
-                meta["cwd"].as_str().is_some_and(|p| Path::new(p) == cwd)
-                    && (id == vendor
-                        || (kind == "omp"
-                            && path == requested
-                            && name.ends_with(&format!("{id}.jsonl"))))
-                    && found.is_none(),
+                meta["cwd"].as_str().is_some_and(|p| Path::new(p) == cwd) && id == vendor && !found,
             )?;
-            let id = id.to_owned();
-            let relative = if cfg!(windows) && kind == "codex" {
-                relative
-                    .strip_prefix(".codex/")
-                    .ok_or(io::ErrorKind::InvalidData)?
-                    .to_owned()
-            } else {
-                relative
-            };
-            found = Some((BTreeMap::from([(relative, text)]), id));
+            found = true;
         }
     }
-    found.ok_or(io::ErrorKind::NotFound.into())
+    if found {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::NotFound.into())
+    }
 }
 
 pub(super) struct History {
+    pub fresh: bool,
     pub scope: String,
     pub task: String,
-    home: PathBuf,
-    kind: String,
 }
 impl History {
     pub fn open(
         cfg: &Config,
         req: &Value,
-        stage: &crate::isolation::Stage,
+        stage: &crate::native::Stage,
         args: &mut Vec<String>,
     ) -> io::Result<Option<Self>> {
         let Some(history) = req.get("history") else {
@@ -179,7 +167,7 @@ impl History {
             .as_str()
             .ok_or(io::ErrorKind::InvalidData)?;
         check(!roots(kind).is_empty() && req["turn"].get("vendorSessionId").is_none())?;
-        let home = identity::canonical(&stage.history_home()?)?;
+
         let scope = format!(
             "{:x}",
             Sha256::digest(serde_json::to_vec(&(
@@ -196,37 +184,27 @@ impl History {
             .ok_or(io::ErrorKind::InvalidData)?
             .to_owned();
         if let Some(vendor) = history["vendor"].as_str() {
-            let (archive, vendor) = if history["importLocal"] == true {
-                check(cfg.node_id == "stdio" && history.get("previous").is_none())?;
-                import_local(req, kind, vendor)?
-            } else {
-                let bytes = cfg.coordinator()?.native_snapshot(
-                    &cfg.records,
-                    &cfg.node_id,
-                    req["sessionId"]
-                        .as_str()
-                        .ok_or(io::ErrorKind::InvalidInput)?,
-                    history["previous"]
-                        .as_str()
-                        .ok_or(io::ErrorKind::InvalidInput)?,
-                    &scope,
-                )?;
-                (
-                    serde_json::from_slice::<Archive>(&bytes)?,
-                    vendor.to_owned(),
-                )
-            };
-            let vendor = vendor.as_str();
+            let bytes = cfg.coordinator()?.native_snapshot(
+                &cfg.records,
+                &cfg.node_id,
+                req["sessionId"]
+                    .as_str()
+                    .ok_or(io::ErrorKind::InvalidInput)?,
+                history["previous"]
+                    .as_str()
+                    .ok_or(io::ErrorKind::InvalidInput)?,
+                &scope,
+            )?;
+            // Old disposable archives never establish a native conversation.
+            if bytes != b"native-v1" || verify_native(req, kind, vendor).is_err() {
+                return Ok(Some(Self {
+                    scope,
+                    task,
+                    fresh: true,
+                }));
+            }
             if matches!(kind, "codex" | "omp" | "claude") {
                 check(Uuid::try_parse(vendor).is_ok())?;
-            }
-            check(!archive.is_empty() && archive.len() <= 512)?;
-            for (path, contents) in archive {
-                check(allowed(kind, &path))?;
-                let dest = home.join(path);
-                fs::create_dir_all(dest.parent().ok_or(io::ErrorKind::InvalidData)?)?;
-                let mut file = fs::File::create_new(dest)?;
-                std::io::Write::write_all(&mut file, contents.as_bytes())?;
             }
             match kind {
                 "codex" => {
@@ -245,52 +223,24 @@ impl History {
         Ok(Some(Self {
             scope,
             task,
-            home,
-            kind: kind.to_owned(),
+            fresh: false,
         }))
     }
-    pub fn capture(&self) -> io::Result<Vec<u8>> {
-        let mut archive = Archive::new();
-        let mut remaining = LIMIT;
-        let mut pending: Vec<_> = roots(&self.kind)
-            .iter()
-            .map(|s| self.home.join(s))
-            .collect();
-        let mut visited = 0;
-        while let Some(dir) = pending.pop() {
-            if !dir.try_exists()? {
-                continue;
-            }
-            check(identity::canonical(&dir)? == dir)?;
-            let _pin = identity::workspace(&dir, &mut std::process::Command::new(""))?;
-            for entry in fs::read_dir(&dir)? {
-                visited += 1;
-                check(visited <= 2048)?;
-                let entry = entry?;
-                let target = entry.path();
-                let relative = target
-                    .strip_prefix(&self.home)
-                    .map_err(io::Error::other)?
-                    .to_str()
-                    .ok_or(io::ErrorKind::InvalidData)?
-                    .replace('\\', "/");
-                let ty = entry.file_type()?;
-                check(ty.is_file() || ty.is_dir())?;
-                if ty.is_dir() {
-                    check(relative.len() <= 1024 && relative.split('/').count() < 14)?;
-                    pending.push(target);
-                } else if allowed(&self.kind, &relative) {
-                    check(archive.len() < 512 && identity::canonical(&target)? == target)?;
-                    let content = identity::read_transcript(&target, remaining as u64)?;
-                    remaining = remaining
-                        .checked_sub(content.len())
-                        .ok_or(io::ErrorKind::InvalidData)?;
-                    archive.insert(relative, content);
-                }
-            }
-        }
-        let bytes = serde_json::to_vec(&archive)?;
-        check(bytes.len() <= LIMIT)?;
-        Ok(bytes)
-    }
+}
+
+#[test]
+fn omp_history_requires_matching_task_directory_and_id() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = identity::canonical(root.path()).unwrap();
+    let sid = Uuid::new_v4().to_string();
+    let vendor = Uuid::new_v4().to_string();
+    let req = json!({"sessionId":sid,"plan":{"workspaceDir":cwd}});
+    let dir = cwd.join("logs").join(format!("{sid}.omp-session"));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("session-{vendor}.jsonl"));
+    assert!(verify_native(&req, "omp", &vendor).is_err());
+    fs::write(&path, json!({"id":vendor,"cwd":cwd}).to_string()).unwrap();
+    verify_native(&req, "omp", &vendor).unwrap();
+    fs::write(&path, json!({"id":vendor,"cwd":dir}).to_string()).unwrap();
+    assert!(verify_native(&req, "omp", &vendor).is_err());
 }

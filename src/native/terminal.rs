@@ -3,7 +3,7 @@ use std::io::IsTerminal;
 
 impl Stage {
     pub fn launch_pty(self, args: &[String], cols: u16, rows: u16) -> io::Result<Running> {
-        let child = self.view.launch_pty(args, cols, rows)?;
+        let child = self.launch.launch_pty(args, cols, rows)?;
         #[cfg(windows)]
         let mut child = child;
         #[cfg(windows)]
@@ -51,15 +51,11 @@ pub fn child() -> io::Result<()> {
         io::stdin().read_line(&mut line)?;
         require(line.trim() == reply)?;
     }
-    require(fs::write(".git", "no").is_err())?;
-    fs::write("editable", "ok")
+    Ok(())
 }
 
 pub fn probe(parent: &Path) -> io::Result<()> {
-    let mut stage = Stage::new(parent, &std::env::current_exe()?, false)?;
-    let file = stage.input().join("editable");
-    fs::write(&file, "test")?;
-    stage.grant_file(Path::new("editable"))?;
+    let stage = Stage::new(parent, &std::env::current_exe()?)?;
     let mut run = stage.launch_pty(&["--internal-pty-check".into()], 81, 24)?;
     require(run.child.resize(0, 1).is_err() && run.child.resize(1, 501).is_err())?;
     let mut output = Vec::new();
@@ -113,18 +109,13 @@ pub fn probe(parent: &Path) -> io::Result<()> {
             _ => thread::sleep(Duration::from_millis(5)),
         }
     }
-    run.finish(|| {
-        require(next_ack == 3 && step == 2 && output.contains(&27) && fs::read(file)? == b"ok")
-    })
+    run.finish(|| require(next_ack == 3 && step == 2 && output.contains(&27)))
 }
 #[cfg(windows)]
 pub fn host(args: &[std::ffi::OsString]) -> io::Result<()> {
     // A redirected service parent can give the first console process invalid
     // standard handles. Reopen only this attached console inside the same job.
-    let exe = std::env::current_exe()?.canonicalize()?;
-    require(exe.file_name().is_some_and(|n| n == "terminal-host.exe"))?;
-    let runner = exe.with_file_name("runner.exe");
-    require(runner.canonicalize()? == runner && runner.is_file())?;
+    let (runner, args) = args.split_first().ok_or(io::ErrorKind::InvalidInput)?;
     let console = |name: &str| fs::OpenOptions::new().read(true).write(true).open(name);
     let status = std::process::Command::new(runner)
         .args(args)

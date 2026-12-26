@@ -82,30 +82,28 @@ signal. Crash recovery requires Linux pidfd support and readable procfs.
 Only members of the recorded group with the original launch token are
 signalled through pidfds. Detached or unidentifiable processes are outside
 this recovery mechanism. Never remove lock files while Workers are active.
-## Isolated v2 executions
+## Native v2 executions
 
-Offer `executionVersions: [2]` with `readViewVersions: [1]` and
-`fileEditVersions: [1]`. Require the corresponding response versions, a
-node coordinator and verified isolation before dispatch. The optional
-`edit` object names one existing file by `repoSlug` and `path`. It must
-be visible in the matching input, in a writable registered worktree.
-Snapshots stay read-only. Edits remain private until successful exit and
-process-tree cleanup. A changed baseline prevents publication. Keep the
-original request ID for reconciliation after disconnect.
+Use trusted nodes. The Worker launches the configured executable in the task
+directory with the account's HOME, PATH, proxy settings and CLI authentication.
+It strips AARU_* variables. Keep management state outside task roots.
+Repository bindings and tool permissions define authorized operations.
+They do not restrict OS access. Edits are immediately visible even after
+failure or cancellation. Use the original request ID to reconcile an
+interrupted operation. Never replay an unknown write.
 
-### Isolated ACP sessions
-
-When both parties negotiate `acpPipeVersions: [1]` and read views, a new
-read-only work turn can launch the fixed `agy acp` command. Configure agy on the Profile. The Server runs the same
-ACP adapter over stdio and WebSocket, using the private working directory
-reported at startup. This capability does not authorize triage, writes,
-session restoration, or additional command arguments.
+Negotiate execution version 2, workspace.native.v1, process.duplex.v1 and
+the required tool capabilities. The Worker checks the coordinator and runner
+binding. MCP relays are scoped to the process tree. OMP selects unique server
+names in task-local .omp configuration and preserves user configuration.
+ACP uses the task directory. When history cannot be verified for a matching
+binding, the Server supplies fresh instructions and retains the Aaru session.
 
 ### Owner-managed terminals
 
 The Worker accepts a separate `terminalVersions: [1]` offer. The probe
-reports platform support for a working ConPTY or Linux PTY within an
-isolated process tree with protected writes and resource coordination.
+reports platform support for a working ConPTY or Linux PTY within a
+managed process tree with resource coordination.
 Starting a terminal also requires an owner grant in `<state>/workers/terminal.json`.
 A missing or mismatched grant returns 403 RUNNER_NOT_AUTHORIZED. An
 authorized request without platform support returns 409 WORKER_CAPABILITY_UNAVAILABLE.
@@ -123,9 +121,7 @@ Aaru home. Keep the file outside task roots with owner-only permissions
 | `args` | Fixed array of literal arguments, at most 64, without credentials |
 
 Only the known interactive program names codex, claude, omp, agy, qoder
-and qodercli are recognized. On Windows use the .exe suffix. The private
-runtime copies the executable, so it must work independently of its source
-directory. The Worker supplies a fixed isolated environment. The panel
+and qodercli are recognized. On Windows use the .exe suffix. The executable runs in place. The panel
 sends only `templateId`, `writeMode: "write"`, `cols` and `rows` in the
 turn descriptor, with `mode: "pty"`. Sizes range from 1 through 500.
 Resize and input share the same sequence. Output is a merged byte stream
@@ -133,5 +129,4 @@ and may contain partial UTF-8 characters and ANSI codes. Treat it as data.
 Changing the owner file revokes running terminal grants. Re-probe after
 an owner configuration change.
 
-The offline checks `--self-test-file-view` and `--self-test-pty` exercise
-the platform backend using temporary files and the Worker itself.
+Run --self-test-pty and --self-test-tool-pipe for offline checks.

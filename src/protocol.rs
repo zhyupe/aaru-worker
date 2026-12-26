@@ -54,7 +54,7 @@ fn discovery(paths: &Capabilities) -> serde_json::Value {
             "status": status, "reason":reason,
             "features":{"models":"unknown","modes":"unknown","resume":"unknown",
                 "toolApproval":"unknown","readonlyTriage":"unknown","quota":"unknown"},
-            "writeIsolation":"unknown","readonlyIsolation":"unknown","detailsSupported":false,
+            "detailsSupported":false,
             "sessionTools":{"managedMcpStdio":"unknown","scopedCli":"unknown"}
         });
     }
@@ -292,17 +292,14 @@ pub fn respond(
             executor.execution_v2 = false;
             #[cfg(any(windows, target_os = "linux"))]
             if config.is_some() && probe["executionVersions"] == serde_json::json!([2]) {
-                executor.check_isolation(
+                executor.negotiate_execution(
                     serde_json::to_value(&reply).map_err(|_| PARSE_ERROR)?,
-                    probe["readViewVersions"] == serde_json::json!([1]),
-                    probe["fileEditVersions"] == serde_json::json!([1]),
                     probe["terminalVersions"] == serde_json::json!([1]),
                     (
                         probe["acpPipeVersions"] == serde_json::json!([1]),
                         probe["turnRecoveryVersions"] == serde_json::json!([1]),
                         probe["localQoderVersions"] == serde_json::json!([1]),
                         probe["localProbeVersions"] == serde_json::json!([1]),
-                        probe["editSetVersions"] == serde_json::json!([1]),
                         probe["localPtyVersions"] == serde_json::json!([1]),
                         probe["nativeHistoryVersions"] == serde_json::json!([1]),
                         probe["modelProbeVersions"] == serde_json::json!([1]),
@@ -506,9 +503,9 @@ pub fn respond(
                             edit_tools && request["plan"]["kind"] != "triage"
                         }
                         Some("write") => {
-                            executor.file_edits
+                            executor.read_pipes
                                 && (request["edit"].is_object()
-                                    || (executor.edit_sets
+                                    || (executor.turn_recovery
                                         && (request["mode"] == "pipe"
                                             || (executor.local_pty
                                                 && request["turn"]["localCommand"].is_string()))
@@ -521,7 +518,7 @@ pub fn respond(
                     }
                     && request["plan"]["repos"].as_array().is_some_and(|repos| {
                         repos.is_empty()
-                            || (executor.read_views
+                            || (executor.read_pipes
                                 && request["inputs"].is_array()
                                 && request["plan"]["kind"] != "triage")
                     })

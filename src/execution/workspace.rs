@@ -1,12 +1,67 @@
 use super::*;
 mod cleanup;
 mod review;
-#[cfg(any(windows, target_os = "linux"))]
-mod view;
 use crate::identity::{canonical, contains};
 use std::path::Path;
-#[cfg(any(windows, target_os = "linux"))]
-pub(super) use view::{FileEdit, copy_inputs};
+pub(super) struct FileEdit;
+impl FileEdit {
+    // Compute the complete set before reserving anything. The task directory is
+    // already bound to this node. Resolve it again after the coordinator wait.
+    pub(in crate::execution) fn targets(req: &Value, work: &Path) -> io::Result<Vec<PathBuf>> {
+        let edit = &req["edit"];
+        let edits = edit
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| std::slice::from_ref(edit));
+        require((1..=32).contains(&edits.len()))?;
+        let inputs = req["inputs"]
+            .as_array()
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let mut paths = Vec::new();
+        for entry in edits {
+            let slug = entry["repoSlug"]
+                .as_str()
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            let tree = entry["tree"] == true;
+            let file = if tree {
+                ""
+            } else {
+                entry["path"].as_str().ok_or(io::ErrorKind::InvalidInput)?
+            };
+            let index = inputs
+                .iter()
+                .position(|i| i["repoSlug"] == slug)
+                .ok_or(io::ErrorKind::PermissionDenied)?;
+            let input = &inputs[index];
+            require(
+                req["plan"]["repos"][index]["repoSlug"] == slug
+                    && input["snapshot"].is_null()
+                    && req["plan"]["repos"][index]["read"] != true
+                    && input["paths"].as_array().is_none_or(|paths| {
+                        paths.is_empty()
+                            || !tree
+                                && paths.iter().any(|p| {
+                                    p.as_str()
+                                        .is_some_and(|prefix| Path::new(file).starts_with(prefix))
+                                })
+                    }),
+            )?;
+            let mut path = work.join("repos").join(slug);
+            if !tree {
+                path.push(file);
+            }
+            require(
+                (!path.try_exists()? || same(&canonical(&path)?, &path))
+                    && !paths
+                        .iter()
+                        .any(|p: &PathBuf| contains(p, &path) || contains(&path, p)),
+            )?;
+            paths.push(path);
+        }
+        paths.sort();
+        Ok(paths)
+    }
+}
 
 fn require(ok: bool) -> io::Result<()> {
     if ok {
@@ -97,7 +152,7 @@ fn git(dir: &Path, args: &[&str]) -> io::Result<String> {
     String::from_utf8(result.stdout).map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
-fn same(a: &Path, b: &Path) -> bool {
+pub(super) fn same(a: &Path, b: &Path) -> bool {
     contains(a, b) && contains(b, a)
 }
 fn common(dir: &Path) -> io::Result<PathBuf> {
@@ -575,65 +630,6 @@ impl Executor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(any(windows, target_os = "linux"))]
-    #[test]
-    fn snapshot_omits_populated_gitlinks_and_checks_blobs() {
-        let root = tempfile::tempdir().unwrap();
-        let source = canonical(root.path()).unwrap();
-        git(&source, &["init", "-b", "main"]).unwrap();
-        let commit = || {
-            git(
-                &source,
-                &[
-                    "-c",
-                    "user.name=fixture",
-                    "-c",
-                    "user.email=fixture@example.invalid",
-                    "commit",
-                    "-m",
-                    "fixture",
-                ],
-            )
-            .unwrap()
-        };
-        std::fs::write(source.join("tracked"), "base").unwrap();
-        git(&source, &["add", "tracked"]).unwrap();
-        commit();
-        let oid = git(&source, &["rev-parse", "HEAD"]).unwrap();
-        git(
-            &source,
-            &[
-                "update-index",
-                "--add",
-                "--cacheinfo",
-                "160000",
-                oid.trim(),
-                "nested",
-            ],
-        )
-        .unwrap();
-        commit();
-        let work = source.join("tasks/t");
-        let plan = json!({"branch":"task/t","repos":[{"sourceDir":source,"repoSlug":"fixture","baseBranch":"main","read":true}]});
-        let snap = resource(&plan, &work, &json!({"bound":false,"remotes":[]})).unwrap();
-        let sha = snap["sha"].as_str().unwrap();
-        let selection = json!([{"repoSlug":"fixture","snapshot":sha}]);
-        let relative = Path::new("snapshots/fixture").join(sha);
-        let checkout = work.join(&relative);
-        std::fs::create_dir_all(checkout.join("nested")).unwrap();
-        std::fs::write(checkout.join("nested/private"), "hidden").unwrap();
-        let dest = source.join("isolated");
-        let stop = AtomicBool::new(false);
-        copy_inputs(&plan, &selection, &work, &dest, &stop).unwrap();
-        assert!(!dest.join(&relative).join("nested").exists());
-        assert_eq!(
-            std::fs::read(dest.join(relative).join("tracked")).unwrap(),
-            b"base"
-        );
-        std::fs::write(checkout.join("tracked"), "changed").unwrap();
-        assert!(copy_inputs(&plan, &selection, &work, &source.join("other"), &stop).is_err());
-    }
-
     #[test]
     fn checkout_preserves_work_and_rejects_branch_drift() {
         let root = tempfile::tempdir().unwrap();
@@ -776,41 +772,6 @@ mod tests {
             std::fs::read_to_string(path.join("pending")).unwrap(),
             "local"
         );
-        #[cfg(any(windows, target_os = "linux"))]
-        {
-            let stop = AtomicBool::new(false);
-            let dest = source.join("view");
-            let sha = snap["sha"].as_str().unwrap();
-            let selection = json!([{"repoSlug":"fixture","snapshot":sha,"paths":["tracked"]}]);
-            let isolated = source.join("isolated");
-            copy_inputs(&read, &selection, &work, &isolated, &stop).unwrap();
-            let snapshot_path = Path::new("snapshots/fixture").join(sha);
-            assert_eq!(
-                std::fs::read_to_string(isolated.join(&snapshot_path).join("tracked")).unwrap(),
-                "base"
-            );
-            assert!(!isolated.join(&snapshot_path).join("omitted").exists());
-            std::fs::write(work.join(&snapshot_path).join("tracked"), "tampered").unwrap();
-            assert!(
-                copy_inputs(&read, &selection, &work, &source.join("tampered"), &stop).is_err()
-            );
-            std::fs::write(path.join(".gitignore"), "private\n").unwrap();
-            std::fs::write(path.join("private"), "hidden").unwrap();
-            copy_inputs(&plan, &Value::Null, &work, &dest, &stop).unwrap();
-            let copied = dest.join("repos/fixture");
-            assert_eq!(
-                std::fs::read_to_string(copied.join("pending")).unwrap(),
-                "local"
-            );
-            assert!(!copied.join("private").exists() && !copied.join(".git").exists());
-            assert!(
-                copy_inputs(&read, &Value::Null, &work, &source.join("invalid"), &stop).is_err()
-            );
-            std::fs::hard_link(path.join("private"), path.join("alias")).unwrap();
-            assert!(
-                copy_inputs(&plan, &Value::Null, &work, &source.join("linked"), &stop).is_err()
-            );
-        }
         git(&path, &["switch", "-c", "different"]).unwrap();
         assert!(prepare(&plan, &work, true).is_err());
     }

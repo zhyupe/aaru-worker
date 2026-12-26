@@ -122,7 +122,7 @@ impl Bindings {
             || max_bytes < 1024
             || ![
                 "process.duplex.v1",
-                "workspace.isolation.v1",
+                "workspace.native.v1",
                 "session.tools.v1",
                 "session.tools.manifest.v1",
             ]
