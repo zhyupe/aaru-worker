@@ -548,7 +548,15 @@ fn execute(
             }
         }
     }
-    cfg.coordinator()?.workspace(
+    // Write turns without a repository edit can still change scratch files.
+    // They cannot be retired as interrupted readers after a restart.
+    let kind = if req["turn"]["writeMode"] == "write" {
+        "workspace-write"
+    } else {
+        "workspace"
+    };
+    cfg.coordinator()?.workspace_with_kind(
+        kind,
         id,
         scope,
         stop,

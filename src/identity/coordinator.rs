@@ -323,6 +323,18 @@ impl Coordinator {
         resolve: impl Fn() -> io::Result<Vec<PathBuf>>,
         run: impl FnOnce() -> io::Result<Value>,
     ) -> io::Result<Value> {
+        self.workspace_with_kind("workspace", id, scope, cancel, resolve, run)
+    }
+
+    pub(crate) fn workspace_with_kind(
+        &self,
+        kind: &str,
+        id: Uuid,
+        scope: String,
+        cancel: &AtomicBool,
+        resolve: impl Fn() -> io::Result<Vec<PathBuf>>,
+        run: impl FnOnce() -> io::Result<Value>,
+    ) -> io::Result<Value> {
         let key = id.to_string();
         let canonical_set = || -> io::Result<Vec<PathBuf>> {
             let mut paths = resolve()?;
@@ -333,7 +345,7 @@ impl Coordinator {
         };
         let paths = canonical_set()?;
         let replay = |row: &Receipt| -> io::Result<Value> {
-            if row.intent.scope != scope || row.intent.digest != "workspace" {
+            if row.intent.scope != scope || row.intent.digest != kind {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
             match row.phase {
@@ -351,7 +363,7 @@ impl Coordinator {
         let intent = Intent {
             scope: scope.clone(),
             paths: paths.clone(),
-            digest: "workspace".to_string(),
+            digest: kind.to_string(),
         };
         if self.begin(&key, intent, cancel)?.is_some() {
             let state = self.state.lock().map_err(|_| io::ErrorKind::Other)?;

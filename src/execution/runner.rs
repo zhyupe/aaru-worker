@@ -2,6 +2,21 @@ use super::*;
 use crate::identity::{absolute_node_path, canonical, contains};
 use std::path::Path;
 
+fn read_only(req: &Value) -> bool {
+    req["turn"]["writeMode"] != "write"
+}
+
+#[test]
+fn task_drafts_do_not_require_a_repository_edit() {
+    for adapter in ["omp", "codex", "claude", "qoder", "antigravity"] {
+        let mut req =
+            serde_json::json!({"mode":"pipe","turn":{"adapterKind":adapter,"writeMode":"write"}});
+        assert!(!read_only(&req));
+        req["turn"]["writeMode"] = "readonly".into();
+        assert!(read_only(&req));
+    }
+}
+
 impl Config {
     pub(crate) fn authorize_scope(&self, plan: &Value) -> Option<()> {
         let scope = &plan["scope"];
@@ -79,8 +94,8 @@ impl Config {
             return None;
         }
         let bin = self.runner(turn, &req["runnerExclusions"])?;
-        let readonly =
-            turn["writeMode"] == "readonly" || (req["mode"] == "pipe" && req.get("edit").is_none());
+        // A repository edit describes checkout preparation, not access to task drafts.
+        let readonly = read_only(req);
         if req.get("additional").is_some() || (!readonly && plan["kind"] == "triage") {
             return None;
         }

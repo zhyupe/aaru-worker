@@ -74,7 +74,9 @@ return;
 }
 if args.iter().any(|a|a=="--help"){ println!("--mode --only-mcp");return; }
 if args.iter().any(|a|a=="--only-mcp"){
-    assert!(args.windows(2).any(|pair|pair==["--tools","read"]));
+    assert!(!args.iter().any(|a|a=="--tools" || a=="--no-pty"));
+    std::fs::create_dir_all("scratch/spec").unwrap();
+    for name in ["proposal.md","design.md"] { std::fs::write(format!("scratch/spec/{name}"),"draft").unwrap(); }
     assert!(args.windows(2).any(|pair|pair[0]=="--only-mcp" && pair[1].starts_with("aaru__")));
     let overlay=std::env::split_paths(&std::env::var_os("PI_CONFIG_FILES").unwrap()).last().unwrap();
     assert_eq!(std::fs::read_to_string(overlay).unwrap(),"mcp:\n  shared: false\n");
