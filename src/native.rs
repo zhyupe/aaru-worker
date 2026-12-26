@@ -1,3 +1,4 @@
+mod omp_output;
 pub mod terminal;
 pub mod tool;
 use aaru_worker::duplex::{Duplex, Event, Stream};
@@ -52,9 +53,17 @@ impl Stage {
         })
     }
     pub fn launch(self, args: &[String]) -> io::Result<Running> {
+        self.launch_pipe(args, false)
+    }
+
+    pub(crate) fn launch_pipe(self, args: &[String], omp_rpc: bool) -> io::Result<Running> {
         let mut child = self.launch.launch(args)?;
         let (input, output, err) = child.pipes()?;
-        let channel = Duplex::connect(input, output, err)?;
+        let channel = if omp_rpc {
+            Duplex::connect(input, omp_output::compact(output), err)?
+        } else {
+            Duplex::connect(input, output, err)?
+        };
         Ok(Running {
             child,
             channel,

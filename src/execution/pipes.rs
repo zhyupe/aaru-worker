@@ -670,7 +670,7 @@ fn execute(
                     req["turn"]["rows"].as_u64().unwrap() as u16,
                 )?
             } else {
-                stage.launch(&args)?
+                stage.launch_pipe(&args, req["turn"]["adapterKind"] == "omp")?
             };
             let result = pump(
                 cfg,
