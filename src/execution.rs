@@ -206,6 +206,8 @@ pub struct Executor {
     pub tools: Option<aaru_worker::bindings::Bindings>,
     #[cfg(any(windows, target_os = "linux"))]
     pipes: HashMap<String, pipes::Route>,
+    #[cfg(any(windows, target_os = "linux"))]
+    recovery: Option<pipes::RecoveryQueue>,
     pending_check: Option<JoinHandle<HashMap<String, RunnerProof>>>,
     pub managed: bool,
     pub config: Option<Arc<Config>>,
@@ -243,6 +245,8 @@ impl Executor {
             tools: None,
             #[cfg(any(windows, target_os = "linux"))]
             pipes: HashMap::new(),
+            #[cfg(any(windows, target_os = "linux"))]
+            recovery: None,
             pending_check: None,
             jobs: HashMap::new(),
             tx,
@@ -526,6 +530,11 @@ impl Drop for Executor {
         }
         if let Some(check) = self.pending_check.take() {
             let _ = check.join();
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some((sender, worker)) = self.recovery.take() {
+            drop(sender);
+            let _ = worker.join();
         }
         for (_, job) in self.jobs.drain() {
             let _ = job.thread.join();

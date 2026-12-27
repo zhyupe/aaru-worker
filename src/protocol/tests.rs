@@ -54,6 +54,48 @@ fn task_error(input: &Value, status: u16) {
 
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
+fn recovery_never_holds_the_control_thread_behind_a_busy_ledger() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let state = dir.path().join("state");
+    let cfg = crate::identity::execution_in(None, Some(&work), "stdio", &state).unwrap();
+    let lookup = json!({"turnId":ID,"sessionId":SESSION,"after":0});
+    let query = to_vec(&json!({"type":"turn.recover","id":ID,"lookup":lookup})).unwrap();
+    let initial = serde_json::from_value(lookup).unwrap();
+    cfg.coordinator()
+        .unwrap()
+        .recover(&cfg.records, &cfg.node_id, &initial)
+        .unwrap();
+    let path = std::fs::read_dir(state.join("workers/ledger"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let db = rusqlite::Connection::open(path.join("turns.sqlite")).unwrap();
+    let mut s = Session::new();
+    s.executor.config = Some(std::sync::Arc::new(cfg));
+    s.executor.execution_v2 = true;
+    s.executor.turn_recovery = true;
+    db.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    assert!(s.receive(&query).unwrap().is_none());
+    let ping = s.receive(br#"{"type":"ping"}"#).unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&ping).unwrap(),
+        json!({"type":"pong"})
+    );
+    db.execute_batch("ROLLBACK").unwrap();
+    let result = s.executor.rx.blocking_recv().unwrap();
+    let reply: Value = serde_json::from_slice(&s.executor.output(result)).unwrap();
+    assert_eq!(
+        reply,
+        json!({"type":"turn.recovered","id":ID,"turnId":ID,"sessionId":SESSION,"status":null})
+    );
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
 fn scoped_runner_probe_preserves_existing_tool_bindings() {
     let dir = tempfile::tempdir().unwrap();
     let work = dir.path().join("work");

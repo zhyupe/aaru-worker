@@ -26,7 +26,60 @@ impl Drop for Link {
     }
 }
 
+// The first lookup opens and checks the on-disk ledger. Keep that work off
+// the socket thread. A single reader preserves query/ack order on this peer.
+pub(super) type RecoveryQueue = (SyncSender<(Value, identity::Recovery)>, JoinHandle<()>);
+
 impl Executor {
+    pub(crate) fn request_recovery(
+        &mut self,
+        reply: Value,
+        lookup: identity::Recovery,
+    ) -> Result<(), Value> {
+        let sender = match &self.recovery {
+            Some((sender, _)) => sender,
+            None => {
+                let Some(cfg) = self.config.clone() else {
+                    return Err(reply);
+                };
+                let tx = self.tx.clone();
+                let (sender, requests) =
+                    sync_channel::<(Value, identity::Recovery)>(2 * MAX_JOBS_PER_POOL);
+                let worker = thread::Builder::new().spawn(move || {
+                    for (mut response, lookup) in requests {
+                        if tx.is_closed() {
+                            break;
+                        }
+                        if cfg.current()
+                            && let Ok(Some(status)) = cfg
+                                .coordinator()
+                                .and_then(|c| c.recover(&cfg.records, &cfg.node_id, &lookup))
+                            && cfg.current()
+                        {
+                            response["status"] = status;
+                        }
+                        let mut data = response.to_string().into_bytes();
+                        if data.len() > crate::protocol::MAX_CONTROL {
+                            response["status"] = Value::Null;
+                            data = response.to_string().into_bytes();
+                        }
+                        if tx.blocking_send(Event(data, None)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                let Ok(worker) = worker else {
+                    return Err(reply);
+                };
+                &self.recovery.insert((sender, worker)).0
+            }
+        };
+        use std::sync::mpsc::TrySendError::{Disconnected, Full};
+        sender.try_send((reply, lookup)).map_err(|err| match err {
+            Full((reply, _)) | Disconnected((reply, _)) => reply,
+        })
+    }
+
     pub(crate) fn withdraw_tools(&mut self) {
         if let Some(bindings) = &mut self.tools {
             bindings.withdraw();

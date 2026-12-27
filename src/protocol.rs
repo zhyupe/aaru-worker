@@ -400,17 +400,13 @@ pub fn respond(
         {
             return Err(INVALID_MESSAGE);
         }
-        let cfg = config.ok_or(INVALID_MESSAGE)?;
-        let status = cfg
-            .coordinator()
-            .and_then(|c| c.recover(&cfg.records, &cfg.node_id, lookup));
-        let payload = match status {
-            Ok(Some(status)) if cfg.current() => status,
-            _ => serde_json::Value::Null,
+        config.ok_or(INVALID_MESSAGE)?;
+        let reply = serde_json::json!({"type":"turn.recovered","id":id,"turnId":lookup.turn_id,"sessionId":lookup.session_id,"status":null});
+        return match executor.request_recovery(reply, q.lookup) {
+            Ok(()) => Ok(None),
+            // No evidence is available if the bounded reader cannot accept this lookup.
+            Err(empty) => encode(empty),
         };
-        return encode(
-            serde_json::json!({"type":"turn.recovered","id":id,"turnId":lookup.turn_id,"sessionId":lookup.session_id,"status":payload}),
-        );
     }
     #[cfg(any(windows, target_os = "linux"))]
     if (executor.execution_v2 || executor.has_pipe(id))
