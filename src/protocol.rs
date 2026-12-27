@@ -338,6 +338,7 @@ pub fn respond(
                         probe["nativeHistoryVersions"] == serde_json::json!([1]),
                         probe["modelProbeVersions"] == serde_json::json!([1]),
                         probe["runnerProbeVersions"] == serde_json::json!([1]),
+                        probe["historyResetVersions"] == serde_json::json!([1]),
                     ),
                     probe["toolAdapterVersions"] == serde_json::json!([1]),
                     local,
@@ -529,6 +530,9 @@ pub fn respond(
                 if executor.read_pipes
                     && (request.get("history").is_none()
                         || (executor.native_history
+                            && (request["history"].get("previous").is_none()
+                                || request["history"].get("vendor").is_some()
+                                || executor.history_reset)
                             && request["mode"] == "pipe"
                             && (request["plan"]["kind"] != "triage"
                                 || request["turn"]["writeMode"] == "readonly")))

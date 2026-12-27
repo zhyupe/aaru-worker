@@ -326,7 +326,7 @@ pub(super) fn exec_start(v: &Json) -> bool {
         && uuid_field(id)
         && history.is_none_or(|h|matches!(strict(h,["profile","previous","vendor"]),Some([Some(profile),prior,vendor])
              if text(profile).is_some_and(|p|p.len()==64&&p.bytes().all(|c|c.is_ascii_hexdigit()))
-             && prior.is_some()==vendor.is_some() && prior.is_none_or(uuid_field) && vendor.is_none_or(|id|text(id).is_some_and(|v| !v.is_empty() && v.len()<=512 && !v.starts_with('-') && !v.chars().any(char::is_control)))))
+             && (vendor.is_none() || prior.is_some()) && prior.is_none_or(uuid_field) && vendor.is_none_or(|id|text(id).is_some_and(|v| !v.is_empty() && v.len()<=512 && !v.starts_with('-') && !v.chars().any(char::is_control)))))
         && bindings.is_none_or(|items| array(items,1,16,|v| matches!(strict(v,["namespace","binding"]),Some([Some(ns),Some(handle)]) if text(ns).is_some() && uuid_field(handle))))
         && edit.is_none_or(|edit| {
             let valid=|e:&Json|strict(e,["repoSlug","path"]).is_some_and(|pair|matches!(pair,[Some(slug),Some(path)] if repository::repository_slug(slug)&&repository::resource_path(path)));

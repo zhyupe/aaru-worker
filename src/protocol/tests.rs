@@ -218,6 +218,24 @@ fn control_requests_are_strict_and_cancel_does_not_claim_a_turn() {
 }
 
 #[test]
+fn history_can_keep_a_receipt_without_reusing_the_vendor() {
+    let mut req = json!({
+        "type":"exec.start", "mode":"pipe", "id":ID, "sessionId":SESSION, "plan":plan(),
+        "turnId":SESSION, "turn":{"adapterKind":"claude", "writeMode":"readonly"},
+        "history":{"profile":"a".repeat(64),"previous":ID}
+    });
+    let valid =
+        |v: &Value| super::requests::exec_start(&serde_json::value::to_raw_value(v).unwrap());
+    assert!(valid(&req));
+    req["history"]["vendor"] = json!(SESSION);
+    assert!(valid(&req));
+    req["history"].as_object_mut().unwrap().remove("previous");
+    assert!(!valid(&req));
+    req["history"]["previous"] = json!("invalid");
+    assert!(!valid(&req));
+}
+
+#[test]
 fn a_task_cannot_negotiate_or_bypass_id_validation() {
     let mut task = run();
     for extra in [json!({"phase":"offer"}), Value::Null] {

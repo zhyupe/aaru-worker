@@ -196,6 +196,7 @@ pub struct Executor {
     pub model_probe: bool,
     pub local_pty: bool,
     pub native_history: bool,
+    pub history_reset: bool,
     pub tool_proofs: HashMap<String, RunnerProof>,
     #[cfg(any(windows, target_os = "linux"))]
     pub tools: Option<aaru_worker::bindings::Bindings>,
@@ -232,6 +233,7 @@ impl Executor {
             model_probe: false,
             local_pty: false,
             native_history: false,
+            history_reset: false,
             tool_proofs: HashMap::new(),
             #[cfg(any(windows, target_os = "linux"))]
             tools: None,
@@ -249,7 +251,7 @@ impl Executor {
         &mut self,
         mut response: Value,
         pty: bool,
-        extensions: (bool, bool, bool, bool, bool, bool, bool, bool),
+        extensions: (bool, bool, bool, bool, bool, bool, bool, bool, bool),
         adapters: bool,
         local: Option<Value>,
     ) -> Result<(), u16> {
@@ -257,13 +259,17 @@ impl Executor {
         let config = self.config.clone().ok_or(4008u16)?;
         let tx = self.tx.clone();
         self.pending_check=Some(thread::Builder::new().spawn(move||{
-            let (acp,recovery,qoder,probe,local_pty,history,models,runner_probe)=extensions;
+            let (acp,recovery,qoder,probe,local_pty,history,models,runner_probe,history_reset)=extensions;
 
 let mut proof=json!({"pipe":config.current(),"pty":pty,"processTree":if cfg!(windows){"windows-job"}else{"process-group"},"resourceCoordinator":"none"});
             let mut tools=HashMap::new();
             if proof["pipe"]==true&&let Ok(coordinator)=config.coordinator(){
                 if local_pty && proof["pty"]==true && recovery && config.node_id=="stdio" {proof["localPtyVersion"]=json!(1);}
-                if recovery {proof["turnRecoveryVersion"]=json!(1);if history {proof["nativeHistoryVersion"]=json!(1);}}
+                if recovery {proof["turnRecoveryVersion"]=json!(1);}
+                if recovery && history {
+                    proof["nativeHistoryVersion"]=json!(1);
+                    if history_reset {proof["historyResetVersion"]=json!(1);}
+                }
 
                 if probe && config.node_id=="stdio" {proof["localProbeVersion"]=json!(1);if models {proof["modelProbeVersion"]=json!(1);}}
                 if recovery && qoder && config.node_id=="stdio" {proof["localQoderVersion"]=json!(1);}
@@ -355,6 +361,7 @@ let mut proof=json!({"pipe":config.current(),"pty":pty,"processTree":if cfg!(win
                 let discovery = &result["inventory"]["discovery"]["codex"]["sessionTools"];
                 self.pty = self.read_pipes && proof["pty"] == true;
                 self.native_history = self.turn_recovery && proof["nativeHistoryVersion"] == 1;
+                self.history_reset = self.native_history && proof["historyResetVersion"] == 1;
                 self.model_probe = self.local_probe && proof["modelProbeVersion"] == 1;
                 self.local_pty = self.pty && self.turn_recovery && proof["localPtyVersion"] == 1;
                 self.tool_proofs = tools

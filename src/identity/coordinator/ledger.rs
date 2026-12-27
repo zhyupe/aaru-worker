@@ -456,8 +456,16 @@ impl Coordinator {
                 .optional()?;
             if current.is_none() {
                 if let Some(history)=req.get("history"){
-                    let last:Option<String>=tx.query_row("SELECT turn FROM native_history WHERE owner=? AND session=?",params![owner,session],|r|r.get(0)).optional()?;
-                    if last.as_deref()!=history["previous"].as_str(){return Ok(Err(io::ErrorKind::InvalidInput));}
+                    // A profile change may replace history, but must still name the
+                    // latest receipt on this task. A missing anchor is not a reset.
+                    let last:Option<(String,String)>=tx.query_row(
+                        "SELECT turn,task FROM native_history WHERE owner=? AND session=?",
+                        params![owner,session],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+                    let matches=match last {
+                        None=>history.get("previous").is_none(),
+                        Some((turn,task))=>history["previous"]==turn && req["plan"]["scope"]["taskId"]==task,
+                    };
+                    if !matches {return Ok(Err(io::ErrorKind::InvalidInput));}
                 }
                 let busy:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE owner=? AND session=? AND result_digest IS NULL)",params![owner,session],|r|r.get(0))?;
                 if busy{return Ok(Err(io::ErrorKind::WouldBlock));}
@@ -598,6 +606,45 @@ mod tests {
         let req = json!({"id":Uuid::new_v4().to_string(),"turnId":Uuid::new_v4().to_string(),"sessionId":Uuid::new_v4().to_string(),"turn":{"command":"private-command-marker"}});
         (base, coord, records, req)
     }
+    #[test]
+    fn fresh_history_requires_the_latest_turn_on_the_same_task() {
+        let (_tmp, root, records, mut req) = fixture();
+        let owner = Coordinator::open(root).unwrap();
+        let task = "task-1";
+        let previous = req["turnId"].clone();
+        req["plan"] = json!({"scope":{"taskId":task}});
+        req["history"] = json!({"profile":"a".repeat(64)});
+        let done = json!({"type":"exec.done","result":{"exitCode":0,"signal":null}});
+        let finish = |req: &Value| {
+            owner
+                .begin_turn(&records, "node", req)
+                .unwrap()
+                .finish_native(&done, false, Some(("test-scope", task, b"native-v1")))
+                .unwrap();
+        };
+        let rejected = |req: &Value| {
+            assert_eq!(
+                owner
+                    .begin_turn(&records, "node", req)
+                    .err()
+                    .unwrap()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        };
+        finish(&req);
+        req["turnId"] = json!(Uuid::new_v4().to_string());
+        req["history"] = json!({"profile":"b".repeat(64)});
+        rejected(&req);
+        req["history"]["previous"] = previous;
+        req["plan"]["scope"]["taskId"] = json!("task-2");
+        rejected(&req);
+        req["plan"]["scope"]["taskId"] = json!(task);
+        finish(&req);
+        req["turnId"] = json!(Uuid::new_v4().to_string());
+        rejected(&req);
+    }
+
     #[test]
     fn restart_rejects_new_wire_id_and_changed_request() {
         let (_tmp, root, records, mut req) = fixture();
