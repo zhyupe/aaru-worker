@@ -144,7 +144,10 @@ pub fn run() -> Result<(), &'static str> {
         }
         let mut deadline = session.negotiation.limit(next_tick);
         if session.executor.config.is_some() {
-            if let Ok(event) = session.executor.rx.try_recv() {
+            if let Some(update) = session.executor.capacity_update() {
+                send(update, session.negotiation.limit(now + IO_LIMIT))?;
+                deadline = now;
+            } else if let Ok(event) = session.executor.rx.try_recv() {
                 send(
                     session.executor.output(event),
                     session.negotiation.limit(now + IO_LIMIT),

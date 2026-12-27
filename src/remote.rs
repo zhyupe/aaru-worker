@@ -191,7 +191,9 @@ async fn online(
             next_tick += TICK;
         }
         let deadline = session.negotiation.limit(next_tick);
-        let result = if let Some(report) = session.executor.reports.pop() {
+        let result = if let Some(update) = session.executor.capacity_update() {
+            Ok(Some(update))
+        } else if let Some(report) = session.executor.reports.pop() {
             Ok(Some(report))
         } else {
             tokio::select! {

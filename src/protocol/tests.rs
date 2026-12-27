@@ -96,6 +96,54 @@ fn recovery_never_holds_the_control_thread_behind_a_busy_ledger() {
 
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
+fn reservations_are_bound_single_use_and_released_on_disconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let cfg = std::sync::Arc::new(
+        crate::identity::execution_in(None, Some(&work), "stdio", &dir.path().join("state"))
+            .unwrap(),
+    );
+    let connect = || {
+        let mut s = Session::new();
+        s.executor.config = Some(cfg.clone());
+        let probe = json!({"type":"probe","executionVersions":[2],"turnRecoveryVersions":[1],"pipeCapacityVersions":[1]});
+        s.receive(&to_vec(&probe).unwrap()).unwrap();
+        let event = s.executor.rx.blocking_recv().unwrap();
+        let result: Value = serde_json::from_slice(&s.executor.output(event)).unwrap();
+        assert_eq!(result["executionCapabilities"]["pipeCapacity"]["used"], 0);
+        s
+    };
+    let mut s = connect();
+    let query = |s: &mut Session, kind: &str| -> Value {
+        let frame = json!({"type":kind,"id":ID,"sessionId":SESSION,"turnId":ID});
+        serde_json::from_slice(&s.receive(&to_vec(&frame).unwrap()).unwrap().unwrap()).unwrap()
+    };
+    let grant = query(&mut s, "pipe.reserve");
+    assert_eq!(grant["capacity"]["used"], 1);
+    assert_eq!(query(&mut s, "pipe.inspect"), grant);
+    assert_eq!(query(&mut s, "pipe.reserve"), grant);
+    let mut start = json!({"mode":"pipe","id":ID,"sessionId":ID,"turnId":ID,"reservation":grant["reservation"]});
+    assert_eq!(s.executor.capacity.claim(&mut start).err(), Some(409));
+    start["sessionId"] = json!(SESSION);
+    start["reservation"] = grant["reservation"].clone();
+    let permit = s.executor.capacity.claim(&mut start).unwrap().unwrap();
+    assert!(start.get("reservation").is_none());
+    start["reservation"] = grant["reservation"].clone();
+    assert_eq!(s.executor.capacity.claim(&mut start).err(), Some(409));
+    assert_eq!(query(&mut s, "pipe.release")["capacity"]["used"], 1);
+    drop(permit);
+    let update: Value = serde_json::from_slice(&s.executor.capacity_update().unwrap()).unwrap();
+    assert_eq!(update["capacity"]["used"], 0);
+    assert!(s.executor.capacity_update().is_none());
+    assert_eq!(query(&mut s, "pipe.reserve")["capacity"]["used"], 1);
+    drop(s);
+    let mut next = connect();
+    assert_eq!(query(&mut next, "pipe.inspect")["status"], "absent");
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
 fn scoped_runner_probe_preserves_existing_tool_bindings() {
     let dir = tempfile::tempdir().unwrap();
     let work = dir.path().join("work");

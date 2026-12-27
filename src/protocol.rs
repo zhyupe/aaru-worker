@@ -339,6 +339,7 @@ pub fn respond(
                         probe["modelProbeVersions"] == serde_json::json!([1]),
                         probe["runnerProbeVersions"] == serde_json::json!([1]),
                         probe["historyResetVersions"] == serde_json::json!([1]),
+                        probe["pipeCapacityVersions"] == serde_json::json!([1]),
                     ),
                     probe["toolAdapterVersions"] == serde_json::json!([1]),
                     local,
@@ -378,6 +379,15 @@ pub fn respond(
         .filter(|s| requests::uuid(s))
         .ok_or(INVALID_MESSAGE)?;
     let id = id.as_ref();
+    if matches!(
+        kind.as_ref(),
+        "pipe.reserve" | "pipe.inspect" | "pipe.release"
+    ) {
+        if raw.len() > 1024 || request(value, ["sessionId", "turnId"]).is_none() {
+            return Err(INVALID_MESSAGE);
+        }
+        return encode(executor.reservation(&parse()?).ok_or(INVALID_MESSAGE)?);
+    }
     #[cfg(any(windows, target_os = "linux"))]
     if kind == "turn.recover" {
         #[derive(serde::Deserialize)]
@@ -456,6 +466,8 @@ pub fn respond(
                 .as_str()
                 .filter(|x| requests::uuid(x))
                 .ok_or(INVALID_MESSAGE)?;
+            #[cfg(any(windows, target_os = "linux"))]
+            let grant = executor.capacity.claim(&mut request);
             #[cfg(any(windows, target_os = "linux"))]
             let edit_tools = (if request.get("edit").is_some() {
                 negotiation.edit_tools()
@@ -585,12 +597,17 @@ pub fn respond(
                             serde_json::json!({"type":"exec.error","id":id,"sessionId":session,"turnId":turn,"status":403,"code":"WORKER_SCOPE_FORBIDDEN","message":"Session tools unavailable"}),
                         );
                     };
-                    let result = executor.open_pipe(request.clone(), tool);
+                    let result = grant.and_then(|permit| executor.open_pipe(request, tool, permit));
                     if result.is_ok() {
                         return Ok(None);
                     }
+                    let (status, code) = match result {
+                        Err(429) => (429, "WORKER_BUSY"),
+                        Err(403) => (403, "WORKER_SCOPE_FORBIDDEN"),
+                        _ => (409, "WORKER_CAPABILITY_UNAVAILABLE"),
+                    };
                     return encode(
-                        serde_json::json!({"type":"exec.error","id":id,"sessionId":session,"turnId":turn,"status":429,"code":"WORKER_BUSY","message":"Worker busy"}),
+                        serde_json::json!({"type":"exec.error","id":id,"sessionId":session,"turnId":turn,"status":status,"code":code,"message":"Pipe unavailable"}),
                     );
                 }
                 (409, "WORKER_CAPABILITY_UNAVAILABLE")

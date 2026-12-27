@@ -224,6 +224,34 @@ impl Ledger {
 }
 
 impl Coordinator {
+    // Read the journal on the background negotiation thread, not on the socket.
+    pub(crate) fn pipe_slots(
+        &self,
+        records: &Path,
+        node: &str,
+        limit: usize,
+    ) -> io::Result<&Slots> {
+        if let Some(slots) = self.slots.get() {
+            return Ok(slots);
+        }
+        let ledger = self.store_for(records, node)?;
+        let prior = ledger.transaction(|tx| {
+            let mut stmt = tx.prepare_cached(
+                "SELECT turn,session,generation FROM turns WHERE owner=? AND result_digest IS NULL",
+            )?;
+            stmt.query_map([&ledger.owner], |r| {
+                let id = |i: usize| {
+                    Uuid::try_parse(&r.get::<_, String>(i)?)
+                        .map_err(|_| rusqlite::Error::InvalidQuery)
+                };
+                Ok((id(0)?, id(1)?, r.get(2)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        Ok(self
+            .slots
+            .get_or_init(|| std::sync::Arc::new(Slots::new(self.generation, limit, prior))))
+    }
     fn store_for(&self, records: &Path, node: &str) -> io::Result<&Ledger> {
         let origin = records
             .file_name()
@@ -606,6 +634,24 @@ mod tests {
         let req = json!({"id":Uuid::new_v4().to_string(),"turnId":Uuid::new_v4().to_string(),"sessionId":Uuid::new_v4().to_string(),"turn":{"command":"private-command-marker"}});
         (base, coord, records, req)
     }
+    #[test]
+    fn restart_does_not_release_an_unverified_turn() {
+        let (_tmp, root, records, req) = fixture();
+        {
+            let owner = Coordinator::open(root.clone()).unwrap();
+            owner.begin_turn(&records, "node", &req).unwrap();
+        }
+        let owner = Coordinator::open(root).unwrap();
+        let snapshot = owner
+            .pipe_slots(&records, "node", 8)
+            .unwrap()
+            .snapshot(None)
+            .unwrap();
+        assert_eq!(snapshot["used"], 1);
+        assert_eq!(snapshot["uncertain"], 1);
+        assert_eq!(snapshot["generation"], 2);
+    }
+
     #[test]
     fn fresh_history_requires_the_latest_turn_on_the_same_task() {
         let (_tmp, root, records, mut req) = fixture();

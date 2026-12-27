@@ -302,6 +302,7 @@ pub(super) fn exec_start(v: &Json) -> bool {
             edit,
             bindings,
             history,
+            reservation,
         ],
     ) = request(
         v,
@@ -316,6 +317,7 @@ pub(super) fn exec_start(v: &Json) -> bool {
             "edit",
             "toolBindings",
             "history",
+            "reservation",
         ],
     )
     else {
@@ -324,6 +326,7 @@ pub(super) fn exec_start(v: &Json) -> bool {
     plan(workspace)
         && uuid_field(session)
         && uuid_field(id)
+        && reservation.is_none_or(uuid_field)
         && history.is_none_or(|h|matches!(strict(h,["profile","previous","vendor"]),Some([Some(profile),prior,vendor])
              if text(profile).is_some_and(|p|p.len()==64&&p.bytes().all(|c|c.is_ascii_hexdigit()))
              && (vendor.is_none() || prior.is_some()) && prior.is_none_or(uuid_field) && vendor.is_none_or(|id|text(id).is_some_and(|v| !v.is_empty() && v.len()<=512 && !v.starts_with('-') && !v.chars().any(char::is_control)))))

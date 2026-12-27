@@ -2,7 +2,9 @@
 //! Only pending operations block paths after restart. Never repeat an uncertain write.
 use super::*;
 mod ledger;
+mod slots;
 pub(crate) use ledger::{Recovery, Turn};
+pub(crate) use slots::{Permit, Slots};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{
@@ -50,6 +52,7 @@ struct State {
 pub(crate) struct Coordinator {
     _owner: File,
     ledger: std::sync::OnceLock<io::Result<ledger::Ledger>>,
+    pub(crate) slots: std::sync::OnceLock<std::sync::Arc<Slots>>,
     domain: String,
     root: PathBuf,
     generation: u64,
@@ -231,6 +234,7 @@ impl Coordinator {
         Ok(Self {
             _owner: owner,
             ledger: Default::default(),
+            slots: Default::default(),
             domain,
             root,
             generation,

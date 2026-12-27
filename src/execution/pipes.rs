@@ -56,6 +56,16 @@ impl Executor {
                                 .and_then(|c| c.recover(&cfg.records, &cfg.node_id, &lookup))
                             && cfg.current()
                         {
+                            if let Some(slots) = cfg.coordinator().ok().and_then(|c| c.slots.get())
+                                && status["reaped"].is_string()
+                                && let Some(generation) = status["generation"].as_u64()
+                                && let (Ok(session), Ok(turn)) = (
+                                    Uuid::try_parse(&lookup.session_id),
+                                    Uuid::try_parse(&lookup.turn_id),
+                                )
+                            {
+                                slots.reconcile(session, turn, generation);
+                            }
                             response["status"] = status;
                         }
                         let mut data = response.to_string().into_bytes();
@@ -229,6 +239,7 @@ impl Executor {
 }
 
 pub(super) struct Route {
+    _permit: Option<identity::Permit>,
     pty: bool,
     links: Vec<Link>,
     session: String,
@@ -317,7 +328,12 @@ impl Executor {
         }
         None
     }
-    pub(crate) fn open_pipe(&mut self, req: Value, endpoint: Option<Endpoints>) -> Result<(), u16> {
+    pub(crate) fn open_pipe(
+        &mut self,
+        req: Value,
+        endpoint: Option<Endpoints>,
+        permit: Option<identity::Permit>,
+    ) -> Result<(), u16> {
         if self.pipes.len() >= MAX_JOBS_PER_POOL {
             return Err(429);
         }
@@ -363,6 +379,7 @@ impl Executor {
             None
         };
         let route = Route {
+            _permit: permit,
             pty: req["mode"] == "pty",
             links: bound
                 .iter()
@@ -379,12 +396,18 @@ impl Executor {
             input,
             cancel: cancel.clone(),
         };
+        let launch = Launch {
+            live: route._permit.as_ref().map(|p| p.live.clone()),
+            phases: self.capacity.enabled,
+            received: Instant::now(),
+            bound,
+        };
         let stop = cancel.clone();
         let tx = self.tx.clone();
         let id = key.clone();
         let thread = thread::Builder::new()
             .spawn(move || {
-                let result = execute(&cfg, &req, &stop, &started, &tx, rx, bound);
+                let result = execute(&cfg, &req, &stop, &started, &tx, rx, launch);
                 started.store(false, Ordering::Release);
                 let reply = result
                     .or_else(|e| reject_preflight(&cfg, &req, &stop, e))
@@ -524,6 +547,13 @@ fn preflight_denial_fences_later_launch_and_replays_only_for_same_request() {
     assert!(retry("denied:other").is_err());
 }
 
+struct Launch {
+    live: Option<Arc<AtomicBool>>,
+    phases: bool,
+    received: Instant,
+    bound: Option<Bound>,
+}
+
 fn execute(
     cfg: &Config,
     req: &Value,
@@ -531,8 +561,21 @@ fn execute(
     started: &AtomicBool,
     tx: &Sender<Event>,
     rx: Receiver<Value>,
-    bound: Option<Bound>,
+    launch: Launch,
 ) -> io::Result<Value> {
+    let phase = |step: &str| -> io::Result<()> {
+        if !launch.phases {
+            return Ok(());
+        }
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let event = json!({"type":"pipe.phase","id":req["id"],"sessionId":req["sessionId"],"turnId":req["turnId"],
+            "step":step, "at":at.as_millis() as u64,"elapsedMs":launch.received.elapsed().as_millis() as u64});
+        tx.blocking_send(Event(event.to_string().into_bytes(), None))
+            .map_err(|_| io::ErrorKind::BrokenPipe.into())
+    };
+    phase("received")?;
     let id =
         Uuid::try_parse(req["id"].as_str().unwrap()).map_err(|_| io::ErrorKind::InvalidInput)?;
     let scope = cfg.operation_scope(req)?;
@@ -631,6 +674,7 @@ fn execute(
             Ok(targets)
         },
         pipe_outcome(req, |effects| {
+            phase("preparing")?;
             let mut stage = crate::native::Stage::new(&cfg.records, &binary)?;
             if stop.load(Ordering::Acquire) || !cfg.live(req) {
                 return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
@@ -648,7 +692,7 @@ fn execute(
             stage.launch.cwd = work.clone();
             let mut acp_servers = Vec::new();
             let mut _project = None;
-            let service = if let Some(bound) = bound {
+            let service = if let Some(bound) = launch.bound {
                 if bound.proof.binary != binary
                     || bound.proof.when.elapsed() >= TOOL_PROOF_TTL
                     || stage.runner_digest()? != bound.proof.digest
@@ -724,6 +768,11 @@ fn execute(
                     }
                 }
             }
+            if phase("spawning").is_err() || stop.load(Ordering::Acquire) || !cfg.live(req) {
+                let reply = error(req, 409, "WORKER_TURN_CANCELLED");
+                ledger.finish(&reply, true)?;
+                return Ok(reply);
+            }
             let mut running = if template.is_some() {
                 stage.launch_pty(
                     &args,
@@ -733,6 +782,11 @@ fn execute(
             } else {
                 stage.launch_pipe(&args, req["turn"]["adapterKind"] == "omp")?
             };
+            if let Some(live) = &launch.live {
+                live.store(true, Ordering::Release);
+            }
+            // A closed event channel must not skip process cleanup.
+            let _ = phase("spawned");
             let result = pump(
                 cfg,
                 &mut running,
@@ -751,6 +805,10 @@ fn execute(
             );
             started.store(false, Ordering::Release);
             running.close()?;
+            if let Some(live) = &launch.live {
+                live.store(false, Ordering::Release);
+            }
+            let _ = phase("reaped");
             // Reaping and business outcome are independent facts. A transport
             // or journal I/O error must not imply a retryable startup failure.
             let reply = result.unwrap_or_else(|_| error(req, 409, "WORKER_RESULT_UNKNOWN"));
@@ -1127,10 +1185,10 @@ fn pipe_and_task_capacity_are_independent_and_bounded() {
     let pipe = |id: &str| json!({"id":id, "sessionId":id, "turnId":id});
     for i in 0..8 {
         executor
-            .open_pipe(pipe(&format!("pipe-{i}")), None)
+            .open_pipe(pipe(&format!("pipe-{i}")), None, None)
             .unwrap();
     }
-    assert_eq!(executor.open_pipe(pipe("overflow"), None), Err(429));
+    assert_eq!(executor.open_pipe(pipe("overflow"), None, None), Err(429));
     assert!(!executor.transfer("pipe-0", Value::Null));
     for i in 0..8 {
         assert!(executor.transfer(&format!("read-{i}"), Value::Null));
@@ -1138,7 +1196,7 @@ fn pipe_and_task_capacity_are_independent_and_bounded() {
     assert!(!executor.transfer("overflow", Value::Null));
     executor.output(Event(vec![], Some("pipe-0".into())));
     assert!(!executor.transfer("overflow", Value::Null));
-    executor.open_pipe(pipe("replacement"), None).unwrap();
+    executor.open_pipe(pipe("replacement"), None, None).unwrap();
     executor.output(Event(vec![], Some("read-0".into())));
     assert!(executor.transfer("new-read", Value::Null));
 }

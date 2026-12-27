@@ -1,3 +1,4 @@
+mod capacity;
 mod discovery;
 mod files;
 #[cfg(any(windows, target_os = "linux"))]
@@ -192,6 +193,7 @@ pub struct Executor {
     pub execution_v2: bool,
     pub read_pipes: bool,
     pub runner_probe: bool,
+    pub(crate) capacity: capacity::Capacity,
     pub acp_pipe: bool,
     pub qoder_pipe: bool,
     pub local_probe: bool,
@@ -231,6 +233,7 @@ impl Executor {
             execution_v2: false,
             read_pipes: false,
             runner_probe: false,
+            capacity: Default::default(),
             acp_pipe: false,
             qoder_pipe: false,
             local_probe: false,
@@ -259,7 +262,7 @@ impl Executor {
         &mut self,
         mut response: Value,
         pty: bool,
-        extensions: (bool, bool, bool, bool, bool, bool, bool, bool, bool),
+        extensions: (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool),
         adapters: bool,
         local: Option<Value>,
     ) -> Result<(), u16> {
@@ -267,7 +270,7 @@ impl Executor {
         let config = self.config.clone().ok_or(4008u16)?;
         let tx = self.tx.clone();
         self.pending_check=Some(thread::Builder::new().spawn(move||{
-            let (acp,recovery,qoder,probe,local_pty,history,models,runner_probe,history_reset)=extensions;
+            let (acp,recovery,qoder,probe,local_pty,history,models,runner_probe,history_reset,capacity)=extensions;
 
 let mut proof=json!({"pipe":config.current(),"pty":pty,"processTree":if cfg!(windows){"windows-job"}else{"process-group"},"resourceCoordinator":"none"});
             let mut tools=HashMap::new();
@@ -283,6 +286,13 @@ let mut proof=json!({"pipe":config.current(),"pty":pty,"processTree":if cfg!(win
                 if recovery && qoder && config.node_id=="stdio" {proof["localQoderVersion"]=json!(1);}
                 if acp {proof["acpPipeVersion"]=json!(1);}
                 if runner_probe && adapters {proof["runnerProbeVersion"]=json!(1);}
+                if capacity && recovery {
+                    if let Ok(slots) = coordinator.pipe_slots(&config.records, &config.node_id, MAX_JOBS_PER_POOL) {
+                        proof["pipeCapacity"] = slots.snapshot(None).unwrap();
+                    } else {
+                        proof["pipe"] = json!(false);
+                    }
+                }
 
                 proof["resourceCoordinator"]=json!("node-v1");
                 proof["coordinationDomain"]=json!(coordinator.domain());
@@ -363,6 +373,8 @@ let mut proof=json!({"pipe":config.current(),"pty":pty,"processTree":if cfg!(win
                     && proof["pipe"] == true
                     && proof["resourceCoordinator"] == "node-v1";
                 self.runner_probe = self.read_pipes && proof["runnerProbeVersion"] == 1;
+                self.capacity
+                    .configure(self.config.as_deref(), &proof["pipeCapacity"]);
                 self.turn_recovery = self.read_pipes && proof["turnRecoveryVersion"] == 1;
                 self.local_probe = self.read_pipes && proof["localProbeVersion"] == 1;
                 self.qoder_pipe = self.turn_recovery && proof["localQoderVersion"] == 1;
