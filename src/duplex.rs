@@ -12,7 +12,7 @@ pub const MAX_CHUNK: usize = 64 * 1024;
 const MAX_FRAMES: usize = 16;
 const MAX_BYTES: usize = 256 * 1024;
 const LIMIT: usize = 16 * 1024 * 1024;
-const TIMEOUT: Duration = Duration::from_secs(10);
+const TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub enum Fault {
     Invalid,
@@ -324,7 +324,8 @@ mod tests {
         assert_eq!(window.ack(4, t), Err(Fault::Invalid));
         assert_eq!(window.ack(0, t), Ok(true));
         assert_eq!(window.ack(0, t + Duration::from_secs(9)), Ok(false));
-        assert!(window.overdue(t + TIMEOUT));
+        assert!(!window.overdue(t + Duration::from_secs(29)));
+        assert!(window.overdue(t + Duration::from_secs(30)));
         assert_eq!(window.bytes, 3 * MAX_CHUNK);
         assert_eq!(window.ack(3, t), Ok(true));
         assert!(!window.overdue(t + TIMEOUT));

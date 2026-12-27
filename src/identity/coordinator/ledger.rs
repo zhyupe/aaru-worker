@@ -118,7 +118,9 @@ impl Ledger {
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(db_err)?;
-        db.busy_timeout(Duration::from_secs(2)).map_err(db_err)?;
+        // A short reader can outlast a commit under load. Stay below the
+        // server's 10 s receipt deadline without retrying a recorded frame.
+        db.busy_timeout(Duration::from_secs(8)).map_err(db_err)?;
         db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;").map_err(db_err)?;
         let mode: String = db
             .query_row("PRAGMA journal_mode", [], |r| r.get(0))
@@ -803,6 +805,32 @@ mod tests {
         );
         req["sessionId"] = json!(Uuid::new_v4().to_string());
         assert!(c.begin_turn(&records, "node", &req).is_ok());
+    }
+    #[test]
+    fn transient_reader_does_not_drop_or_duplicate_a_frame() {
+        let (_tmp, root, records, req) = fixture();
+        let c = Coordinator::open(root).unwrap();
+        let turn = c.begin_turn(&records, "node", &req).unwrap();
+        let reader = Connection::open(turn.ledger.dir.join("turns.sqlite")).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT seq FROM turns;")
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2100));
+            reader.execute_batch("ROLLBACK").unwrap();
+            reader
+        });
+        let frame = turn.event(&json!({"type":"exec.output","seq":0}));
+        let db = release.join().unwrap();
+        frame.unwrap();
+        let state: (i64, i64) = db
+            .query_row(
+                "SELECT seq,(SELECT count(*) FROM events) FROM turns",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, (1, 1));
     }
     #[test]
     fn busy_rollback_preserves_exit_journal_and_other_sessions() {
