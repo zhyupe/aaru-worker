@@ -183,6 +183,48 @@ pub(crate) struct RunnerProof {
     digest: [u8; 32],
     when: std::time::Instant,
 }
+
+// Scoped checks coexist with each other. The unqualified adapter keys are
+// reserved for the legacy full catalog, which is replaced as a unit.
+fn runner_key(turn: &Value, exclusions: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let mut roots: Vec<_> = exclusions
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    roots.sort_unstable();
+    roots.dedup();
+    let scope = (&turn["adapterKind"], &turn["command"], roots);
+    format!("{:x}", Sha256::digest(serde_json::to_vec(&scope).unwrap()))
+}
+
+#[test]
+fn concurrent_runner_proofs_are_bound_to_command_and_exclusions() {
+    let mut executor = Executor::new(None);
+    let request = |cmd: &str, roots: &[&str]| {
+        json!({"turn":{"adapterKind":"omp","command":cmd},"runnerExclusions":roots})
+    };
+    for (command, root) in [("/one", "/a"), ("/two", "/b"), ("/one", "/c")] {
+        let req = request(command, &[root, "/common"]);
+        executor.tool_proofs.insert(
+            runner_key(&req["turn"], &req["runnerExclusions"]),
+            RunnerProof {
+                binary: command.into(),
+                digest: [0; 32],
+                when: std::time::Instant::now(),
+                cli: root == "/c",
+            },
+        );
+    }
+    let get = |cmd, root| executor.tool_proof(&request(cmd, &["/common", root]));
+    assert!(!get("/one", "/a").unwrap().cli);
+    assert!(get("/one", "/c").unwrap().cli);
+    assert!(get("/one", "/b").is_none());
+    assert!(get("/two", "/a").is_none());
+}
+
 pub struct Executor {
     pub reports: reports::Reports,
     pub(crate) repositories: workspace::repository::Recovery,
@@ -330,6 +372,15 @@ let mut proof=json!({"pipe":config.current(),"pty":pty,"processTree":if cfg!(win
         Ok(())
     }
 
+    pub(crate) fn tool_proof(&self, req: &Value) -> Option<&RunnerProof> {
+        let turn = &req["turn"];
+        let kind = turn["adapterKind"].as_str()?;
+        self.tool_proofs
+            .get(kind)
+            .or_else(|| self.tool_proofs.get(&runner_key(turn, &req["runnerExclusions"])))
+            .filter(|proof| proof.when.elapsed() < TOOL_PROOF_TTL)
+    }
+
     pub fn tools_current(&self) -> bool {
         self.tool_proofs
             .values()
@@ -363,6 +414,12 @@ let mut proof=json!({"pipe":config.current(),"pty":pty,"processTree":if cfg!(win
                 if let Some(check) = self.pending_check.take()
                     && let Ok(proofs) = check.join()
                 {
+                    self.tool_proofs.retain(|_, p| p.when.elapsed() < TOOL_PROOF_TTL);
+                    if !proofs.is_empty() && self.tool_proofs.len() >= 32 {
+                        let oldest = self.tool_proofs.iter().min_by_key(|(_, p)| p.when).unwrap();
+                        let key = oldest.0.clone();
+                        self.tool_proofs.remove(&key);
+                    }
                     self.tool_proofs.extend(proofs);
                 }
             } else if id == "probe.result" {

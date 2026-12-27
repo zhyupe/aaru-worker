@@ -53,17 +53,37 @@ impl Stage {
         })
     }
     pub fn launch(self, args: &[String]) -> io::Result<Running> {
-        self.launch_pipe(args, false)
+        self.launch_pipe(args, false, &mut false)
     }
 
-    pub(crate) fn launch_pipe(self, args: &[String], omp_rpc: bool) -> io::Result<Running> {
-        let mut child = self.launch.launch(args)?;
-        let (input, output, err) = child.pipes()?;
-        let channel = if omp_rpc {
-            Duplex::connect(input, omp_output::compact(output), err)?
-        } else {
-            Duplex::connect(input, output, err)?
-        };
+    pub(crate) fn launch_pipe(
+        self,
+        args: &[String],
+        omp_rpc: bool,
+        live: &mut bool,
+    ) -> io::Result<Running> {
+        let child = self.launch.launch(args);
+        self.attach(child, live, |child| {
+            let (input, output, err) = child.pipes()?;
+            if omp_rpc {
+                Duplex::connect(input, omp_output::compact(output), err)
+            } else {
+                Duplex::connect(input, output, err)
+            }
+        })
+    }
+
+    fn attach(
+        self,
+        child: io::Result<Process>,
+        live: &mut bool,
+        connect: impl FnOnce(&mut Process) -> io::Result<Duplex>,
+    ) -> io::Result<Running> {
+        let mut child = child.inspect_err(|_| *live = false)?;
+        // Pipe extraction and relay setup can fail *after* spawn.
+        let channel = connect(&mut child).inspect_err(|_| {
+            *live = child.terminate().is_err();
+        })?;
         Ok(Running {
             child,
             channel,

@@ -469,15 +469,15 @@ pub fn respond(
             #[cfg(any(windows, target_os = "linux"))]
             let grant = executor.capacity.claim(&mut request);
             #[cfg(any(windows, target_os = "linux"))]
+            let has_proof = request["mode"] == "pipe" && executor.tool_proof(&request).is_some();
+            #[cfg(any(windows, target_os = "linux"))]
             let edit_tools = (if request.get("edit").is_some() {
                 negotiation.edit_tools()
             } else {
                 negotiation.business()
             }) && request["mode"] == "pipe"
                 && request["turn"]["writeMode"] == "write"
-                && executor
-                    .tool_proofs
-                    .contains_key(request["turn"]["adapterKind"].as_str().unwrap_or(""));
+                && has_proof;
             #[cfg(any(windows, target_os = "linux"))]
             let tool = {
                 // Read-only workspaces may emit bounded coordination intents.
@@ -582,11 +582,8 @@ pub fn respond(
                             || (t
                                 .as_ref()
                                 .is_some_and(|bindings| bindings.contains_key("aaru"))
-                                && executor.tools_current()
-                                && negotiation.tool_limit().is_some()
-                                && executor.tool_proofs.contains_key(
-                                    request["turn"]["adapterKind"].as_str().unwrap_or(""),
-                                ))
+                                && has_proof
+                                && negotiation.tool_limit().is_some())
                         {
                             Ok(t)
                         } else {

@@ -20,12 +20,12 @@ pub(crate) struct Slots {
 pub(crate) struct Permit {
     slots: Arc<Slots>,
     turn: Uuid,
-    pub(crate) live: Arc<AtomicBool>,
+    pub(crate) live: bool,
 }
 impl Drop for Permit {
     fn drop(&mut self) {
         let mut state = self.slots.state.lock().unwrap();
-        if self.live.load(Ordering::Acquire) {
+        if self.live {
             state.turns.get_mut(&self.turn).unwrap().uncertain = true;
         } else {
             state.turns.remove(&self.turn);
@@ -72,7 +72,7 @@ impl Slots {
         Ok(Permit {
             slots: self.clone(),
             turn,
-            live: Arc::new(AtomicBool::new(false)),
+            live: false,
         })
     }
     pub(crate) fn reconcile(&self, session: Uuid, turn: Uuid, generation: u64) {
@@ -105,10 +105,10 @@ fn last_slot_requires_exact_exit_evidence() {
     slots.reconcile(Uuid::new_v4(), turn, 4);
     assert_eq!(slots.reserve(session, Uuid::new_v4()).err(), Some(429));
     slots.reconcile(session, turn, 4);
-    let permit = slots.reserve(session, turn).unwrap();
+    let mut permit = slots.reserve(session, turn).unwrap();
     assert_eq!(slots.reserve(session, turn).err(), Some(409));
     assert_eq!(slots.reserve(session, Uuid::new_v4()).err(), Some(429));
-    permit.live.store(true, Ordering::Release);
+    permit.live = true;
     drop(permit);
     slots.reconcile(session, turn, 4);
     assert_eq!(slots.snapshot(None).unwrap()["uncertain"], 1);

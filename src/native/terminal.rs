@@ -2,19 +2,20 @@ use super::*;
 use std::io::IsTerminal;
 
 impl Stage {
-    pub fn launch_pty(self, args: &[String], cols: u16, rows: u16) -> io::Result<Running> {
-        let child = self.launch.launch_pty(args, cols, rows)?;
-        #[cfg(windows)]
-        let mut child = child;
-        #[cfg(windows)]
-        let (input, output, err) = child.pipes()?;
-        #[cfg(target_os = "linux")]
-        let (input, output, err) = child.terminal()?;
-        let channel = Duplex::connect(input, output, err)?;
-        Ok(Running {
-            child,
-            channel,
-            private: self.private,
+    pub fn launch_pty(
+        self,
+        args: &[String],
+        cols: u16,
+        rows: u16,
+        live: &mut bool,
+    ) -> io::Result<Running> {
+        let child = self.launch.launch_pty(args, cols, rows);
+        self.attach(child, live, |child| {
+            #[cfg(windows)]
+            let (input, output, err) = child.pipes()?;
+            #[cfg(target_os = "linux")]
+            let (input, output, err) = child.terminal()?;
+            Duplex::connect(input, output, err)
         })
     }
 }
@@ -56,7 +57,7 @@ pub fn child() -> io::Result<()> {
 
 pub fn probe(parent: &Path) -> io::Result<()> {
     let stage = Stage::new(parent, &std::env::current_exe()?)?;
-    let mut run = stage.launch_pty(&["--internal-pty-check".into()], 81, 24)?;
+    let mut run = stage.launch_pty(&["--internal-pty-check".into()], 81, 24, &mut false)?;
     require(run.child.resize(0, 1).is_err() && run.child.resize(1, 501).is_err())?;
     let mut output = Vec::new();
     let mut step = 0;

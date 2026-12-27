@@ -140,6 +140,21 @@ fn reservations_are_bound_single_use_and_released_on_disconnect() {
     drop(s);
     let mut next = connect();
     assert_eq!(query(&mut next, "pipe.inspect")["status"], "absent");
+    let grant = query(&mut next, "pipe.reserve");
+    start["reservation"] = grant["reservation"].clone();
+    let permit = next.executor.capacity.claim(&mut start).unwrap();
+    // No workspace plan: preparation fails before any process is created.
+    // Keep the route around without consuming the terminal event.
+    next.executor.open_pipe(start, None, permit).unwrap();
+    let phase = next.executor.rx.blocking_recv().unwrap();
+    let phase: Value = serde_json::from_slice(&next.executor.output(phase)).unwrap();
+    assert_eq!(phase["step"], "received");
+    let terminal = next.executor.rx.blocking_recv().unwrap();
+    assert_eq!(query(&mut next, "pipe.inspect")["capacity"]["used"], 0);
+    let other = json!({"type":"pipe.reserve","id":ID,"sessionId":SESSION,"turnId":SESSION});
+    assert_eq!(next.executor.reservation(&other).unwrap()["status"], "conflict");
+    let result: Value = serde_json::from_slice(&next.executor.output(terminal)).unwrap();
+    assert_eq!(result["type"], "exec.error");
 }
 
 #[cfg(any(windows, target_os = "linux"))]

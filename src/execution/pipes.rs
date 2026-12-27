@@ -239,7 +239,6 @@ impl Executor {
 }
 
 pub(super) struct Route {
-    _permit: Option<identity::Permit>,
     pty: bool,
     links: Vec<Link>,
     session: String,
@@ -357,11 +356,7 @@ impl Executor {
                     }
                 })
                 .collect();
-            let proof = self
-                .tool_proofs
-                .get(req["turn"]["adapterKind"].as_str().ok_or(403u16)?)
-                .cloned()
-                .ok_or(403u16)?;
+            let proof = self.tool_proof(&req).cloned().ok_or(403u16)?;
             if (proof.cli && req["turn"]["writeMode"] != "write")
                 || endpoints
                     .values()
@@ -379,7 +374,6 @@ impl Executor {
             None
         };
         let route = Route {
-            _permit: permit,
             pty: req["mode"] == "pty",
             links: bound
                 .iter()
@@ -397,7 +391,7 @@ impl Executor {
             cancel: cancel.clone(),
         };
         let launch = Launch {
-            live: route._permit.as_ref().map(|p| p.live.clone()),
+            permit,
             phases: self.capacity.enabled,
             received: Instant::now(),
             bound,
@@ -548,7 +542,7 @@ fn preflight_denial_fences_later_launch_and_replays_only_for_same_request() {
 }
 
 struct Launch {
-    live: Option<Arc<AtomicBool>>,
+    permit: Option<identity::Permit>,
     phases: bool,
     received: Instant,
     bound: Option<Bound>,
@@ -561,7 +555,7 @@ fn execute(
     started: &AtomicBool,
     tx: &Sender<Event>,
     rx: Receiver<Value>,
-    launch: Launch,
+    mut launch: Launch,
 ) -> io::Result<Value> {
     let phase = |step: &str| -> io::Result<()> {
         if !launch.phases {
@@ -773,18 +767,24 @@ fn execute(
                 ledger.finish(&reply, true)?;
                 return Ok(reply);
             }
+            // The execution thread owns the slot even if the route disappears.
+            // Quarantine on unwind or unverified termination, never on socket loss alone.
+            let mut untracked = false;
+            let live = launch
+                .permit
+                .as_mut()
+                .map_or(&mut untracked, |permit| &mut permit.live);
+            *live = true;
             let mut running = if template.is_some() {
                 stage.launch_pty(
                     &args,
                     req["turn"]["cols"].as_u64().unwrap() as u16,
                     req["turn"]["rows"].as_u64().unwrap() as u16,
+                    live,
                 )?
             } else {
-                stage.launch_pipe(&args, req["turn"]["adapterKind"] == "omp")?
+                stage.launch_pipe(&args, req["turn"]["adapterKind"] == "omp", live)?
             };
-            if let Some(live) = &launch.live {
-                live.store(true, Ordering::Release);
-            }
             // A closed event channel must not skip process cleanup.
             let _ = phase("spawned");
             let result = pump(
@@ -805,9 +805,7 @@ fn execute(
             );
             started.store(false, Ordering::Release);
             running.close()?;
-            if let Some(live) = &launch.live {
-                live.store(false, Ordering::Release);
-            }
+            *live = false;
             let _ = phase("reaped");
             // Reaping and business outcome are independent facts. A transport
             // or journal I/O error must not imply a retryable startup failure.

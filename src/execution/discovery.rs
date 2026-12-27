@@ -9,6 +9,9 @@ impl Executor {
     pub(crate) fn probe_runner(&mut self, id: &str, context: Value) -> Result<(), u16> {
         let config = self.config.clone().ok_or(4008u16)?;
         let kind = context["adapterKind"].as_str().ok_or(4008u16)?.to_owned();
+        let key = runner_key(&context, &context["runnerExclusions"]);
+        self.tool_proofs.remove(&kind);
+        self.tool_proofs.remove(&key);
         let tx = self.tx.clone();
         let mut reply = json!({"type":"probe.runner.result","id":id,"mode":null});
         self.pending_check = Some(
@@ -26,7 +29,7 @@ impl Executor {
                     let mut verified = HashMap::new();
                     if let Some(p) = proof {
                         reply["mode"] = json!(if p.cli { "cli" } else { "mcp" });
-                        verified.insert(kind, p);
+                        verified.insert(key, p);
                     }
                     let _ = tx.blocking_send(Event(
                         reply.to_string().into_bytes(),

@@ -80,6 +80,10 @@ impl Executor {
     }
     pub(crate) fn reservation(&mut self, frame: &Value) -> Option<Value> {
         let key = Key::parse(frame)?;
+        let id = frame["id"].as_str()?;
+        let active = self.active(id);
+        #[cfg(any(windows, target_os = "linux"))]
+        let active = active || self.has_pipe(id);
         let c = &mut self.capacity;
         if !self.execution_v2 || !c.enabled {
             return None;
@@ -97,7 +101,7 @@ impl Executor {
                 status = "reserved";
                 token = Some(grant.token.to_string());
             }
-        } else if self.jobs.contains_key(frame["id"].as_str()?) {
+        } else if active {
             status = "conflict";
         } else if kind == "pipe.reserve" {
             match slots.reserve(key.session, key.turn) {
