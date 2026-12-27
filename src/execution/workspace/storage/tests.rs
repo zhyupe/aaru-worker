@@ -341,7 +341,8 @@ fn registered_snapshots_and_additional_clones_must_match_disk() {
     let cfg = f.cfg("node");
     let sha = commit(&source, "HEAD").unwrap();
     snapshot(&f.work, &source, "a", &sha).unwrap();
-    let additional = f.work.join("additional/tools");
+    // Match Checkout::run: the clone identity includes the native admin path.
+    let additional = f.work.join("additional").join("tools");
     git(
         &f.work,
         &[
