@@ -151,6 +151,21 @@ impl Coordinator {
         self.sync_storage()
     }
 
+    // A terminated ref update leaves this task unresolved. Other workspaces
+    // may use the source once the subprocess has exited.
+    pub(crate) fn storage_quarantine(&self, key: &str) -> io::Result<()> {
+        let mut state = self.state.lock().map_err(|_| io::ErrorKind::Other)?;
+        let mut row = state
+            .receipts
+            .get(key)
+            .ok_or(io::ErrorKind::NotFound)?
+            .clone();
+        require(row.phase == Phase::Started && row.intent.digest.starts_with(KIND))?;
+        row.intent.paths.truncate(1);
+        self.persist(&mut state, key, row)?;
+        self.sync_storage()
+    }
+
     pub(crate) fn storage_save(&self, key: &str, result: &Value) -> io::Result<()> {
         let phase = if result["state"] == "unknown" {
             Phase::Started

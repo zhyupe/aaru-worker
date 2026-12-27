@@ -288,6 +288,7 @@ impl<'a> Request<'a> {
         owner.storage_start(&key, scope, &digest, self.paths()?, &receipt)?;
         let save = |value: &Value| owner.storage_save(&key, value).map_err(io::Error::other);
         let mut mutated = false;
+        let mut updating_ref = false;
         let mut index = 0;
         let mut execute = || -> io::Result<()> {
             let cutoff = i128::from(
@@ -310,7 +311,14 @@ impl<'a> Request<'a> {
                 require(checkout::inspect(self, repo, &tree)? == proof && self.scan()? == tree)?;
                 receipt["repos"][index] = json!("unknown");
                 save(&receipt)?;
-                checkout::remove(self, repo, proof, &mut tree, &mut mutated)?;
+                checkout::remove(
+                    self,
+                    repo,
+                    proof,
+                    &mut tree,
+                    &mut mutated,
+                    &mut updating_ref,
+                )?;
                 receipt["repos"][index] = json!("done");
                 index += 1;
                 save(&receipt)?;
@@ -331,6 +339,12 @@ impl<'a> Request<'a> {
             Ok(())
         };
         if execute().is_err() {
+            if updating_ref {
+                // The durable start remains unknown; do not publish a failure
+                // or let a retry run the reference transaction again.
+                owner.storage_quarantine(&key)?;
+                return Ok(receipt);
+            }
             receipt["state"] = json!("failed");
             receipt["reason"] = json!(if mutated {
                 "partial_removal"

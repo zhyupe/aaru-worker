@@ -57,14 +57,18 @@ pub(super) fn remove(_: &Directory, dir: &Path, name: &OsStr, entry: Stamp) -> i
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(dir.join(name))?;
     require(metadata(&file)? == entry)?;
-    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // Ignore the read-only bit on this handle only. Never chmod a path (or
+    // another hard link), and keep the normal sharing and delete checks.
+    let info = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
     // SAFETY: delete only the verified object; conflicting Windows opens fail closed.
     if unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle(),
-            FileDispositionInfo,
+            FileDispositionInfoEx,
             std::ptr::from_ref(&info).cast(),
-            size_of::<FILE_DISPOSITION_INFO>() as u32,
+            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
         )
     } == 0
     {

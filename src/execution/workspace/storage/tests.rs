@@ -266,6 +266,100 @@ fn strict_cutoff_includes_empty_directories_and_exact_nanoseconds() {
 }
 
 #[test]
+fn released_checkout_requires_publication_and_removes_only_the_expected_branch() {
+    let mut f = Fixture::new();
+    let source = f.add("a");
+    let cfg = f.cfg("node");
+    let checkout = f.work.join("repos/a");
+    git(
+        &checkout,
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "delivered",
+        ],
+    )
+    .unwrap();
+    let head = commit(&checkout, "HEAD").unwrap();
+    git(
+        &source,
+        &["worktree", "remove", "--", checkout.to_str().unwrap()],
+    )
+    .unwrap();
+    assert_eq!(
+        call(&cfg, &f.request)["usage"]["reason"],
+        "workspace_unverified"
+    );
+    let remote = "refs/remotes/origin/published";
+    git(&source, &["update-ref", remote, &head]).unwrap();
+    let usage = call(&cfg, &f.request);
+    assert_eq!(usage["usage"]["heads"], json!([head]));
+    git(&source, &["update-ref", "-d", remote]).unwrap();
+    assert_eq!(
+        call(&cfg, &f.cleanup(&usage["usage"]))["receipt"]["state"],
+        "failed"
+    );
+    assert_eq!(commit(&source, "refs/heads/task/t").unwrap(), head);
+    git(&source, &["update-ref", remote, &head]).unwrap();
+    let fresh = call(&cfg, &f.request);
+    let result = call(&cfg, &f.cleanup(&fresh["usage"]));
+    assert_eq!(result["receipt"]["state"], "done", "{result}");
+    assert!(!f.work.exists());
+    assert_eq!(git(&source, &["branch", "--list", "task/t"]).unwrap(), "");
+    assert_eq!(commit(&source, remote).unwrap(), head);
+}
+
+#[test]
+fn interrupted_ref_transaction_remains_unknown_and_never_replays() {
+    let mut f = Fixture::new();
+    let source = f.add("a");
+    let cfg = f.cfg("node");
+    let checkout = f.work.join("repos/a");
+    git(
+        &source,
+        &["worktree", "remove", "--", checkout.to_str().unwrap()],
+    )
+    .unwrap();
+    git(&source, &["pack-refs", "--all"]).unwrap();
+    git(&source, &["config", "core.packedRefsTimeout", "10000"]).unwrap();
+    let usage = call(&cfg, &f.request);
+    let input = f.cleanup(&usage["usage"]);
+    // Hold the second lock so cancellation happens inside update-ref, not
+    // during preflight. The loose ref lock proves Git began the transaction.
+    let packed = source.join(".git/packed-refs.lock");
+    let loose = source.join(".git/refs/heads/task/t.lock");
+    fs::write(&packed, "").unwrap();
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let job = scope.spawn(|| {
+            Request::new(&cfg, &input, &stop)
+                .unwrap()
+                .run(&Mutex::default())
+        });
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !loose.exists() && !job.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        stop.store(true, Ordering::Release);
+        assert!(job.join().unwrap().is_err());
+        assert!(loose.exists());
+    });
+    fs::remove_file(packed).unwrap();
+    fs::remove_file(loose).unwrap();
+    let receipt = call(&cfg, &status(&input))["receipt"].clone();
+    assert_eq!(receipt["state"], "unknown");
+    assert_eq!(receipt["repos"], json!(["unknown"]));
+    assert_eq!(call(&cfg, &input)["receipt"], receipt);
+    assert!(commit(&source, "refs/heads/task/t").is_ok());
+    assert!(f.work.exists());
+}
+
+#[test]
 fn checks_the_whole_plan_before_removing_two_clean_worktrees() {
     let mut f = Fixture::new();
     let a = f.add("a");
@@ -371,6 +465,57 @@ fn registered_snapshots_and_additional_clones_must_match_disk() {
     assert_eq!(result["receipt"]["state"], "failed");
     assert!(f.work.join("repos/a/tracked").exists());
     assert!(additional.join("pending").exists());
+    fs::remove_file(additional.join("pending")).unwrap();
+    let tracked = additional.join("tracked");
+    let mut permissions = fs::metadata(&tracked).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(tracked, permissions).unwrap();
+    let fresh = call(&cfg, &f.request);
+    assert!(fresh["usage"].get("reason").is_none(), "{fresh}");
+    let result = call(&cfg, &f.cleanup(&fresh["usage"]));
+    assert_eq!(result["receipt"]["state"], "done", "{result}");
+    assert!(!f.work.exists());
+    assert_eq!(commit(&source, "HEAD").unwrap(), sha);
+}
+
+#[test]
+fn detached_snapshot_accepts_the_registered_tip_but_not_an_unpublished_stash() {
+    let mut f = Fixture::new();
+    let source = f.add("a");
+    let cfg = f.cfg("node");
+    let tree = git(&source, &["rev-parse", "HEAD^{tree}"]).unwrap();
+    let make_commit = |path: &Path, msg: &str| {
+        git(
+            path,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit-tree",
+                tree.trim(),
+                "-p",
+                "HEAD",
+                "-m",
+                msg,
+            ],
+        )
+        .unwrap()
+        .trim()
+        .to_owned()
+    };
+    let sha = make_commit(&source, "detached");
+    let dir = snapshot(&f.work, &source, "a", &sha).unwrap();
+    f.request["preflight"]["copies"]["snapshots"] = json!([{"repoSlug":"a","sha":sha}]);
+    let usage = call(&cfg, &f.request);
+    assert!(usage["usage"].get("reason").is_none(), "{usage}");
+    let stash = make_commit(&dir, "private");
+    git(&dir, &["update-ref", "refs/stash", &stash]).unwrap();
+    assert_eq!(
+        call(&cfg, &f.request)["usage"]["reason"],
+        "workspace_unverified"
+    );
+    assert_eq!(commit(&dir, "refs/stash").unwrap(), stash);
 }
 
 #[test]

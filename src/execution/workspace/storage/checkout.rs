@@ -14,6 +14,15 @@ pub(super) struct Proof {
 }
 
 fn git_at(r: &Request<'_>, dir: &Path, args: &[&str]) -> io::Result<String> {
+    run_git(r, dir, args, None)
+}
+
+fn run_git(
+    r: &Request<'_>,
+    dir: &Path,
+    args: &[&str],
+    mut updating_ref: Option<&mut bool>,
+) -> io::Result<String> {
     r.check()?;
     let (mut cmd, _guard) = git_command(dir, false)?;
     let mut child = cmd
@@ -39,6 +48,10 @@ fn git_at(r: &Request<'_>, dir: &Path, args: &[&str]) -> io::Result<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
+    // Once spawned, killing Git cannot prove whether the ref was committed.
+    if let Some(pending) = updating_ref.as_deref_mut() {
+        *pending = true;
+    }
     let pipe = child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
     let output = thread::Builder::new().spawn(move || {
         let mut result = String::new();
@@ -57,6 +70,9 @@ fn git_at(r: &Request<'_>, dir: &Path, args: &[&str]) -> io::Result<String> {
         }
         thread::sleep(Duration::from_millis(2));
     };
+    if let Some(pending) = updating_ref {
+        *pending = status.code().is_none();
+    }
     let data = output?.join().map_err(|_| io::ErrorKind::Other)??;
     require(status.success())?;
     Ok(data)
@@ -225,22 +241,20 @@ fn copy(r: &Request<'_>, path: &Path, item: &Value) -> io::Result<()> {
                     == format!("refs/heads/{branch}"),
         )?;
     }
-    require(
-        git_at(
-            r,
-            &dir,
-            &[
-                "rev-list",
-                "-1",
-                "HEAD",
-                "--branches",
-                "--tags",
-                "--not",
-                "--remotes=origin",
-            ],
-        )?
-        .is_empty(),
-    )?;
+    let mut revisions = vec![
+        "rev-list",
+        "-1",
+        "HEAD",
+        "--exclude=refs/remotes/*",
+        "--all",
+        "--not",
+        "--remotes=origin",
+    ];
+    if item.get("sha").is_some() {
+        // A registered detached snapshot need not be reachable from origin.
+        revisions.push(&head);
+    }
+    require(git_at(r, &dir, &revisions)?.is_empty())?;
     clean(r, &dir, &dir.join(".git"))
 }
 
@@ -406,7 +420,12 @@ pub(super) fn inspect(r: &Request<'_>, repo: &Value, tree: &Inventory) -> io::Re
             found = true;
         }
     }
-    require(found == present)?;
+    // Delivery releases the checkout but leaves the branch for archiving.
+    if found {
+        let head = commit_at(r, source, &reference)?;
+        published(r, source, &head, &proof.base)?;
+        proof.head = Some(head);
+    }
     if !present {
         return Ok(proof);
     }
@@ -434,17 +453,21 @@ pub(super) fn inspect(r: &Request<'_>, repo: &Value, tree: &Inventory) -> io::Re
         ) && read_transcript(&admin.join("commondir"), 8192)?.trim_end() == "../.."
             && read_transcript(&admin.join("HEAD"), 512)?.trim_end() == format!("ref: {reference}"),
     )?;
-    let head = commit_at(r, source, &reference)?;
-    require(commit_at(r, &target, "HEAD")? == head)?;
-    git_at(
-        r,
-        source,
-        &["merge-base", "--is-ancestor", &head, &proof.base],
-    )?;
+    require(Some(commit_at(r, &target, "HEAD")?) == proof.head)?;
     clean(r, &target, admin)?;
-    proof.head = Some(head);
     proof.registration = Some((admin.to_owned(), digest));
     Ok(proof)
+}
+
+fn published(r: &Request<'_>, source: &Path, head: &str, base: &str) -> io::Result<()> {
+    require(
+        git_at(
+            r,
+            source,
+            &["rev-list", "-1", head, "--not", base, "--remotes"],
+        )?
+        .is_empty(),
+    )
 }
 
 pub(super) fn remove(
@@ -453,8 +476,9 @@ pub(super) fn remove(
     proof: Proof,
     tree: &mut Inventory,
     mutated: &mut bool,
+    updating_ref: &mut bool,
 ) -> io::Result<()> {
-    let Some((admin, digest)) = proof.registration else {
+    let Some(head) = proof.head.as_deref() else {
         return Ok(());
     };
     let source = Path::new(text(&repo["sourceDir"])?);
@@ -463,7 +487,6 @@ pub(super) fn remove(
     let target = r.work.join(&relative);
     let branch = text(&r.plan["logicalBranch"])?;
     let reference = format!("refs/heads/{branch}");
-    let head = proof.head.as_deref().ok_or(io::ErrorKind::InvalidData)?;
     let confirm = || {
         r.authorized()?;
         require(
@@ -477,21 +500,27 @@ pub(super) fn remove(
                 )? == proof.base,
         )
     };
-    confirm()?;
-    let (mut registration, current) = registration(r, &store, &admin)?;
-    require(current == digest)?;
-    tree.remove(&r.work, &relative, &|| r.check(), mutated)?;
+    if let Some((admin, digest)) = proof.registration {
+        confirm()?;
+        let (mut registration, current) = registration(r, &store, &admin)?;
+        require(current == digest)?;
+        tree.remove(&r.work, &relative, &|| r.check(), mutated)?;
+        confirm()?;
+        require(!exists(&target)?)?;
+        registration.remove(&admin, Path::new(""), &|| r.check(), mutated)?;
+    }
     confirm()?;
     require(!exists(&target)?)?;
-    registration.remove(&admin, Path::new(""), &|| r.check(), mutated)?;
-    confirm()?;
+    published(r, source, head, &proof.base)?;
     branch_free(r, source, &target, &reference, false)?;
     // An unexpected tip or symbolic ref must never delete its target.
     r.authorized()?;
-    git_at(
+    run_git(
         r,
         source,
         &["update-ref", "--no-deref", "-d", &reference, head],
+        Some(updating_ref),
     )?;
+    *mutated = true;
     Ok(())
 }
