@@ -52,6 +52,63 @@ fn task_error(input: &Value, status: u16) {
     );
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn scoped_runner_probe_preserves_existing_tool_bindings() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let cfg = crate::identity::execution_in(None, Some(&work), "stdio", &dir.path().join("state"))
+        .unwrap();
+    let mut session = Session::new();
+    session.executor.config = Some(std::sync::Arc::new(cfg));
+    let probe = json!({"type":"probe","executionVersions":[2],"toolAdapterVersions":[1],"runnerProbeVersions":[1]});
+    assert!(session.receive(&to_vec(&probe).unwrap()).unwrap().is_none());
+    let event = session.executor.rx.blocking_recv().unwrap();
+    let response: Value = serde_json::from_slice(&session.executor.output(event)).unwrap();
+    assert_eq!(response["executionCapabilities"]["runnerProbeVersion"], 1);
+    let handle = uuid::Uuid::new_v4().to_string();
+    let bind = json!({"type":"session.tools.bind","binding":handle,"executionRequestId":ID,"requestId":SESSION,"version":1,"mode":"mcp","maxBytes":4096,"tools":[{"name":"task_read","access":"read"}]});
+    let now = std::time::Instant::now();
+    session
+        .executor
+        .tool_frame(
+            "session.tools.bind",
+            &to_vec(&bind).unwrap(),
+            now,
+            4096,
+            false,
+        )
+        .unwrap();
+    let next = json!({"type":"probe.runner","id":SESSION,"discoveryProtocol":1,"executionVersions":[2],
+        "localToolContext":{"adapterKind":"omp","command":"missing","runnerExclusions":[work]}});
+    assert!(session.receive(&to_vec(&next).unwrap()).unwrap().is_none());
+    let mut another = next.clone();
+    another["id"] = json!(ID);
+    let busy = session
+        .receive(&to_vec(&another).unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&busy).unwrap(),
+        json!({"type":"probe.runner.result","id":ID,"mode":null})
+    );
+    let event = session.executor.rx.blocking_recv().unwrap();
+    let result: Value = serde_json::from_slice(&session.executor.output(event)).unwrap();
+    assert_eq!(
+        result,
+        json!({"type":"probe.runner.result","id":SESSION,"mode":null})
+    );
+    assert!(
+        session
+            .executor
+            .claim_tools(ID, now, None)
+            .unwrap()
+            .is_some()
+    );
+    assert!(session.executor.read_pipes);
+}
+
 #[test]
 fn probes_and_heartbeats_never_advertise_permissions_or_echo_input() {
     let probe = json!({
@@ -511,7 +568,10 @@ fn git_allows_extra_delivery_item_fields_but_not_extra_command_or_origin_fields(
         .unwrap()
         .remove("requireNonDefault");
     task_error(&input, 403);
-    input["command"].as_object_mut().unwrap().remove("forcePush");
+    input["command"]
+        .as_object_mut()
+        .unwrap()
+        .remove("forcePush");
     task_error(&input, 403);
     input["command"]["item"]["origin"] =
         json!({"protocol":"https", "hostname":"example.org", "port":"", "path":"repo", "extra":1});

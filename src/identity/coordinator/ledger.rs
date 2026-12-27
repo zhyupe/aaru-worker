@@ -40,7 +40,10 @@ fn hash(bytes: impl AsRef<[u8]>) -> String {
 fn decode(raw: &[u8]) -> rusqlite::Result<Value> {
     serde_json::from_slice(raw).map_err(|_| rusqlite::Error::InvalidQuery)
 }
-fn db_err(_: rusqlite::Error) -> io::Error {
+fn db_err(error: rusqlite::Error) -> io::Error {
+    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) {
+        return io::Error::new(io::ErrorKind::WouldBlock, error);
+    }
     io::ErrorKind::InvalidData.into()
 }
 
@@ -182,7 +185,7 @@ impl Ledger {
         run: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
     ) -> io::Result<T> {
         let mut locked = self.connection.lock().map_err(|_| io::ErrorKind::Other)?;
-        let outcome = (|| {
+        let outcome: io::Result<T> = (|| {
             self.file.verify()?;
             self.anchor.verify()?;
             let db = locked.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
@@ -203,8 +206,18 @@ impl Ledger {
             self.anchor.verify()?;
             Ok(value)
         })();
-        if outcome.is_err() {
-            *locked = None;
+        if let Err(error) = &outcome {
+            // A reader can hold the SQLite lock past the busy timeout. After a
+            // verified rollback the failed turn can still journal its exit, and
+            // other sessions can proceed. Never repeat the failed operation.
+            let rolled_back = error.kind() == io::ErrorKind::WouldBlock
+                && error.get_ref().is_some_and(|e| e.is::<rusqlite::Error>())
+                && locked.as_ref().is_some_and(Connection::is_autocommit)
+                && self.file.verify().is_ok()
+                && self.anchor.verify().is_ok();
+            if !rolled_back {
+                *locked = None;
+            }
         }
         outcome
     }
@@ -742,6 +755,47 @@ mod tests {
             io::ErrorKind::WouldBlock
         );
         req["sessionId"] = json!(Uuid::new_v4().to_string());
+        assert!(c.begin_turn(&records, "node", &req).is_ok());
+    }
+    #[test]
+    fn busy_rollback_preserves_exit_journal_and_other_sessions() {
+        let (_tmp, root, records, mut req) = fixture();
+        let c = Coordinator::open(root).unwrap();
+        let first = c.begin_turn(&records, "node", &req).unwrap();
+        first
+            .ledger
+            .connection
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .busy_timeout(Duration::from_millis(5))
+            .unwrap();
+        let reader = Connection::open(first.ledger.dir.join("turns.sqlite")).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT seq FROM turns;")
+            .unwrap();
+        let failure = first
+            .event(&json!({"type":"exec.output","seq":1}))
+            .unwrap_err();
+        assert_eq!(failure.kind(), io::ErrorKind::WouldBlock);
+        reader.execute_batch("ROLLBACK").unwrap();
+        first
+            .finish(
+                &json!({"type":"exec.error","code":"WORKER_RESULT_UNKNOWN"}),
+                false,
+            )
+            .unwrap();
+        let state: (i64, bool, i64) = reader
+            .query_row(
+                "SELECT seq,reaped=supervisor,(SELECT count(*) FROM events) FROM turns",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(state, (0, true, 0));
+        req["sessionId"] = json!(Uuid::new_v4().to_string());
+        req["turnId"] = json!(Uuid::new_v4().to_string());
         assert!(c.begin_turn(&records, "node", &req).is_ok());
     }
     #[test]

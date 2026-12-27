@@ -187,20 +187,17 @@ pub fn respond(
             );
         }
         // A task's extra fields belong to its strict template, after ID validation.
-        "probe" | "probe.adapter" | "task.stat" | "session.cancel" if data.is_some() => {
+        "probe" | "probe.runner" | "probe.adapter" | "task.stat" | "session.cancel"
+            if data.is_some() =>
+        {
             return Err(INVALID_MESSAGE);
         }
-        "probe" => {
-            // The response has no request ID. Overlapping probes cannot be
-            // correlated, even if an earlier result is already queued.
-            if executor.probing() {
+        "probe" | "probe.runner" => {
+            // Legacy inventory replies are unnumbered. A scoped request
+            // can instead fail independently if an earlier check is pending.
+            if executor.probing() && kind == "probe" {
                 return Err(INVALID_MESSAGE);
             }
-            negotiation.invalidate();
-            executor.tool_proofs.clear();
-            #[cfg(any(windows, target_os = "linux"))]
-            executor.withdraw_tools();
-            let mut inventory = inventory();
             let probe = parse()?;
             let local = if let Some(ctx) = probe.get("remoteToolContext") {
                 if !executor.discovery_offered
@@ -208,7 +205,8 @@ pub fn respond(
                     || raw.len() > MAX_CONTROL
                     || !requests::remote_context(value)
                     || config.is_none_or(|cfg| {
-                        cfg.node_id == "stdio" || cfg.authorize_scope(ctx).is_none()
+                        cfg.node_id == "stdio"
+                            || (kind == "probe" && cfg.authorize_scope(ctx).is_none())
                     })
                 {
                     return Err(INVALID_MESSAGE);
@@ -231,6 +229,39 @@ pub fn respond(
             } else {
                 None
             };
+            if kind == "probe.runner" {
+                #[cfg(any(windows, target_os = "linux"))]
+                {
+                    let ctx = local.ok_or(INVALID_MESSAGE)?;
+                    let id = id
+                        .and_then(text)
+                        .filter(|v| requests::uuid(v))
+                        .ok_or(INVALID_MESSAGE)?;
+                    if !executor.execution_v2 || !executor.runner_probe {
+                        return Err(INVALID_MESSAGE);
+                    }
+                    if executor.probing()
+                        || config.is_none_or(|cfg| {
+                            cfg.node_id != "stdio" && cfg.authorize_scope(&ctx).is_none()
+                        })
+                        || (ctx["adapterKind"] == "antigravity" && !executor.acp_pipe)
+                        || (ctx["adapterKind"] == "qoder" && !executor.qoder_pipe)
+                    {
+                        return encode(
+                            serde_json::json!({"type":"probe.runner.result", "id":id, "mode":null}),
+                        );
+                    }
+                    executor.probe_runner(id.as_ref(), ctx)?;
+                    return Ok(None);
+                }
+                #[cfg(not(any(windows, target_os = "linux")))]
+                return Err(INVALID_MESSAGE);
+            }
+            let mut inventory = inventory();
+            negotiation.invalidate();
+            executor.tool_proofs.clear();
+            #[cfg(any(windows, target_os = "linux"))]
+            executor.withdraw_tools();
             let selected =
                 (executor.discovery_offered || local.is_some()) && probe["discoveryProtocol"] == 1;
             executor.managed = config.is_some() && probe["managementTurnProtocol"] == 1;
@@ -306,6 +337,7 @@ pub fn respond(
                         probe["localPtyVersions"] == serde_json::json!([1]),
                         probe["nativeHistoryVersions"] == serde_json::json!([1]),
                         probe["modelProbeVersions"] == serde_json::json!([1]),
+                        probe["runnerProbeVersions"] == serde_json::json!([1]),
                     ),
                     probe["toolAdapterVersions"] == serde_json::json!([1]),
                     local,

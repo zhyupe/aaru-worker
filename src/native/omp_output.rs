@@ -1,4 +1,4 @@
-//! OMP RPC repeats the entire in-progress tool arguments twice per delta.
+//! OMP RPC repeats the entire in-progress message twice per delta.
 //! Keep the delta and metadata, including any diagnostics, for the adapter.
 use serde_json::Value;
 use std::io::{self, BufRead, BufReader, Read};
@@ -93,12 +93,29 @@ impl<R: Read> Read for OmpOutput<R> {
                         obj.remove("args");
                     }
                 } else if frame["type"] == "message_update"
-                    && frame["assistantMessageEvent"]["type"] == "toolcall_delta"
+                    && matches!(
+                        frame["assistantMessageEvent"]["type"].as_str(),
+                        Some(
+                            "text_delta"
+                                | "text_start"
+                                | "text_end"
+                                | "thinking_delta"
+                                | "thinking_start"
+                                | "thinking_end"
+                                | "toolcall_delta"
+                                | "toolcall_start"
+                                | "toolcall_end"
+                        )
+                    )
                 {
+                    let mut changed = false;
                     for path in ["/message", "/assistantMessageEvent/partial"] {
                         if let Some(Value::Object(snapshot)) = frame.pointer_mut(path) {
-                            snapshot.remove("content");
+                            changed |= snapshot.remove("content").is_some();
                         }
+                    }
+                    if !changed {
+                        return self.pending.read(buf);
                     }
                 } else if line.len() > FRAME_LIMIT + 1 {
                     // OMP copies the Bash trace into multiple result envelopes.
@@ -249,6 +266,20 @@ mod tests {
     #[test]
     fn oversized_line_still_fails() {
         assert_eq!(drain("x".repeat(512 * 1024 + 1)), Err(Fault::OutputLimit));
+    }
+
+    #[test]
+    fn text_and_thinking_snapshots_do_not_exhaust_the_turn_budget() {
+        let snapshot = json!({"role":"assistant","content":[{"text":"x".repeat(64000)}]});
+        for kind in ["text_delta", "thinking_delta", "toolcall_end"] {
+            let frame = json!({"type":"message_update","message":snapshot,
+                "assistantMessageEvent":{"type":kind,"delta":"答","partial":snapshot}});
+            let input = format!("{frame}\n").repeat(140);
+            assert!(input.len() > 16 * 1024 * 1024);
+            let result = drain(input).unwrap();
+            assert_eq!(result.matches("答").count(), 140);
+            assert!(result.len() < 32000);
+        }
     }
 
     #[test]

@@ -4,6 +4,41 @@ use std::{env, path::Path};
 
 #[cfg(any(windows, target_os = "linux"))]
 impl Executor {
+    // Existing pipes hold their own verified executable and endpoints. A new
+    // proof must not renegotiate the socket or revoke another turn's bindings.
+    pub(crate) fn probe_runner(&mut self, id: &str, context: Value) -> Result<(), u16> {
+        let config = self.config.clone().ok_or(4008u16)?;
+        let kind = context["adapterKind"].as_str().ok_or(4008u16)?.to_owned();
+        let tx = self.tx.clone();
+        let mut reply = json!({"type":"probe.runner.result","id":id,"mode":null});
+        self.pending_check = Some(
+            thread::Builder::new()
+                .spawn(move || {
+                    let proof = if kind == "codex" {
+                        config.codex_proof(context, &mut json!({}))
+                    } else {
+                        config.adapter_tools(
+                            &kind,
+                            Some(&context),
+                            std::time::Instant::now() + Duration::from_secs(8),
+                        )
+                    };
+                    let mut verified = HashMap::new();
+                    if let Some(p) = proof {
+                        reply["mode"] = json!(if p.cli { "cli" } else { "mcp" });
+                        verified.insert(kind, p);
+                    }
+                    let _ = tx.blocking_send(Event(
+                        reply.to_string().into_bytes(),
+                        Some("probe.runner.result".into()),
+                    ));
+                    verified
+                })
+                .map_err(|_| 4011u16)?,
+        );
+        Ok(())
+    }
+
     pub(crate) fn local_version(
         &mut self,
         id: &str,
@@ -238,7 +273,17 @@ impl Config {
         {
             return None;
         }
-        let turn = local.unwrap_or_else(|| json!({"adapterKind":"codex"}));
+        self.codex_proof(
+            local.unwrap_or_else(|| json!({"adapterKind":"codex"})),
+            &mut inventory["discovery"]["codex"],
+        )
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn codex_proof(&self, turn: Value, row: &mut Value) -> Option<RunnerProof> {
+        if !self.current() {
+            return None;
+        }
         let exclusions = &turn["runnerExclusions"];
         let path = self.runner(&turn, exclusions)?;
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -250,7 +295,6 @@ impl Config {
         let result = rt.block_on(crate::native::tool::codex_catalog(Path::new(&path)));
         rt.shutdown_background();
         if self.current() && self.runner(&turn, exclusions).as_ref() == Some(&path) {
-            let row = &mut inventory["discovery"]["codex"];
             match result {
                 Ok(digest) => {
                     row["sessionTools"]["managedMcpStdio"] = Value::from("supported");

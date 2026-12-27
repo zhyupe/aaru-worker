@@ -187,6 +187,7 @@ pub struct Executor {
     pub endpoint_inspection: bool,
     pub execution_v2: bool,
     pub read_pipes: bool,
+    pub runner_probe: bool,
     pub acp_pipe: bool,
     pub qoder_pipe: bool,
     pub local_probe: bool,
@@ -222,6 +223,7 @@ impl Executor {
             endpoint_inspection: false,
             execution_v2: false,
             read_pipes: false,
+            runner_probe: false,
             acp_pipe: false,
             qoder_pipe: false,
             local_probe: false,
@@ -247,7 +249,7 @@ impl Executor {
         &mut self,
         mut response: Value,
         pty: bool,
-        extensions: (bool, bool, bool, bool, bool, bool, bool),
+        extensions: (bool, bool, bool, bool, bool, bool, bool, bool),
         adapters: bool,
         local: Option<Value>,
     ) -> Result<(), u16> {
@@ -255,7 +257,8 @@ impl Executor {
         let config = self.config.clone().ok_or(4008u16)?;
         let tx = self.tx.clone();
         self.pending_check=Some(thread::Builder::new().spawn(move||{
-            let (acp,recovery,qoder,probe,local_pty,history,models)=extensions;
+            let (acp,recovery,qoder,probe,local_pty,history,models,runner_probe)=extensions;
+
 let mut proof=json!({"pipe":config.current(),"pty":pty,"processTree":if cfg!(windows){"windows-job"}else{"process-group"},"resourceCoordinator":"none"});
             let mut tools=HashMap::new();
             if proof["pipe"]==true&&let Ok(coordinator)=config.coordinator(){
@@ -265,6 +268,7 @@ let mut proof=json!({"pipe":config.current(),"pty":pty,"processTree":if cfg!(win
                 if probe && config.node_id=="stdio" {proof["localProbeVersion"]=json!(1);if models {proof["modelProbeVersion"]=json!(1);}}
                 if recovery && qoder && config.node_id=="stdio" {proof["localQoderVersion"]=json!(1);}
                 if acp {proof["acpPipeVersion"]=json!(1);}
+                if runner_probe && adapters {proof["runnerProbeVersion"]=json!(1);}
 
                 proof["resourceCoordinator"]=json!("node-v1");
                 proof["coordinationDomain"]=json!(coordinator.domain());
@@ -325,13 +329,20 @@ let mut proof=json!({"pipe":config.current(),"pty":pty,"processTree":if cfg!(win
 
     pub fn output(&mut self, Event(data, done): Event) -> Vec<u8> {
         if let Some(id) = done {
-            if id == "probe.result" {
+            if id == "probe.runner.result" {
+                if let Some(check) = self.pending_check.take()
+                    && let Ok(proofs) = check.join()
+                {
+                    self.tool_proofs.extend(proofs);
+                }
+            } else if id == "probe.result" {
                 let result = serde_json::from_slice::<Value>(&data).unwrap_or_default();
                 let proof = &result["executionCapabilities"];
                 self.execution_v2 = result["executionVersion"] == 2;
                 self.read_pipes = self.execution_v2
                     && proof["pipe"] == true
                     && proof["resourceCoordinator"] == "node-v1";
+                self.runner_probe = self.read_pipes && proof["runnerProbeVersion"] == 1;
                 self.turn_recovery = self.read_pipes && proof["turnRecoveryVersion"] == 1;
                 self.local_probe = self.read_pipes && proof["localProbeVersion"] == 1;
                 self.qoder_pipe = self.turn_recovery && proof["localQoderVersion"] == 1;
