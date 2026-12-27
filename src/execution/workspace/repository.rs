@@ -58,7 +58,7 @@ impl Executor {
         input: Value,
         raw: &[u8],
     ) -> Result<(), (u16, &'static str)> {
-        if self.jobs.len() >= 8 {
+        if self.task_slots_full() {
             return Err((429, "WORKER_BUSY"));
         }
         let cfg = self.config.clone().ok_or((403, DENY))?;

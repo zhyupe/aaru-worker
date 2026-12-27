@@ -117,6 +117,10 @@ pub(crate) struct Record {
     pub pid: u32,
 }
 
+// WorkerControl admits long-lived pipes separately from WorkerChannel tasks.
+// A full set of turns still needs capacity to read files and prepare repositories.
+const MAX_JOBS_PER_POOL: usize = 8;
+
 struct Job {
     cancel: Arc<AtomicBool>,
     thread: JoinHandle<()>,
@@ -324,6 +328,12 @@ let mut proof=json!({"pipe":config.current(),"pty":pty,"processTree":if cfg!(win
     pub fn has_pipe(&self, id: &str) -> bool {
         self.pipes.contains_key(id)
     }
+    fn task_slots_full(&self) -> bool {
+        let tasks = self.jobs.len();
+        #[cfg(any(windows, target_os = "linux"))]
+        let tasks = tasks - self.pipes.len();
+        tasks >= MAX_JOBS_PER_POOL
+    }
     pub fn active(&self, id: &str) -> bool {
         self.jobs.contains_key(id)
     }
@@ -387,7 +397,7 @@ let mut proof=json!({"pipe":config.current(),"pty":pty,"processTree":if cfg!(win
 
     pub fn start(&mut self, id: &str, request: Value) -> Result<(), u16> {
         let config = self.config.clone().ok_or(403u16)?;
-        if self.jobs.len() >= 8 || self.jobs.contains_key(id) {
+        if self.task_slots_full() || self.jobs.contains_key(id) {
             return Err(429);
         }
         if !config.current() {

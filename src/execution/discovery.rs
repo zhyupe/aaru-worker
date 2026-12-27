@@ -46,7 +46,7 @@ impl Executor {
         binary: String,
     ) -> Result<(), u16> {
         let config = self.config.clone().ok_or(4008u16)?;
-        if self.jobs.len() >= 8 || self.jobs.contains_key(id) {
+        if self.task_slots_full() || self.jobs.contains_key(id) {
             return Err(4008);
         }
         let tx = self.tx.clone();

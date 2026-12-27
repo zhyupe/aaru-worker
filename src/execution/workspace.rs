@@ -645,7 +645,7 @@ fn execute_resource(
 
 impl Executor {
     pub(crate) fn resource(&mut self, id: &str, input: Value) -> Result<(), u16> {
-        if self.jobs.len() >= 8 || self.jobs.contains_key(id) {
+        if self.task_slots_full() || self.jobs.contains_key(id) {
             return Err(429);
         }
         let cfg = self.config.clone().ok_or(403u16)?;

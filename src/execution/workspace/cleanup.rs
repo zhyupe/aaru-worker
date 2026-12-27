@@ -394,7 +394,7 @@ fn execute(
 }
 impl Executor {
     pub(crate) fn cleanup(&mut self, id: &str, input: Value) -> Result<(), (u16, &'static str)> {
-        if self.jobs.len() >= 8 || self.jobs.contains_key(id) {
+        if self.task_slots_full() || self.jobs.contains_key(id) {
             return Err((429, "WORKER_BUSY"));
         }
         let denied = (403, "WORKER_SCOPE_FORBIDDEN");

@@ -97,7 +97,7 @@ impl Executor {
         let Some(config) = self.config.clone() else {
             return false;
         };
-        if self.jobs.len() >= 8 || self.jobs.contains_key(id) {
+        if self.task_slots_full() || self.jobs.contains_key(id) {
             return false;
         }
         let cancel = Arc::new(AtomicBool::new(false));

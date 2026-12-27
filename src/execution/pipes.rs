@@ -265,7 +265,7 @@ impl Executor {
         None
     }
     pub(crate) fn open_pipe(&mut self, req: Value, endpoint: Option<Endpoints>) -> Result<(), u16> {
-        if self.jobs.len() >= 8 {
+        if self.pipes.len() >= MAX_JOBS_PER_POOL {
             return Err(429);
         }
         let cfg = self.config.clone().ok_or(403u16)?;
@@ -1055,6 +1055,41 @@ fn pump(
         }
     }
 }
+#[test]
+fn pipe_and_task_capacity_are_independent_and_bounded() {
+    let mut executor = Executor::new(Some(Arc::new(Config {
+        policy: serde_json::from_value(
+            json!({"projectIds":[],"taskIds":[],"profileIds":[],"allowedRoots":[]}),
+        )
+        .unwrap(),
+        records: PathBuf::new(),
+        node_id: "test".into(),
+        history: None,
+        coordinator: Default::default(),
+        file: None,
+        home: None,
+    })));
+    // Invalid requests finish without vendor processes or file access. Their slots
+    // stay occupied until the control loop consumes the terminal events.
+    let pipe = |id: &str| json!({"id":id, "sessionId":id, "turnId":id});
+    for i in 0..8 {
+        executor
+            .open_pipe(pipe(&format!("pipe-{i}")), None)
+            .unwrap();
+    }
+    assert_eq!(executor.open_pipe(pipe("overflow"), None), Err(429));
+    assert!(!executor.transfer("pipe-0", Value::Null));
+    for i in 0..8 {
+        assert!(executor.transfer(&format!("read-{i}"), Value::Null));
+    }
+    assert!(!executor.transfer("overflow", Value::Null));
+    executor.output(Event(vec![], Some("pipe-0".into())));
+    assert!(!executor.transfer("overflow", Value::Null));
+    executor.open_pipe(pipe("replacement"), None).unwrap();
+    executor.output(Event(vec![], Some("read-0".into())));
+    assert!(executor.transfer("new-read", Value::Null));
+}
+
 #[test]
 fn bound_start_is_single_use_and_never_falls_back_to_a_plain_launch() {
     for scenario in [
