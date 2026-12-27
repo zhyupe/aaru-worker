@@ -395,6 +395,72 @@ impl Coordinator {
         })
     }
 
+    // An empty lookup is never evidence. Under the generation lock, reserve
+    // both identities before returning an explicit pre-launch cancellation.
+    fn cancel_unstarted(
+        &self,
+        records: &Path,
+        node: &str,
+        ledger: &Ledger,
+        session: &str,
+        turn: &str,
+        cancel: &CancelUnstarted,
+    ) -> io::Result<()> {
+        if cancel.instance != ledger.instance
+            || cancel.generation == 0
+            || cancel.generation >= self.generation
+        {
+            return Ok(());
+        }
+        let id = Uuid::try_parse(&cancel.request_id).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let vacant = ledger.transaction(|tx| {
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turns WHERE owner=?1 AND session=?2 AND generation<=?3
+                     AND seq>0 AND reaped=supervisor AND result_digest IS NOT NULL)
+                  AND NOT EXISTS(SELECT 1 FROM turns WHERE owner=?1
+                     AND (turn=?4 OR (session=?2 AND result_digest IS NULL)))",
+                params![ledger.owner, session, cancel.generation, turn],
+                |r| r.get::<_, bool>(0),
+            )
+        })?;
+        if !vacant {
+            return Ok(());
+        }
+        if self
+            .state
+            .lock()
+            .map_err(|_| io::ErrorKind::Other)?
+            .receipts
+            .contains_key(&id.to_string())
+        {
+            return Ok(());
+        }
+        // The workspace reservation also rejects a late exec.start using
+        // this request ID. A fresh wire ID cannot reuse the cancelled turn.
+        self.workspace_with_kind(
+            "cancel-unstarted",
+            id,
+            format!("{session}:{turn}"),
+            &AtomicBool::new(false),
+            || Ok(vec![records.join("executions").join(id.to_string())]),
+            || {
+                let request = serde_json::json!({
+                    "type": "cancel-unstarted", "id": cancel.request_id,
+                    "sessionId": session, "turnId": turn
+                });
+                let row = self.begin_turn(records, node, &request)?;
+                let reply = serde_json::json!({
+                    "type": "exec.error", "id": cancel.request_id,
+                    "sessionId": session, "turnId": turn, "status": 409,
+                    "code": "WORKER_TURN_CANCELLED", "message": "Unstarted dispatch cancelled"
+                });
+                row.finish(&reply, true)?;
+                Ok(reply)
+            },
+        )?;
+        Ok(())
+    }
+
     /// Query one durable event at a time. The new wire id never enters the lookup.
     pub(crate) fn recover(
         &self,
@@ -407,7 +473,11 @@ impl Coordinator {
         let turn = lookup.turn_id.to_ascii_lowercase();
         let session = lookup.session_id.to_ascii_lowercase();
         if lookup.ack.is_none() && lookup.after == Some(0) {
-            self.retire_interrupted_reader(records, ledger, &session, &turn)?;
+            if let Some(cancel) = &lookup.cancel_unstarted {
+                self.cancel_unstarted(records, node, ledger, &session, &turn, cancel)?;
+            } else {
+                self.retire_interrupted_reader(records, ledger, &session, &turn)?;
+            }
         }
         ledger.transaction(|tx| {
             let mut stmt=tx.prepare_cached(
@@ -835,6 +905,7 @@ mod tests {
                 turn_id: turn,
                 after: Some(0),
                 ack: None,
+                cancel_unstarted: None,
             };
             assert!(
                 c.recover(&records, "node", &lookup).unwrap().unwrap()["resultDigest"].is_null()
@@ -888,6 +959,105 @@ mod tests {
         );
         req["sessionId"] = json!(Uuid::new_v4().to_string());
         assert!(c.begin_turn(&records, "node", &req).is_ok());
+    }
+
+    #[test]
+    fn cancel_only_unreserved_dispatches_from_an_earlier_instance_generation() {
+        for scenario in [
+            "clean",
+            "reserved",
+            "wrong-instance",
+            "current",
+            "admitted",
+            "new-session",
+            "different-turn",
+        ] {
+            let (_tmp, root, records, req) = fixture();
+            let prior = Coordinator::open(root.clone()).unwrap();
+            let mut old = req.clone();
+            old["turnId"] = json!(Uuid::new_v4().to_string());
+            old["id"] = json!(Uuid::new_v4().to_string());
+            if scenario == "new-session" {
+                old["sessionId"] = json!(Uuid::new_v4().to_string());
+            }
+            let t = prior.begin_turn(&records, "node", &old).unwrap();
+            t.event(&json!({"type":"exec.started"})).unwrap();
+            t.finish(&json!({"type":"exec.done"}), false).unwrap();
+            let instance = t.ledger.instance.clone();
+            if scenario == "reserved" {
+                let id = Uuid::parse_str(req["id"].as_str().unwrap()).unwrap();
+                let run = prior.workspace(
+                    id,
+                    "scope".into(),
+                    &AtomicBool::new(false),
+                    || Ok(vec![records.join("executions").join(id.to_string())]),
+                    || Err(io::ErrorKind::WouldBlock.into()),
+                );
+                assert!(run.is_err());
+            }
+            if scenario == "admitted" || scenario == "different-turn" {
+                let mut active = req.clone();
+                if scenario == "different-turn" {
+                    active["turnId"] = json!(Uuid::new_v4().to_string());
+                }
+                prior.begin_turn(&records, "node", &active).unwrap();
+            }
+            drop(prior);
+            let c = Coordinator::open(root.clone()).unwrap();
+            let mut lookup = json!({"turnId":req["turnId"],"sessionId":req["sessionId"],"after":0});
+            let query = |value: Value| {
+                c.recover(&records, "node", &serde_json::from_value(value).unwrap())
+                    .unwrap()
+            };
+            let before = query(lookup.clone());
+            lookup["cancelUnstarted"] = json!({
+                "requestId":req["id"],"instance":if scenario=="wrong-instance"{Uuid::new_v4().to_string()}else{instance},
+                "generation":if scenario=="current"{2}else{1},
+            });
+            let after = query(lookup.clone());
+            if scenario != "clean" {
+                assert_eq!(before, after, "{scenario}");
+                assert_eq!(
+                    query(json!({"turnId":req["turnId"],"sessionId":req["sessionId"],"after":0})),
+                    before
+                );
+                continue;
+            }
+            assert!(before.is_none());
+            let page = after.unwrap();
+            assert_eq!(page["result"]["code"], "WORKER_TURN_CANCELLED");
+            assert_eq!(page["result"]["id"], req["id"]);
+            assert_eq!(page["generation"], 2);
+            assert_eq!(page["lastSeq"], 0);
+            assert_eq!(page["cancelled"], true);
+            assert_eq!(page["inputDigest"], "");
+            assert!(page["reaped"].is_string());
+            assert_eq!(query(lookup.clone()), Some(page.clone()));
+            assert!(c.begin_turn(&records, "node", &req).is_err());
+            let id = Uuid::parse_str(req["id"].as_str().unwrap()).unwrap();
+            assert!(
+                c.workspace(
+                    id,
+                    "scope".into(),
+                    &AtomicBool::new(false),
+                    || Ok(vec![records.join("executions").join(id.to_string())]),
+                    || panic!("late dispatch")
+                )
+                .is_err()
+            );
+            drop(c);
+            let restarted = Coordinator::open(root).unwrap();
+            let mut retry = req.clone();
+            retry["id"] = json!(Uuid::new_v4().to_string());
+            assert!(restarted.begin_turn(&records, "node", &retry).is_err());
+            lookup.as_object_mut().unwrap().remove("cancelUnstarted");
+            assert_eq!(
+                restarted
+                    .recover(&records, "node", &serde_json::from_value(lookup).unwrap())
+                    .unwrap(),
+                Some(page)
+            );
+        }
     }
     #[test]
     fn only_a_matching_reaped_writer_releases_paths_without_replaying() {
@@ -1083,6 +1253,7 @@ mod tests {
             session_id: req["sessionId"].as_str().unwrap().into(),
             turn_id: req["turnId"].as_str().unwrap().into(),
             ack: None,
+            cancel_unstarted: None,
             after: Some(1),
         };
         let query = |c: &Coordinator, q: &Recovery| c.recover(&records, "node", q).unwrap();
@@ -1149,6 +1320,14 @@ pub(crate) struct Recovery {
     pub session_id: String,
     pub after: Option<u64>,
     pub ack: Option<ReceiptAck>,
+    pub cancel_unstarted: Option<CancelUnstarted>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct CancelUnstarted {
+    pub request_id: String,
+    pub instance: String,
+    pub generation: u64,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
