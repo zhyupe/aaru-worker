@@ -17,16 +17,21 @@ fn git_at(r: &Request<'_>, dir: &Path, args: &[&str]) -> io::Result<String> {
     run_git(r, dir, args, None)
 }
 
+pub(super) enum RefUpdate {
+    Idle,
+    InFlight,
+    Interrupted,
+}
+
 fn run_git(
     r: &Request<'_>,
     dir: &Path,
     args: &[&str],
-    mut updating_ref: Option<&mut bool>,
+    mut updating_ref: Option<&mut RefUpdate>,
 ) -> io::Result<String> {
     r.check()?;
     let (mut cmd, _guard) = git_command(dir, false)?;
-    let mut child = cmd
-        .env("GIT_CONFIG_NOSYSTEM", "1")
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
         .env(
             "GIT_CONFIG_GLOBAL",
             if cfg!(windows) { "NUL" } else { "/dev/null" },
@@ -46,34 +51,57 @@ fn run_git(
         ])
         .args(args)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    // Git for Windows can launch another git.exe. Bind the suspended
+    // launcher before it can spawn a writer outside the job.
+    #[cfg(windows)]
+    let tree = Tree::suspended(&mut cmd)?;
+    let mut child = cmd.spawn()?;
+    #[cfg(windows)]
+    if let Err(error) = tree.start_with(&child, || r.authorized()) {
+        // Assignment may have failed, leaving a suspended child outside the job.
+        let _ = child.kill();
+        child.wait()?;
+        return Err(error);
+    }
     // Once spawned, killing Git cannot prove whether the ref was committed.
     if let Some(pending) = updating_ref.as_deref_mut() {
-        *pending = true;
+        *pending = RefUpdate::InFlight;
     }
-    let pipe = child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
-    let output = thread::Builder::new().spawn(move || {
-        let mut result = String::new();
-        pipe.take(8 * 1024 * 1024 + 1).read_to_string(&mut result)?;
-        require(result.len() <= 8 * 1024 * 1024)?;
-        Ok::<_, io::Error>(result)
-    });
-    let status = loop {
-        if output.is_err() || r.check().is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(io::ErrorKind::TimedOut.into());
+    let outcome = (|| {
+        let pipe = child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
+        let output = thread::Builder::new().spawn(move || {
+            let mut result = String::new();
+            pipe.take(8 * 1024 * 1024 + 1).read_to_string(&mut result)?;
+            require(result.len() <= 8 * 1024 * 1024)?;
+            Ok::<_, io::Error>(result)
+        })?;
+        loop {
+            r.check()?;
+            if let Some(status) = child.try_wait()? {
+                return Ok::<_, io::Error>((status, output));
+            }
+            thread::sleep(Duration::from_millis(2));
         }
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        thread::sleep(Duration::from_millis(2));
-    };
+    })();
+    // Even a reaped launcher is not proof that its descendants have exited.
+    // Leave InFlight set if we cannot confirm termination.
+    #[cfg(windows)]
+    tree.stop(&child)?;
+    if outcome.is_err() {
+        #[cfg(unix)]
+        let _ = child.kill();
+        child.wait()?;
+    }
     if let Some(pending) = updating_ref {
-        *pending = status.code().is_none();
+        *pending = if matches!(&outcome, Ok((status, _)) if status.code().is_some()) {
+            RefUpdate::Idle
+        } else {
+            RefUpdate::Interrupted
+        };
     }
-    let data = output?.join().map_err(|_| io::ErrorKind::Other)??;
+    let (status, output) = outcome?;
+    let data = output.join().map_err(|_| io::ErrorKind::Other)??;
     require(status.success())?;
     Ok(data)
 }
@@ -476,7 +504,7 @@ pub(super) fn remove(
     proof: Proof,
     tree: &mut Inventory,
     mutated: &mut bool,
-    updating_ref: &mut bool,
+    updating_ref: &mut RefUpdate,
 ) -> io::Result<()> {
     let Some(head) = proof.head.as_deref() else {
         return Ok(());

@@ -326,6 +326,8 @@ fn interrupted_ref_transaction_remains_unknown_and_never_replays() {
     )
     .unwrap();
     git(&source, &["pack-refs", "--all"]).unwrap();
+    let refs = source.join(".git/packed-refs");
+    let original = fs::read(&refs).unwrap();
     git(&source, &["config", "core.packedRefsTimeout", "10000"]).unwrap();
     let usage = call(&cfg, &f.request);
     let input = f.cleanup(&usage["usage"]);
@@ -351,6 +353,15 @@ fn interrupted_ref_transaction_remains_unknown_and_never_replays() {
     });
     fs::remove_file(packed).unwrap();
     fs::remove_file(loose).unwrap();
+    // Check before any status/replay RPC: a surviving Windows Git writer
+    // can acquire the released lock and delete the packed branch late.
+    #[cfg(windows)]
+    thread::sleep(Duration::from_millis(1200));
+    assert_eq!(fs::read(&refs).unwrap(), original);
+    assert_eq!(
+        commit(&source, "refs/heads/task/t").unwrap(),
+        usage["usage"]["heads"][0]
+    );
     let receipt = call(&cfg, &status(&input))["receipt"].clone();
     assert_eq!(receipt["state"], "unknown");
     assert_eq!(receipt["repos"], json!(["unknown"]));
@@ -393,7 +404,11 @@ fn interrupted_ref_transaction_remains_unknown_and_never_replays() {
     let cfg = f.cfg("node");
     assert_eq!(call(&cfg, &status(&input))["receipt"], receipt);
     assert_eq!(call(&cfg, &input)["receipt"], receipt);
-    assert!(commit(&source, "refs/heads/task/t").is_ok());
+    assert_eq!(fs::read(refs).unwrap(), original);
+    assert_eq!(
+        commit(&source, "refs/heads/task/t").unwrap(),
+        usage["usage"]["heads"][0]
+    );
     assert!(f.work.exists());
 }
 

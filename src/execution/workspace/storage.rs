@@ -288,7 +288,7 @@ impl<'a> Request<'a> {
         owner.storage_start(&key, scope, &digest, self.paths()?, &receipt)?;
         let save = |value: &Value| owner.storage_save(&key, value).map_err(io::Error::other);
         let mut mutated = false;
-        let mut updating_ref = false;
+        let mut updating_ref = checkout::RefUpdate::Idle;
         let mut index = 0;
         let mut execute = || -> io::Result<()> {
             let cutoff = i128::from(
@@ -339,11 +339,15 @@ impl<'a> Request<'a> {
             Ok(())
         };
         if execute().is_err() {
-            if updating_ref {
-                // The durable start remains unknown; do not publish a failure
-                // or let a retry run the reference transaction again.
-                owner.storage_quarantine(&key)?;
-                return Ok(receipt);
+            match updating_ref {
+                // Without a confirmed exit, retain the durable Started intent
+                // with *all* source paths until coordinator recovery.
+                checkout::RefUpdate::InFlight => return Ok(receipt),
+                checkout::RefUpdate::Interrupted => {
+                    owner.storage_quarantine(&key)?;
+                    return Ok(receipt);
+                }
+                checkout::RefUpdate::Idle => {}
             }
             receipt["state"] = json!("failed");
             receipt["reason"] = json!(if mutated {
