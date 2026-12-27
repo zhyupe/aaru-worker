@@ -230,9 +230,11 @@ impl Executor {
 
 pub(super) struct Route {
     pty: bool,
+    acp: bool,
     links: Vec<Link>,
     session: String,
     turn: String,
+    // Monotonic. Once started, the channel itself tracks whether stdin closed.
     started: Arc<AtomicBool>,
     input: SyncSender<Value>,
     cancel: Arc<AtomicBool>,
@@ -312,8 +314,12 @@ impl Executor {
         }
         if let Err(e) = route.input.try_send(req) {
             use std::sync::mpsc::TrySendError::*;
-            let (Full(req) | Disconnected(req)) = e;
-            return Some(reject(&req, 409, "WORKER_INPUT_STATE"));
+            // ACP can exit with its last reply before the peer closes stdin.
+            // Only the terminal receipt may settle this EOF. Never ACK it here.
+            return match e {
+                Disconnected(req) if route.acp && req["type"] == "exec.end" => None,
+                Full(req) | Disconnected(req) => Some(reject(&req, 409, "WORKER_INPUT_STATE")),
+            };
         }
         None
     }
@@ -364,6 +370,7 @@ impl Executor {
         };
         let route = Route {
             pty: req["mode"] == "pty",
+            acp: req["turn"]["adapterKind"] == "antigravity",
             links: bound
                 .iter()
                 .flat_map(|b| {
@@ -385,7 +392,6 @@ impl Executor {
         let thread = thread::Builder::new()
             .spawn(move || {
                 let result = execute(&cfg, &req, &stop, &started, &tx, rx, bound);
-                started.store(false, Ordering::Release);
                 let reply = result
                     .or_else(|e| reject_preflight(&cfg, &req, &stop, e))
                     .unwrap_or_else(|_| error(&req, 409, "WORKER_RESULT_UNKNOWN"));
@@ -459,6 +465,45 @@ fn preparation_is_replayable_but_late_errors_stay_unknown() {
             io::ErrorKind::WouldBlock
         );
     }
+}
+
+#[test]
+fn only_closed_acp_stdin_absorbs_an_empty_end_after_start() {
+    let mut executor = Executor::new(None);
+    let (input, rx) = sync_channel(1);
+    let started = Arc::new(AtomicBool::new(false));
+    executor.pipes.insert(
+        "id".to_owned(),
+        Route {
+            pty: false,
+            acp: true,
+            links: vec![],
+            session: "s".into(),
+            turn: "t".into(),
+            started: started.clone(),
+            input,
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
+    );
+    let end = json!({"type":"exec.end","id":"id","turnId":"t","sessionId":"s","seq":2});
+    let rejected = |req| executor.input(req).unwrap()["code"].clone();
+    assert_eq!(rejected(end.clone()), "WORKER_INPUT_STATE");
+    started.store(true, Ordering::Release);
+    assert!(executor.input(end.clone()).is_none());
+    assert_eq!(rejected(end.clone()), "WORKER_INPUT_STATE"); // full, still connected
+    assert_eq!(rx.recv().unwrap(), end);
+    drop(rx);
+    assert!(executor.input(end.clone()).is_none());
+    let mut prompt = end.clone();
+    prompt["data"] = json!("YQ==");
+    assert_eq!(rejected(prompt.clone()), "INVALID_WORKER_TASK");
+    prompt["type"] = json!("exec.input");
+    assert_eq!(rejected(prompt), "WORKER_INPUT_STATE");
+    let mut foreign = end.clone();
+    foreign["sessionId"] = json!("other");
+    assert_eq!(rejected(foreign), "RUNNER_INPUT_DENIED");
+    executor.pipes.get_mut("id").unwrap().acp = false;
+    assert_eq!(executor.input(end).unwrap()["code"], "WORKER_INPUT_STATE");
 }
 
 #[test]
@@ -608,7 +653,10 @@ fn execute(
     } else {
         "workspace"
     };
-    cfg.coordinator()?.workspace_with_kind(
+    let coordinator = cfg.coordinator()?;
+    // Load prior terminal receipts before checking for overlapping paths.
+    coordinator.prepare_turns(&cfg.records, &cfg.node_id)?;
+    coordinator.workspace_with_kind(
         kind,
         id,
         scope,
@@ -749,15 +797,12 @@ fn execute(
                     fresh: history.as_ref().is_some_and(|h| h.fresh),
                 },
             );
-            started.store(false, Ordering::Release);
             running.close()?;
             // Reaping and business outcome are independent facts. A transport
             // or journal I/O error must not imply a retryable startup failure.
             let reply = result.unwrap_or_else(|_| error(req, 409, "WORKER_RESULT_UNKNOWN"));
-            if reply["code"] == "WORKER_RESULT_UNKNOWN" {
-                ledger.finish(&reply, stop.load(Ordering::Acquire))?;
-                return Err(io::ErrorKind::WouldBlock.into());
-            }
+            // Once reaped, publish the exact failure to the workspace as
+            // well. An unknown business result does not keep a writer alive.
             ledger.finish_native(
                 &reply,
                 stop.load(Ordering::Acquire),

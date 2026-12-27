@@ -226,6 +226,10 @@ impl Ledger {
 }
 
 impl Coordinator {
+    pub(crate) fn prepare_turns(&self, records: &Path, node: &str) -> io::Result<()> {
+        self.store_for(records, node).map(|_| ())
+    }
+
     fn store_for(&self, records: &Path, node: &str) -> io::Result<&Ledger> {
         let origin = records
             .file_name()
@@ -234,11 +238,90 @@ impl Coordinator {
         let owner = hash(serde_json::to_vec(&(&self.domain, origin, node))?);
         let ledger = self
             .ledger
-            .get_or_init(|| Ledger::open(&self.root, owner.clone()))
+            .get_or_init(|| {
+                let ledger = Ledger::open(&self.root, owner.clone())?;
+                self.publish_reaped_failures(records, &ledger)?;
+                Ok(ledger)
+            })
             .as_ref()
             .map_err(|_| io::ErrorKind::InvalidData)?;
         require(ledger.owner == owner)?;
         Ok(ledger)
+    }
+    // Older pipes returned WouldBlock after durably recording an unknown
+    // result and reaping the process. Publish that same failure, never a
+    // success. An unfinished writer or a different resource stays fenced.
+    fn publish_reaped_failures(&self, records: &Path, ledger: &Ledger) -> io::Result<()> {
+        let pending: BTreeMap<_, _> = {
+            let state = self.state.lock().map_err(|_| io::ErrorKind::Other)?;
+            state
+                .receipts
+                .iter()
+                .filter(|(id, row)| {
+                    row.phase == Phase::Unknown
+                        && row.generation < self.generation
+                        && row.intent.digest == "workspace-write"
+                        && row.result.is_none()
+                        && row.intent.paths.len() > 1
+                        && row
+                            .intent
+                            .paths
+                            .contains(&records.join("executions").join(id))
+                })
+                .map(|(id, row)| (id.clone(), row.generation))
+                .collect()
+        };
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let failures = ledger.transaction(|tx| {
+            let mut stmt = tx.prepare(
+                "SELECT turn, session, generation, result, result_digest, supervisor
+                 FROM turns WHERE owner=? AND generation<? AND seq>0 AND cancelled=0
+                 AND acknowledged=0 AND reaped=supervisor AND result_digest IS NOT NULL
+                 AND length(result) BETWEEN 1 AND 512",
+            )?;
+            let mut rows = stmt.query(params![ledger.owner, self.generation])?;
+            let mut verified = BTreeMap::new();
+            while let Some(row) = rows.next()? {
+                let body: Vec<u8> = row.get(3)?;
+                let Ok(reply) = decode(&body) else { continue };
+                let Some(id) = reply["id"].as_str() else { continue };
+                if pending.get(id) != Some(&row.get::<_, u64>(2)?) {
+                    continue;
+                }
+                let turn: String = row.get(0)?;
+                let session: String = row.get(1)?;
+                let expected = serde_json::json!({
+                    "id": id, "turnId": turn, "sessionId": session, "type": "exec.error",
+                    "code": "WORKER_RESULT_UNKNOWN", "status": 409, "message": "Worker execution failed"
+                });
+                if reply != expected
+                    || Uuid::try_parse(&row.get::<_, String>(5)?).is_err()
+                    || hash(&body) != row.get::<_, String>(4)?
+                {
+                    continue;
+                }
+                // Request IDs are distinct from turn IDs. Verify both ends.
+                let first: Option<Vec<u8>> = tx.query_row(
+                    "SELECT body FROM events WHERE owner=? AND turn=? AND seq=1",
+                    params![ledger.owner, turn], |r| r.get(0),
+                ).optional()?;
+                if let Some(start) = first.and_then(|bytes| decode(&bytes).ok())
+                    && start["type"] == "exec.started"
+                    && start["turnId"] == turn
+                    && start["sessionId"] == session
+                    && start["id"] == id
+                {
+                    verified.insert(id.to_owned(), reply);
+                }
+            }
+            Ok(verified)
+        })?;
+        for (id, reply) in failures {
+            self.complete(&id, Phase::Published, Some(reply))?;
+        }
+        Ok(())
     }
     // An earlier coordinator may have closed a read pipe but failed to
     // persist its terminal frame. Retire only the old transport. Never
@@ -805,6 +888,98 @@ mod tests {
         );
         req["sessionId"] = json!(Uuid::new_v4().to_string());
         assert!(c.begin_turn(&records, "node", &req).is_ok());
+    }
+    #[test]
+    fn only_a_matching_reaped_writer_releases_paths_without_replaying() {
+        for case in [
+            "reaped",
+            "pending",
+            "reader",
+            "foreign",
+            "altered",
+            "supervisor",
+            "unstarted",
+            "generation",
+            "cancelled",
+            "other_error",
+        ] {
+            let (_tmp, root, records, req) = fixture();
+            let c = Coordinator::open(root.clone()).unwrap();
+            let id = req["id"].as_str().unwrap();
+            let key = Uuid::parse_str(id).unwrap();
+            let path = records.join("repository");
+            let paths = || Ok(vec![records.join("executions").join(id), path.clone()]);
+            let stop = AtomicBool::new(false);
+            let kind = if case == "reader" {
+                "workspace"
+            } else {
+                "workspace-write"
+            };
+            let error = json!({
+                "id":id,"type":"exec.error","turnId":req["turnId"],"sessionId":req["sessionId"],
+                "code":"WORKER_RESULT_UNKNOWN","status":409,"message":"Worker execution failed"
+            });
+            // A previous Worker persisted the final failure but returned WouldBlock
+            // to its workspace coordinator even after closing the supervisor.
+            c.workspace_with_kind(kind, key, "scope".into(), &stop, paths, || {
+                let t = c.begin_turn(&records, "node", &req)?;
+                if case != "unstarted" {
+                    let mut start = json!({
+                        "id":id, "type":"exec.started", "turnId":req["turnId"], "sessionId":req["sessionId"]
+                    });
+                    if case == "foreign" {
+                        start["turnId"] = json!(Uuid::new_v4().to_string());
+                    }
+                    t.event(&start)?;
+                }
+                if case != "pending" {
+                    let mut result = error.clone();
+                    if case == "other_error" {
+                        result["code"] = json!("WORKER_TIMEOUT");
+                    }
+                    t.finish(&result, case == "cancelled")?;
+                }
+                let sql = match case {
+                    "altered" => Some("UPDATE turns SET result_digest='changed'"),
+                    "supervisor" => Some("UPDATE turns SET reaped='other'"),
+                    "generation" => Some("UPDATE turns SET generation=generation+1"),
+                    _ => None,
+                };
+                if let Some(sql) = sql {
+                    t.ledger.transaction(|tx| tx.execute(sql, []))?;
+                }
+                Err(io::ErrorKind::WouldBlock.into())
+            }).unwrap_err();
+            drop(c);
+            let c = Coordinator::open(root).unwrap();
+            c.prepare_turns(&records, "node").unwrap();
+            let replay = c.workspace_with_kind(kind, key, "scope".into(), &stop, paths, || {
+                panic!("replayed previous write")
+            });
+            let next = c.workspace(
+                Uuid::new_v4(),
+                "new".into(),
+                &stop,
+                || Ok(vec![path.clone()]),
+                || Ok(json!("next")),
+            );
+            if case == "reaped" {
+                assert_eq!(replay.unwrap(), error);
+                assert_eq!(next.unwrap(), "next");
+                assert!(c.begin_turn(&records, "node", &req).is_err());
+            } else {
+                assert_eq!(
+                    replay.unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock,
+                    "{case}"
+                );
+                assert_eq!(
+                    next.unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock,
+                    "{case}"
+                );
+            }
+        }
     }
     #[test]
     fn transient_reader_does_not_drop_or_duplicate_a_frame() {
