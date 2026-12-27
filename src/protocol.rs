@@ -324,6 +324,8 @@ pub fn respond(
                 owner: config.map(|c| &c.policy),
             };
             executor.execution_v2 = false;
+            executor.workspace_usage = false;
+            executor.conditional_cleanup = false;
             #[cfg(any(windows, target_os = "linux"))]
             if config.is_some() && probe["executionVersions"] == serde_json::json!([2]) {
                 executor.negotiate_execution(
@@ -339,6 +341,10 @@ pub fn respond(
                         probe["modelProbeVersions"] == serde_json::json!([1]),
                         probe["runnerProbeVersions"] == serde_json::json!([1]),
                         probe["historyResetVersions"] == serde_json::json!([1]),
+                    ),
+                    (
+                        probe["workspaceUsageV1"] == true,
+                        probe["conditionalCleanupV1"] == true,
                     ),
                     probe["toolAdapterVersions"] == serde_json::json!([1]),
                     local,
@@ -676,6 +682,19 @@ pub fn respond(
             }
         }
         kind => match requests::task(kind, value).ok_or(INVALID_MESSAGE)? {
+            Refusal::Storage if raw.len() > MAX_CONTROL => return Err(INVALID_MESSAGE),
+            #[cfg(any(windows, target_os = "linux"))]
+            Refusal::Storage if config.is_some() => {
+                let Err((status, code)) = executor.storage(id, parse()?) else {
+                    return Ok(None);
+                };
+                Reply::TaskError {
+                    id,
+                    status,
+                    code,
+                    message: "Worker storage admission failed",
+                }
+            }
             Refusal::Forbidden if kind == "task.repository" && config.is_some() => {
                 let Err((status, code)) = executor.repository(id, parse()?, raw) else {
                     return Ok(None);
@@ -813,7 +832,7 @@ pub fn respond(
                     message: "Worker file queue is busy",
                 }
             }
-            Refusal::Forbidden => Reply::TaskError {
+            Refusal::Forbidden | Refusal::Storage => Reply::TaskError {
                 id,
                 status: 403,
                 code: "WORKER_SCOPE_FORBIDDEN",

@@ -2,6 +2,8 @@ use super::*;
 mod cleanup;
 pub(super) mod repository;
 mod review;
+#[cfg(any(windows, target_os = "linux"))]
+pub(super) mod storage;
 use crate::identity::{canonical, contains};
 use std::path::Path;
 pub(super) struct FileEdit;
@@ -80,7 +82,7 @@ fn require(ok: bool) -> io::Result<()> {
 fn git(dir: &Path, args: &[&str]) -> io::Result<String> {
     git_output(dir, args, false)
 }
-fn git_output(dir: &Path, args: &[&str], transport: bool) -> io::Result<String> {
+fn git_command(dir: &Path, transport: bool) -> io::Result<(Command, impl Sized + use<>)> {
     #[cfg(windows)]
     let binary = PathBuf::from(std::env::var_os("ProgramFiles").ok_or(io::ErrorKind::NotFound)?)
         .join("Git/cmd/git.exe");
@@ -124,6 +126,10 @@ fn git_output(dir: &Path, args: &[&str], transport: bool) -> io::Result<String> 
                 "core.hooksPath=/dev/null"
             },
         ]);
+    Ok((cmd, _guard))
+}
+fn git_output(dir: &Path, args: &[&str], transport: bool) -> io::Result<String> {
+    let (mut cmd, _guard) = git_command(dir, transport)?;
     let merge = args.starts_with(&["--no-replace-objects", "merge-tree"]);
     // A merge simulation must not publish objects to either checkout.
     let _scratch = if merge {

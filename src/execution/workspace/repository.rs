@@ -524,7 +524,7 @@ pub(in crate::execution) fn verify_input(
     }
     Ok(())
 }
-fn identity_of(dir: &Path) -> io::Result<String> {
+pub(super) fn identity_of(dir: &Path) -> io::Result<String> {
     let admin = dir.join(".git");
     Ok(hash(format!(
         "{}\0{}\0{}",

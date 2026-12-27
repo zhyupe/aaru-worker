@@ -190,6 +190,10 @@ pub struct Executor {
     pub base_sets: bool,
     pub endpoint_inspection: bool,
     pub execution_v2: bool,
+    pub workspace_usage: bool,
+    pub conditional_cleanup: bool,
+    #[cfg(any(windows, target_os = "linux"))]
+    storage_scans: Arc<std::sync::Mutex<workspace::storage::Scans>>,
     pub read_pipes: bool,
     pub runner_probe: bool,
     pub acp_pipe: bool,
@@ -227,6 +231,10 @@ impl Executor {
             base_sets: false,
             endpoint_inspection: false,
             execution_v2: false,
+            workspace_usage: false,
+            conditional_cleanup: false,
+            #[cfg(any(windows, target_os = "linux"))]
+            storage_scans: Default::default(),
             read_pipes: false,
             runner_probe: false,
             acp_pipe: false,
@@ -256,6 +264,7 @@ impl Executor {
         mut response: Value,
         pty: bool,
         extensions: (bool, bool, bool, bool, bool, bool, bool, bool, bool),
+        storage: (bool, bool),
         adapters: bool,
         local: Option<Value>,
     ) -> Result<(), u16> {
@@ -282,6 +291,10 @@ let mut proof=json!({"pipe":config.current(),"pty":pty,"processTree":if cfg!(win
 
                 proof["resourceCoordinator"]=json!("node-v1");
                 proof["coordinationDomain"]=json!(coordinator.domain());
+                if config.node_id != "stdio" && storage.0 {
+                    proof["workspaceUsageV1"]=json!(true);
+                    if storage.1 {proof["conditionalCleanupV1"]=json!(true);}
+                }
                 if local.as_ref().is_none_or(|t|t["adapterKind"]=="codex") && let Some(p)=config.check_codex_tools(&mut response["inventory"],local.clone()){tools.insert("codex".into(),p);}
                 if adapters && response["inventory"]["discovery"].is_object(){
                     let deadline=std::time::Instant::now()+Duration::from_secs(8);
@@ -358,6 +371,9 @@ let mut proof=json!({"pipe":config.current(),"pty":pty,"processTree":if cfg!(win
                 self.read_pipes = self.execution_v2
                     && proof["pipe"] == true
                     && proof["resourceCoordinator"] == "node-v1";
+                self.workspace_usage = self.read_pipes && proof["workspaceUsageV1"] == true;
+                self.conditional_cleanup =
+                    self.workspace_usage && proof["conditionalCleanupV1"] == true;
                 self.runner_probe = self.read_pipes && proof["runnerProbeVersion"] == 1;
                 self.turn_recovery = self.read_pipes && proof["turnRecoveryVersion"] == 1;
                 self.local_probe = self.read_pipes && proof["localProbeVersion"] == 1;
