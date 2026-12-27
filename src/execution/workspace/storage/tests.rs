@@ -355,6 +355,44 @@ fn interrupted_ref_transaction_remains_unknown_and_never_replays() {
     assert_eq!(receipt["state"], "unknown");
     assert_eq!(receipt["repos"], json!(["unknown"]));
     assert_eq!(call(&cfg, &input)["receipt"], receipt);
+
+    let owner = cfg.coordinator().unwrap();
+    let cancel = AtomicBool::new(false);
+    let targets = || Ok(vec![f.work.clone(), source.clone()]);
+    thread::scope(|scope| {
+        // Bound the regression: a still-Started receipt would otherwise leave
+        // both the writer and the inspection waiting indefinitely.
+        let (done, until) = std::sync::mpsc::channel::<()>();
+        let stop = &cancel;
+        scope.spawn(move || {
+            if until.recv_timeout(Duration::from_secs(3)).is_err() {
+                stop.store(true, Ordering::Release);
+            }
+        });
+        let conflict = owner.workspace(Uuid::new_v4(), "retry".into(), &cancel, targets, || {
+            panic!("quarantined workspace was writable")
+        });
+        assert_eq!(conflict.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            owner
+                .inspect(&cancel, targets, || commit(&source, "refs/heads/task/t"))
+                .unwrap(),
+            usage["usage"]["heads"][0]
+        );
+        let sibling = owner.workspace(
+            Uuid::new_v4(),
+            "sibling".into(),
+            &cancel,
+            || Ok(vec![f.root.join("tasks/other"), source.clone()]),
+            || Ok(json!("published")),
+        );
+        assert_eq!(sibling.unwrap(), "published");
+        done.send(()).unwrap();
+    });
+    drop(cfg);
+    let cfg = f.cfg("node");
+    assert_eq!(call(&cfg, &status(&input))["receipt"], receipt);
+    assert_eq!(call(&cfg, &input)["receipt"], receipt);
     assert!(commit(&source, "refs/heads/task/t").is_ok());
     assert!(f.work.exists());
 }

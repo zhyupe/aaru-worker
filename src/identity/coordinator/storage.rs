@@ -109,10 +109,11 @@ impl Coordinator {
         let stored = target(&self.root, &format!("{key}.receipt"))?.read(128 * 1024)?;
         require(&serde_json::from_str::<Receipt>(&stored)? == row)?;
         let result = row.result.as_ref().ok_or(io::ErrorKind::InvalidData)?;
-        require(
-            matches!(row.phase, Phase::Published | Phase::Started)
-                && (row.phase == Phase::Started) == (result["state"] == "unknown"),
-        )?;
+        require(match row.phase {
+            Phase::Started | Phase::Unknown => result["state"] == "unknown",
+            Phase::Published => matches!(result["state"].as_str(), Some("done" | "failed")),
+            Phase::Conflict | Phase::Aborted => false,
+        })?;
         Ok(Some(result.clone()))
     }
 
@@ -161,6 +162,9 @@ impl Coordinator {
             .ok_or(io::ErrorKind::NotFound)?
             .clone();
         require(row.phase == Phase::Started && row.intent.digest.starts_with(KIND))?;
+        // The writer has stopped. Reject overlapping writes instead of
+        // queueing them behind a callback that can never wake them.
+        row.phase = Phase::Unknown;
         row.intent.paths.truncate(1);
         self.persist(&mut state, key, row)?;
         self.sync_storage()
