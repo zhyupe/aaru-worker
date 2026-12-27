@@ -118,11 +118,21 @@ fn verify_native(req: &Value, kind: &str, vendor: &str) -> io::Result<()> {
                 check(path.symlink_metadata()?.uid() == rustix::process::geteuid().as_raw())?;
             }
             let text = identity::read_transcript(&path, LIMIT as u64)?;
-            let header: Value = serde_json::from_str(if name.ends_with(".jsonl") {
-                text.lines().next().unwrap_or("")
+            let header: Value = if name.ends_with(".jsonl") {
+                let mut lines = text.lines();
+                let first: Value = serde_json::from_str(lines.next().unwrap_or(""))?;
+                // OMP can reserve the first line for a mutable title. Only the
+                // immediately following session header can establish identity.
+                if kind == "omp" && first["type"] == "title" {
+                    let session: Value = serde_json::from_str(lines.next().unwrap_or(""))?;
+                    check(session["type"] == "session")?;
+                    session
+                } else {
+                    first
+                }
             } else {
-                &text
-            })?;
+                serde_json::from_str(&text)?
+            };
             let meta = if kind == "codex" {
                 check(header["type"] == "session_meta")?;
                 &header["payload"]
@@ -241,6 +251,25 @@ fn omp_history_requires_matching_task_directory_and_id() {
     assert!(verify_native(&req, "omp", &vendor).is_err());
     fs::write(&path, json!({"id":vendor,"cwd":cwd}).to_string()).unwrap();
     verify_native(&req, "omp", &vendor).unwrap();
+    let title = json!({"type":"title","v":1,"title":"test","pad":"   "});
+    let session = json!({"type":"session","version":3,"id":vendor,"cwd":cwd});
+    fs::write(
+        &path,
+        format!("{title}\n{session}\n{{\"type\":\"message\"}}\n"),
+    )
+    .unwrap();
+    verify_native(&req, "omp", &vendor).unwrap();
+    for other in [
+        json!({"type":"session","id":vendor,"cwd":dir}),
+        json!({"type":"session","id":sid,"cwd":cwd}),
+        json!({"type":"message","id":vendor,"cwd":cwd}),
+        title.clone(),
+    ] {
+        fs::write(&path, format!("{title}\n{other}\n{session}\n")).unwrap();
+        assert!(verify_native(&req, "omp", &vendor).is_err());
+    }
+    fs::write(&path, title.to_string()).unwrap();
+    assert!(verify_native(&req, "omp", &vendor).is_err());
     fs::write(&path, json!({"id":vendor,"cwd":dir}).to_string()).unwrap();
     assert!(verify_native(&req, "omp", &vendor).is_err());
 }
