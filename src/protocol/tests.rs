@@ -152,7 +152,10 @@ fn reservations_are_bound_single_use_and_released_on_disconnect() {
     let terminal = next.executor.rx.blocking_recv().unwrap();
     assert_eq!(query(&mut next, "pipe.inspect")["capacity"]["used"], 0);
     let other = json!({"type":"pipe.reserve","id":ID,"sessionId":SESSION,"turnId":SESSION});
-    assert_eq!(next.executor.reservation(&other).unwrap()["status"], "conflict");
+    assert_eq!(
+        next.executor.reservation(&other).unwrap()["status"],
+        "conflict"
+    );
     let result: Value = serde_json::from_slice(&next.executor.output(terminal)).unwrap();
     assert_eq!(result["type"], "exec.error");
 }

@@ -203,9 +203,7 @@ fn runner_key(turn: &Value, exclusions: &Value) -> String {
 #[test]
 fn concurrent_runner_proofs_are_bound_to_command_and_exclusions() {
     let mut executor = Executor::new(None);
-    let request = |cmd: &str, roots: &[&str]| {
-        json!({"turn":{"adapterKind":"omp","command":cmd},"runnerExclusions":roots})
-    };
+    let request = |cmd: &str, roots: &[&str]| json!({"turn":{"adapterKind":"omp","command":cmd},"runnerExclusions":roots});
     for (command, root) in [("/one", "/a"), ("/two", "/b"), ("/one", "/c")] {
         let req = request(command, &[root, "/common"]);
         executor.tool_proofs.insert(
@@ -405,7 +403,10 @@ let mut proof=json!({"pipe":config.current(),"pty":pty,"processTree":if cfg!(win
         let kind = turn["adapterKind"].as_str()?;
         self.tool_proofs
             .get(kind)
-            .or_else(|| self.tool_proofs.get(&runner_key(turn, &req["runnerExclusions"])))
+            .or_else(|| {
+                self.tool_proofs
+                    .get(&runner_key(turn, &req["runnerExclusions"]))
+            })
             .filter(|proof| proof.when.elapsed() < TOOL_PROOF_TTL)
     }
 
@@ -442,7 +443,8 @@ let mut proof=json!({"pipe":config.current(),"pty":pty,"processTree":if cfg!(win
                 if let Some(check) = self.pending_check.take()
                     && let Ok(proofs) = check.join()
                 {
-                    self.tool_proofs.retain(|_, p| p.when.elapsed() < TOOL_PROOF_TTL);
+                    self.tool_proofs
+                        .retain(|_, p| p.when.elapsed() < TOOL_PROOF_TTL);
                     if !proofs.is_empty() && self.tool_proofs.len() >= 32 {
                         let oldest = self.tool_proofs.iter().min_by_key(|(_, p)| p.when).unwrap();
                         let key = oldest.0.clone();
