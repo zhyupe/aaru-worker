@@ -724,7 +724,7 @@ fn execute(
             if stop.load(Ordering::Acquire) || !cfg.live(req) {
                 return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
             }
-            let _pins = cfg.pin_turn(&work, &req)?;
+            let _pins = cfg.pin_turn(&work, req)?;
             let _root = identity::session_directory(&work)?;
             if initialize {
                 *effects = true;

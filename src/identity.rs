@@ -294,19 +294,33 @@ impl Entry {
     }
 }
 
-pub(crate) fn read_transcript(path: &Path, limit: u64) -> io::Result<String> {
+fn transcript(path: &Path) -> io::Result<CheckedPath> {
     let dir = Directory::open(
         path.parent().ok_or(io::ErrorKind::InvalidInput)?.to_owned(),
         false,
     )?;
-    let file = CheckedPath::inspect(
+    CheckedPath::inspect(
         dir,
         path.file_name()
             .ok_or(io::ErrorKind::InvalidInput)?
             .to_owned(),
         false,
-    )?;
-    file.read(limit)
+    )
+}
+
+pub(crate) fn read_transcript(path: &Path, limit: u64) -> io::Result<String> {
+    transcript(path)?.read(limit)
+}
+
+pub(crate) fn read_transcript_header<T>(
+    path: &Path,
+    parse: impl FnOnce(&File) -> io::Result<T>,
+) -> io::Result<T> {
+    let path = transcript(path)?;
+    let file = path.open()?;
+    let result = parse(&file)?;
+    path.verify()?;
+    Ok(result)
 }
 
 #[cfg(windows)]

@@ -108,6 +108,33 @@ fn agy_sqlite(home: &Path, cwd: &Path, vendor: &str) -> io::Result<()> {
     clean()
 }
 
+// OMP appends the entire conversation after a fixed header. Bound the
+// header itself, without loading or imposing a size limit on the messages.
+fn omp_header(path: &Path) -> io::Result<Value> {
+    use std::io::{BufRead, BufReader, Read};
+    const HEADER_LIMIT: u64 = 64 * 1024;
+    identity::read_transcript_header(path, |file| {
+        let mut input = BufReader::new(file).take(HEADER_LIMIT + 1);
+        let mut line = || -> io::Result<Value> {
+            let mut text = String::new();
+            input.read_line(&mut text)?;
+            check(input.limit() > 0)?;
+            Ok(serde_json::from_str(&text)?)
+        };
+        let first = line()?;
+        // A mutable title can precede the header. Never search later records.
+        if first["type"] == "title" {
+            let session = line()?;
+            check(session["type"] == "session")?;
+            Ok(session)
+        } else {
+            // Older files have no type discriminator.
+            check(first.get("type").is_none() || first["type"] == "session")?;
+            Ok(first)
+        }
+    })
+}
+
 // Never accept a caller-selected archive or scan arbitrary directories.
 // Old local CLIs wrote JSON transcripts under the service account. Require
 // both the native conversation id and the original task cwd in the header.
@@ -184,21 +211,15 @@ fn verify_native(req: &Value, kind: &str, vendor: &str) -> io::Result<()> {
                 use std::os::unix::fs::MetadataExt;
                 check(path.symlink_metadata()?.uid() == rustix::process::geteuid().as_raw())?;
             }
-            let text = identity::read_transcript(&path, LIMIT as u64)?;
-            let header: Value = if name.ends_with(".jsonl") {
-                let mut lines = text.lines();
-                let first: Value = serde_json::from_str(lines.next().unwrap_or(""))?;
-                // OMP can reserve the first line for a mutable title. Only the
-                // immediately following session header can establish identity.
-                if kind == "omp" && first["type"] == "title" {
-                    let session: Value = serde_json::from_str(lines.next().unwrap_or(""))?;
-                    check(session["type"] == "session")?;
-                    session
-                } else {
-                    first
-                }
+            let header: Value = if kind == "omp" && name.ends_with(".jsonl") {
+                omp_header(&path)?
             } else {
-                serde_json::from_str(&text)?
+                let text = identity::read_transcript(&path, LIMIT as u64)?;
+                if name.ends_with(".jsonl") {
+                    serde_json::from_str(text.lines().next().unwrap_or(""))?
+                } else {
+                    serde_json::from_str(&text)?
+                }
             };
             let meta = if kind == "codex" {
                 check(header["type"] == "session_meta")?;
@@ -380,6 +401,27 @@ fn omp_history_requires_matching_task_directory_and_id() {
     )
     .unwrap();
     verify_native(&req, "omp", &vendor).unwrap();
+    // A long conversation must not turn a verified header into lost history.
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(LIMIT as u64 + 1)
+        .unwrap();
+    verify_native(&req, "omp", &vendor).unwrap();
+    fs::write(&path, format!("{title}\n{session}\n")).unwrap();
+    let alias = dir.join(format!("copy-{vendor}.jsonl"));
+    fs::copy(&path, &alias).unwrap();
+    assert!(verify_native(&req, "omp", &vendor).is_err());
+    fs::remove_file(alias).unwrap();
+    fs::write(&path, format!("{}{}\n", " ".repeat(65536), session)).unwrap();
+    assert!(verify_native(&req, "omp", &vendor).is_err());
+    fs::write(
+        &path,
+        format!("{}\n", json!({"type":"message","id":vendor,"cwd":cwd})),
+    )
+    .unwrap();
+    assert!(verify_native(&req, "omp", &vendor).is_err());
     for other in [
         json!({"type":"session","id":vendor,"cwd":dir}),
         json!({"type":"session","id":sid,"cwd":cwd}),
