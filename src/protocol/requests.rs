@@ -5,6 +5,8 @@ use regex::Regex;
 use std::sync::LazyLock;
 use uuid::Uuid;
 
+mod storage;
+
 fn guid(s: &str) -> bool {
     s.len() == 36 && Uuid::try_parse(s).is_ok()
 }
@@ -154,16 +156,20 @@ fn branch(v: &Json) -> bool {
     })
 }
 
-fn repo(v: &Json) -> bool {
+fn repo_slug(v: &Json) -> bool {
     static SLUG: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9-]{0,127}$").unwrap());
+    text(v).is_some_and(|s| SLUG.is_match(&s))
+}
+
+fn repo(v: &Json) -> bool {
     let Some([Some(slug), Some(dir), Some(base), read, standalone]) = strict(
         v,
         ["repoSlug", "sourceDir", "baseBranch", "read", "standalone"],
     ) else {
         return false;
     };
-    text(slug).is_some_and(|s| SLUG.is_match(&s))
+    repo_slug(slug)
         && absolute(dir)
         && branch(base)
         && read.is_none_or(literal_true)
@@ -250,6 +256,7 @@ pub(super) enum Refusal {
     Invalid,
     Forbidden,
     Retired,
+    Storage,
 }
 
 fn additional_repo(v: &Json) -> bool {
@@ -519,6 +526,13 @@ fn operation(v: &Json, key: &str, valid: fn(&Json) -> bool) -> bool {
 }
 
 pub(super) fn task(kind: &str, v: &Json) -> Option<Refusal> {
+    if let Some(valid) = storage::validate(kind, v) {
+        return Some(if valid {
+            Refusal::Storage
+        } else {
+            Refusal::Invalid
+        });
+    }
     if matches!(kind, "task.git" | "task.repository" | "task.merge")
         && let Some([Some(command)]) = loose(v, ["command"])
         && repository::retired(kind, command)

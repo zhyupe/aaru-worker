@@ -10,6 +10,8 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 mod reports;
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) mod storage;
 mod triage;
 
 pub(crate) use triage::TriageHistory;
