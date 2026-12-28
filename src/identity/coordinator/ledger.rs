@@ -118,7 +118,9 @@ impl Ledger {
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(db_err)?;
-        db.busy_timeout(Duration::from_secs(2)).map_err(db_err)?;
+        // A short reader can outlast a commit under load. Stay below the
+        // server's 10 s receipt deadline without retrying a recorded frame.
+        db.busy_timeout(Duration::from_secs(8)).map_err(db_err)?;
         db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;").map_err(db_err)?;
         let mode: String = db
             .query_row("PRAGMA journal_mode", [], |r| r.get(0))
@@ -224,6 +226,10 @@ impl Ledger {
 }
 
 impl Coordinator {
+    pub(crate) fn prepare_turns(&self, records: &Path, node: &str) -> io::Result<()> {
+        self.store_for(records, node).map(|_| ())
+    }
+
     fn store_for(&self, records: &Path, node: &str) -> io::Result<&Ledger> {
         let origin = records
             .file_name()
@@ -232,11 +238,90 @@ impl Coordinator {
         let owner = hash(serde_json::to_vec(&(&self.domain, origin, node))?);
         let ledger = self
             .ledger
-            .get_or_init(|| Ledger::open(&self.root, owner.clone()))
+            .get_or_init(|| {
+                let ledger = Ledger::open(&self.root, owner.clone())?;
+                self.publish_reaped_failures(records, &ledger)?;
+                Ok(ledger)
+            })
             .as_ref()
             .map_err(|_| io::ErrorKind::InvalidData)?;
         require(ledger.owner == owner)?;
         Ok(ledger)
+    }
+    // Older pipes returned WouldBlock after durably recording an unknown
+    // result and reaping the process. Publish that same failure, never a
+    // success. An unfinished writer or a different resource stays fenced.
+    fn publish_reaped_failures(&self, records: &Path, ledger: &Ledger) -> io::Result<()> {
+        let pending: BTreeMap<_, _> = {
+            let state = self.state.lock().map_err(|_| io::ErrorKind::Other)?;
+            state
+                .receipts
+                .iter()
+                .filter(|(id, row)| {
+                    row.phase == Phase::Unknown
+                        && row.generation < self.generation
+                        && row.intent.digest == "workspace-write"
+                        && row.result.is_none()
+                        && row.intent.paths.len() > 1
+                        && row
+                            .intent
+                            .paths
+                            .contains(&records.join("executions").join(id))
+                })
+                .map(|(id, row)| (id.clone(), row.generation))
+                .collect()
+        };
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let failures = ledger.transaction(|tx| {
+            let mut stmt = tx.prepare(
+                "SELECT turn, session, generation, result, result_digest, supervisor
+                 FROM turns WHERE owner=? AND generation<? AND seq>0 AND cancelled=0
+                 AND acknowledged=0 AND reaped=supervisor AND result_digest IS NOT NULL
+                 AND length(result) BETWEEN 1 AND 512",
+            )?;
+            let mut rows = stmt.query(params![ledger.owner, self.generation])?;
+            let mut verified = BTreeMap::new();
+            while let Some(row) = rows.next()? {
+                let body: Vec<u8> = row.get(3)?;
+                let Ok(reply) = decode(&body) else { continue };
+                let Some(id) = reply["id"].as_str() else { continue };
+                if pending.get(id) != Some(&row.get::<_, u64>(2)?) {
+                    continue;
+                }
+                let turn: String = row.get(0)?;
+                let session: String = row.get(1)?;
+                let expected = serde_json::json!({
+                    "id": id, "turnId": turn, "sessionId": session, "type": "exec.error",
+                    "code": "WORKER_RESULT_UNKNOWN", "status": 409, "message": "Worker execution failed"
+                });
+                if reply != expected
+                    || Uuid::try_parse(&row.get::<_, String>(5)?).is_err()
+                    || hash(&body) != row.get::<_, String>(4)?
+                {
+                    continue;
+                }
+                // Request IDs are distinct from turn IDs. Verify both ends.
+                let first: Option<Vec<u8>> = tx.query_row(
+                    "SELECT body FROM events WHERE owner=? AND turn=? AND seq=1",
+                    params![ledger.owner, turn], |r| r.get(0),
+                ).optional()?;
+                if let Some(start) = first.and_then(|bytes| decode(&bytes).ok())
+                    && start["type"] == "exec.started"
+                    && start["turnId"] == turn
+                    && start["sessionId"] == session
+                    && start["id"] == id
+                {
+                    verified.insert(id.to_owned(), reply);
+                }
+            }
+            Ok(verified)
+        })?;
+        for (id, reply) in failures {
+            self.complete(&id, Phase::Published, Some(reply))?;
+        }
+        Ok(())
     }
     // An earlier coordinator may have closed a read pipe but failed to
     // persist its terminal frame. Retire only the old transport. Never
@@ -310,6 +395,72 @@ impl Coordinator {
         })
     }
 
+    // An empty lookup is never evidence. Under the generation lock, reserve
+    // both identities before returning an explicit pre-launch cancellation.
+    fn cancel_unstarted(
+        &self,
+        records: &Path,
+        node: &str,
+        ledger: &Ledger,
+        session: &str,
+        turn: &str,
+        cancel: &CancelUnstarted,
+    ) -> io::Result<()> {
+        if cancel.instance != ledger.instance
+            || cancel.generation == 0
+            || cancel.generation >= self.generation
+        {
+            return Ok(());
+        }
+        let id = Uuid::try_parse(&cancel.request_id).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let vacant = ledger.transaction(|tx| {
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turns WHERE owner=?1 AND session=?2 AND generation<=?3
+                     AND seq>0 AND reaped=supervisor AND result_digest IS NOT NULL)
+                  AND NOT EXISTS(SELECT 1 FROM turns WHERE owner=?1
+                     AND (turn=?4 OR (session=?2 AND result_digest IS NULL)))",
+                params![ledger.owner, session, cancel.generation, turn],
+                |r| r.get::<_, bool>(0),
+            )
+        })?;
+        if !vacant {
+            return Ok(());
+        }
+        if self
+            .state
+            .lock()
+            .map_err(|_| io::ErrorKind::Other)?
+            .receipts
+            .contains_key(&id.to_string())
+        {
+            return Ok(());
+        }
+        // The workspace reservation also rejects a late exec.start using
+        // this request ID. A fresh wire ID cannot reuse the cancelled turn.
+        self.workspace_with_kind(
+            "cancel-unstarted",
+            id,
+            format!("{session}:{turn}"),
+            &AtomicBool::new(false),
+            || Ok(vec![records.join("executions").join(id.to_string())]),
+            || {
+                let request = serde_json::json!({
+                    "type": "cancel-unstarted", "id": cancel.request_id,
+                    "sessionId": session, "turnId": turn
+                });
+                let row = self.begin_turn(records, node, &request)?;
+                let reply = serde_json::json!({
+                    "type": "exec.error", "id": cancel.request_id,
+                    "sessionId": session, "turnId": turn, "status": 409,
+                    "code": "WORKER_TURN_CANCELLED", "message": "Unstarted dispatch cancelled"
+                });
+                row.finish(&reply, true)?;
+                Ok(reply)
+            },
+        )?;
+        Ok(())
+    }
+
     /// Query one durable event at a time. The new wire id never enters the lookup.
     pub(crate) fn recover(
         &self,
@@ -322,7 +473,11 @@ impl Coordinator {
         let turn = lookup.turn_id.to_ascii_lowercase();
         let session = lookup.session_id.to_ascii_lowercase();
         if lookup.ack.is_none() && lookup.after == Some(0) {
-            self.retire_interrupted_reader(records, ledger, &session, &turn)?;
+            if let Some(cancel) = &lookup.cancel_unstarted {
+                self.cancel_unstarted(records, node, ledger, &session, &turn, cancel)?;
+            } else {
+                self.retire_interrupted_reader(records, ledger, &session, &turn)?;
+            }
         }
         ledger.transaction(|tx| {
             let mut stmt=tx.prepare_cached(
@@ -750,6 +905,7 @@ mod tests {
                 turn_id: turn,
                 after: Some(0),
                 ack: None,
+                cancel_unstarted: None,
             };
             assert!(
                 c.recover(&records, "node", &lookup).unwrap().unwrap()["resultDigest"].is_null()
@@ -803,6 +959,223 @@ mod tests {
         );
         req["sessionId"] = json!(Uuid::new_v4().to_string());
         assert!(c.begin_turn(&records, "node", &req).is_ok());
+    }
+
+    #[test]
+    fn cancel_only_unreserved_dispatches_from_an_earlier_instance_generation() {
+        for scenario in [
+            "clean",
+            "reserved",
+            "wrong-instance",
+            "current",
+            "admitted",
+            "new-session",
+            "different-turn",
+        ] {
+            let (_tmp, root, records, req) = fixture();
+            let prior = Coordinator::open(root.clone()).unwrap();
+            let mut old = req.clone();
+            old["turnId"] = json!(Uuid::new_v4().to_string());
+            old["id"] = json!(Uuid::new_v4().to_string());
+            if scenario == "new-session" {
+                old["sessionId"] = json!(Uuid::new_v4().to_string());
+            }
+            let t = prior.begin_turn(&records, "node", &old).unwrap();
+            t.event(&json!({"type":"exec.started"})).unwrap();
+            t.finish(&json!({"type":"exec.done"}), false).unwrap();
+            let instance = t.ledger.instance.clone();
+            if scenario == "reserved" {
+                let id = Uuid::parse_str(req["id"].as_str().unwrap()).unwrap();
+                let run = prior.workspace(
+                    id,
+                    "scope".into(),
+                    &AtomicBool::new(false),
+                    || Ok(vec![records.join("executions").join(id.to_string())]),
+                    || Err(io::ErrorKind::WouldBlock.into()),
+                );
+                assert!(run.is_err());
+            }
+            if scenario == "admitted" || scenario == "different-turn" {
+                let mut active = req.clone();
+                if scenario == "different-turn" {
+                    active["turnId"] = json!(Uuid::new_v4().to_string());
+                }
+                prior.begin_turn(&records, "node", &active).unwrap();
+            }
+            drop(prior);
+            let c = Coordinator::open(root.clone()).unwrap();
+            let mut lookup = json!({"turnId":req["turnId"],"sessionId":req["sessionId"],"after":0});
+            let query = |value: Value| {
+                c.recover(&records, "node", &serde_json::from_value(value).unwrap())
+                    .unwrap()
+            };
+            let before = query(lookup.clone());
+            lookup["cancelUnstarted"] = json!({
+                "requestId":req["id"],"instance":if scenario=="wrong-instance"{Uuid::new_v4().to_string()}else{instance},
+                "generation":if scenario=="current"{2}else{1},
+            });
+            let after = query(lookup.clone());
+            if scenario != "clean" {
+                assert_eq!(before, after, "{scenario}");
+                assert_eq!(
+                    query(json!({"turnId":req["turnId"],"sessionId":req["sessionId"],"after":0})),
+                    before
+                );
+                continue;
+            }
+            assert!(before.is_none());
+            let page = after.unwrap();
+            assert_eq!(page["result"]["code"], "WORKER_TURN_CANCELLED");
+            assert_eq!(page["result"]["id"], req["id"]);
+            assert_eq!(page["generation"], 2);
+            assert_eq!(page["lastSeq"], 0);
+            assert_eq!(page["cancelled"], true);
+            assert_eq!(page["inputDigest"], "");
+            assert!(page["reaped"].is_string());
+            assert_eq!(query(lookup.clone()), Some(page.clone()));
+            assert!(c.begin_turn(&records, "node", &req).is_err());
+            let id = Uuid::parse_str(req["id"].as_str().unwrap()).unwrap();
+            assert!(
+                c.workspace(
+                    id,
+                    "scope".into(),
+                    &AtomicBool::new(false),
+                    || Ok(vec![records.join("executions").join(id.to_string())]),
+                    || panic!("late dispatch")
+                )
+                .is_err()
+            );
+            drop(c);
+            let restarted = Coordinator::open(root).unwrap();
+            let mut retry = req.clone();
+            retry["id"] = json!(Uuid::new_v4().to_string());
+            assert!(restarted.begin_turn(&records, "node", &retry).is_err());
+            lookup.as_object_mut().unwrap().remove("cancelUnstarted");
+            assert_eq!(
+                restarted
+                    .recover(&records, "node", &serde_json::from_value(lookup).unwrap())
+                    .unwrap(),
+                Some(page)
+            );
+        }
+    }
+    #[test]
+    fn only_a_matching_reaped_writer_releases_paths_without_replaying() {
+        for case in [
+            "reaped",
+            "pending",
+            "reader",
+            "foreign",
+            "altered",
+            "supervisor",
+            "unstarted",
+            "generation",
+            "cancelled",
+            "other_error",
+        ] {
+            let (_tmp, root, records, req) = fixture();
+            let c = Coordinator::open(root.clone()).unwrap();
+            let id = req["id"].as_str().unwrap();
+            let key = Uuid::parse_str(id).unwrap();
+            let path = records.join("repository");
+            let paths = || Ok(vec![records.join("executions").join(id), path.clone()]);
+            let stop = AtomicBool::new(false);
+            let kind = if case == "reader" {
+                "workspace"
+            } else {
+                "workspace-write"
+            };
+            let error = json!({
+                "id":id,"type":"exec.error","turnId":req["turnId"],"sessionId":req["sessionId"],
+                "code":"WORKER_RESULT_UNKNOWN","status":409,"message":"Worker execution failed"
+            });
+            // A previous Worker persisted the final failure but returned WouldBlock
+            // to its workspace coordinator even after closing the supervisor.
+            c.workspace_with_kind(kind, key, "scope".into(), &stop, paths, || {
+                let t = c.begin_turn(&records, "node", &req)?;
+                if case != "unstarted" {
+                    let mut start = json!({
+                        "id":id, "type":"exec.started", "turnId":req["turnId"], "sessionId":req["sessionId"]
+                    });
+                    if case == "foreign" {
+                        start["turnId"] = json!(Uuid::new_v4().to_string());
+                    }
+                    t.event(&start)?;
+                }
+                if case != "pending" {
+                    let mut result = error.clone();
+                    if case == "other_error" {
+                        result["code"] = json!("WORKER_TIMEOUT");
+                    }
+                    t.finish(&result, case == "cancelled")?;
+                }
+                let sql = match case {
+                    "altered" => Some("UPDATE turns SET result_digest='changed'"),
+                    "supervisor" => Some("UPDATE turns SET reaped='other'"),
+                    "generation" => Some("UPDATE turns SET generation=generation+1"),
+                    _ => None,
+                };
+                if let Some(sql) = sql {
+                    t.ledger.transaction(|tx| tx.execute(sql, []))?;
+                }
+                Err(io::ErrorKind::WouldBlock.into())
+            }).unwrap_err();
+            drop(c);
+            let c = Coordinator::open(root).unwrap();
+            c.prepare_turns(&records, "node").unwrap();
+            let replay = c.workspace_with_kind(kind, key, "scope".into(), &stop, paths, || {
+                panic!("replayed previous write")
+            });
+            let next = c.workspace(
+                Uuid::new_v4(),
+                "new".into(),
+                &stop,
+                || Ok(vec![path.clone()]),
+                || Ok(json!("next")),
+            );
+            if case == "reaped" {
+                assert_eq!(replay.unwrap(), error);
+                assert_eq!(next.unwrap(), "next");
+                assert!(c.begin_turn(&records, "node", &req).is_err());
+            } else {
+                assert_eq!(
+                    replay.unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock,
+                    "{case}"
+                );
+                assert_eq!(
+                    next.unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock,
+                    "{case}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn transient_reader_does_not_drop_or_duplicate_a_frame() {
+        let (_tmp, root, records, req) = fixture();
+        let c = Coordinator::open(root).unwrap();
+        let turn = c.begin_turn(&records, "node", &req).unwrap();
+        let reader = Connection::open(turn.ledger.dir.join("turns.sqlite")).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT seq FROM turns;")
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2100));
+            reader.execute_batch("ROLLBACK").unwrap();
+            reader
+        });
+        let frame = turn.event(&json!({"type":"exec.output","seq":0}));
+        let db = release.join().unwrap();
+        frame.unwrap();
+        let state: (i64, i64) = db
+            .query_row(
+                "SELECT seq,(SELECT count(*) FROM events) FROM turns",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, (1, 1));
     }
     #[test]
     fn busy_rollback_preserves_exit_journal_and_other_sessions() {
@@ -880,6 +1253,7 @@ mod tests {
             session_id: req["sessionId"].as_str().unwrap().into(),
             turn_id: req["turnId"].as_str().unwrap().into(),
             ack: None,
+            cancel_unstarted: None,
             after: Some(1),
         };
         let query = |c: &Coordinator, q: &Recovery| c.recover(&records, "node", q).unwrap();
@@ -946,6 +1320,14 @@ pub(crate) struct Recovery {
     pub session_id: String,
     pub after: Option<u64>,
     pub ack: Option<ReceiptAck>,
+    pub cancel_unstarted: Option<CancelUnstarted>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct CancelUnstarted {
+    pub request_id: String,
+    pub instance: String,
+    pub generation: u64,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

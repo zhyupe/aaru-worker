@@ -341,6 +341,7 @@ pub fn respond(
                         probe["modelProbeVersions"] == serde_json::json!([1]),
                         probe["runnerProbeVersions"] == serde_json::json!([1]),
                         probe["historyResetVersions"] == serde_json::json!([1]),
+                        probe["prelaunchCancelVersions"] == serde_json::json!([1]),
                     ),
                     (
                         probe["workspaceUsageV1"] == true,
@@ -403,20 +404,30 @@ pub fn respond(
             || !requests::uuid(&lookup.session_id)
             || !requests::uuid(&lookup.turn_id)
             || (lookup.ack.is_some() && lookup.after.is_some())
+            || lookup.cancel_unstarted.as_ref().is_some_and(|cancel| {
+                !executor.prelaunch_cancel
+                    || lookup.after != Some(0)
+                    || !requests::uuid(&cancel.request_id)
+                    || !requests::uuid(&cancel.instance)
+                    || cancel.generation == 0
+            })
         {
             return Err(INVALID_MESSAGE);
         }
-        let cfg = config.ok_or(INVALID_MESSAGE)?;
-        let status = cfg
-            .coordinator()
-            .and_then(|c| c.recover(&cfg.records, &cfg.node_id, lookup));
-        let payload = match status {
-            Ok(Some(status)) if cfg.current() => status,
-            _ => serde_json::Value::Null,
+        config.ok_or(INVALID_MESSAGE)?;
+        let reply = serde_json::json!({"type":"turn.recovered","id":id,"turnId":lookup.turn_id,"sessionId":lookup.session_id,"status":null});
+        if lookup
+            .cancel_unstarted
+            .as_ref()
+            .is_some_and(|cancel| executor.active(&cancel.request_id))
+        {
+            return encode(reply);
+        }
+        return match executor.request_recovery(reply, q.lookup) {
+            Ok(()) => Ok(None),
+            // No evidence is available if the bounded reader cannot accept this lookup.
+            Err(empty) => encode(empty),
         };
-        return encode(
-            serde_json::json!({"type":"turn.recovered","id":id,"turnId":lookup.turn_id,"sessionId":lookup.session_id,"status":payload}),
-        );
     }
     #[cfg(any(windows, target_os = "linux"))]
     if (executor.execution_v2 || executor.has_pipe(id))

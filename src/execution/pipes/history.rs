@@ -50,6 +50,64 @@ fn allowed(kind: &str, path: &str) -> bool {
             Some("settings.json" | "auth.json" | "config.json" | "credentials.json" | "mcp.json")
         )
 }
+// agy stores the workspace association in its index, not in the transcript.
+fn agy_sqlite(home: &Path, cwd: &Path, vendor: &str) -> io::Result<()> {
+    use rusqlite::{Connection, OpenFlags};
+    use url::Url;
+    let id = Uuid::try_parse(vendor).map_err(|_| io::ErrorKind::InvalidInput)?;
+    check(id.to_string() == vendor)?;
+    let root = home.join(".gemini/antigravity-cli");
+    let index = root.join("conversation_summaries.db");
+    let transcript = root.join("conversations").join(format!("{id}.db"));
+    for path in [&index, &transcript] {
+        let meta = path.symlink_metadata()?;
+        check(meta.is_file() && meta.len() > 0 && identity::canonical(path)? == *path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            check(
+                meta.uid() == rustix::process::geteuid().as_raw()
+                    && meta.nlink() == 1
+                    && meta.mode() & 0o022 == 0,
+            )?;
+        }
+    }
+    let mut header = [0; 16];
+    std::io::Read::read_exact(&mut fs::File::open(&transcript)?, &mut header)?;
+    check(&header == b"SQLite format 3\0")?;
+    // No sidecars or locks on the CLI's live store. A pending journal could
+    // contain a newer binding, so fall back to a fresh conversation.
+    let clean = || -> io::Result<()> {
+        for ext in ["db-wal", "db-journal"] {
+            check(!index.with_extension(ext).try_exists()?)?;
+        }
+        Ok(())
+    };
+    clean()?;
+    let mut uri = Url::from_file_path(&index).map_err(|_| io::ErrorKind::InvalidInput)?;
+    uri.set_query(Some("immutable=1"));
+    let db = Connection::open_with_flags(
+        uri.as_str(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(io::Error::other)?;
+    let workspaces: String = db
+        .query_row(
+            "SELECT workspace_uris FROM conversation_summaries WHERE conversation_id=?1
+         AND nesting_depth=0 AND parent_conversation_id='' AND non_top_level=0
+         AND killed=0 AND status='CASCADE_RUN_STATUS_IDLE' AND length(workspace_uris)<=8192",
+            [vendor],
+            |row| row.get(0),
+        )
+        .map_err(io::Error::other)?;
+    let paths: Vec<String> = serde_json::from_str(&workspaces)?;
+    let expected = Url::from_file_path(cwd).map_err(|_| io::ErrorKind::InvalidInput)?;
+    check(paths.len() == 1 && paths[0] == expected.as_str())?;
+    clean()
+}
+
 // Never accept a caller-selected archive or scan arbitrary directories.
 // Old local CLIs wrote JSON transcripts under the service account. Require
 // both the native conversation id and the original task cwd in the header.
@@ -63,6 +121,15 @@ fn verify_native(req: &Value, kind: &str, vendor: &str) -> io::Result<()> {
         .as_str()
         .ok_or(io::ErrorKind::InvalidInput)?;
     let user = std::env::home_dir().ok_or(io::ErrorKind::NotFound)?;
+    if kind == "antigravity"
+        && Uuid::try_parse(vendor).is_ok()
+        && user
+            .join(".gemini/antigravity-cli/conversations")
+            .join(format!("{vendor}.db"))
+            .try_exists()?
+    {
+        return agy_sqlite(&user, &cwd, vendor);
+    }
     let mut pending = Vec::new();
     if kind == "omp" {
         pending.push((
@@ -235,6 +302,60 @@ impl History {
             task,
             fresh: false,
         }))
+    }
+}
+
+#[test]
+fn agy_history_is_bound_to_the_exact_top_level_workspace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = identity::canonical(tmp.path()).unwrap();
+    let cwd = home.join("a task");
+    let root = home.join(".gemini/antigravity-cli");
+    fs::create_dir_all(root.join("conversations")).unwrap();
+    let id = Uuid::new_v4().to_string();
+    let uri = url::Url::from_file_path(&cwd).unwrap();
+    let index = root.join("conversation_summaries.db");
+    let db = rusqlite::Connection::open(&index).unwrap();
+    db.execute_batch("CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY,workspace_uris TEXT,nesting_depth INTEGER,parent_conversation_id TEXT,non_top_level INTEGER,killed INTEGER,status TEXT)").unwrap();
+    db.execute(
+        "INSERT INTO conversation_summaries VALUES (?, ?, 0, '', 0, 0,'CASCADE_RUN_STATUS_IDLE')",
+        [&id, &json!([uri.as_str()]).to_string()],
+    )
+    .unwrap();
+    let test = || agy_sqlite(&home, &cwd, &id);
+    assert!(test().is_err());
+    let file = root.join("conversations").join(format!("{id}.db"));
+    fs::write(&file, b"data").unwrap();
+    #[cfg(unix)]
+    for p in [&file, &index] {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(p, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert!(test().is_err());
+    fs::write(&file, b"SQLite format 3\0").unwrap();
+    test().unwrap();
+    fs::write(index.with_extension("db-wal"), b"unsettled").unwrap();
+    assert!(test().is_err());
+    fs::remove_file(index.with_extension("db-wal")).unwrap();
+    assert!(agy_sqlite(&home, &home, &id).is_err());
+    assert!(agy_sqlite(&home, &cwd, "../wrong").is_err());
+    for stmt in ["nested", "running", "multi", "wrong"] {
+        let (depth, status, paths) = match stmt {
+            "nested" => (1, "IDLE", json!([uri.as_str()])),
+            "running" => (0, "RUNNING", json!([uri.as_str()])),
+            "multi" => (0, "IDLE", json!([uri.as_str(), uri.as_str()])),
+            _ => (0, "IDLE", json!(["file:///other"])),
+        };
+        db.execute(
+            "UPDATE conversation_summaries SET nesting_depth=?,status=?,workspace_uris=?",
+            rusqlite::params![
+                depth,
+                format!("CASCADE_RUN_STATUS_{status}"),
+                paths.to_string()
+            ],
+        )
+        .unwrap();
+        assert!(test().is_err());
     }
 }
 

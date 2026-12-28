@@ -1,28 +1,30 @@
-//! OMP RPC repeats the entire in-progress message twice per delta.
-//! Keep the delta and metadata, including any diagnostics, for the adapter.
+//! Bound repeated OMP RPC snapshots without losing deltas, tool output or diagnostics.
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Read};
 
 const FRAME_LIMIT: usize = 512 * 1024;
 const SNAPSHOT_LIMIT: usize = 16 * 1024 * 1024;
 
-// OMP writes the event type first. Only read past the transport limit
-// for events with a known redundant snapshot, never for arbitrary stdout.
+// OMP writes the event type first, or the request ID for an RPC reply.
+// Only read past the transport limit for known redundant snapshots.
 fn has_snapshot(line: &[u8]) -> bool {
-    matches!(
-        line.strip_prefix(br#"{"type":""#)
-            .and_then(|rest| rest.split(|&b| b == b'"').next()),
-        Some(
-            b"agent_end"
-                | b"tool_stream_update"
-                | b"tool_execution_update"
-                | b"tool_execution_end"
-                | b"message_update"
-                | b"message_start"
-                | b"message_end"
-                | b"turn_end"
+    line.starts_with(br#"{"id":"get_state","type":"response","command":"get_state""#)
+        || matches!(
+            line.strip_prefix(br#"{"type":""#)
+                .and_then(|rest| rest.split(|&b| b == b'"').next()),
+            Some(
+                b"agent_end"
+                    | b"tool_stream_update"
+                    | b"tool_execution_update"
+                    | b"tool_execution_end"
+                    | b"message_update"
+                    | b"message_start"
+                    | b"message_end"
+                    | b"turn_end"
+            )
         )
-    )
 }
 
 fn remove_trace(result: &mut Value) {
@@ -31,13 +33,46 @@ fn remove_trace(result: &mut Value) {
     }
 }
 
+// OMP repeats tool output in both message events and again in turn_end.
+// Only elide content already sent by this stream, with the same call ID.
+fn result_key(id: &Value, result: &Value) -> Option<[u8; 32]> {
+    let id = id.as_str().filter(|s| !s.is_empty())?;
+    let mut hash = Sha256::new();
+    serde_json::to_writer(
+        &mut hash,
+        &(id, result.get("content")?, result.get("details")),
+    )
+    .ok()?;
+    Some(hash.finalize().into())
+}
+
+fn trim_message(message: &mut Value, results: &VecDeque<[u8; 32]>, oversized: bool) {
+    if message["role"] == "assistant" {
+        if let Some(obj) = message.as_object_mut() {
+            obj.remove("providerPayload");
+            obj.remove("inputTransformations");
+        }
+    } else if message["role"] == "toolResult" {
+        if result_key(&message["toolCallId"], message).is_some_and(|key| results.contains(&key)) {
+            if let Some(obj) = message.as_object_mut() {
+                obj.remove("content");
+                obj.remove("details");
+            }
+        } else if oversized {
+            remove_trace(message);
+        }
+    }
+}
+
 struct OmpOutput<R> {
+    results: VecDeque<[u8; 32]>,
     input: BufReader<R>,
     pending: io::Cursor<Vec<u8>>,
 }
 
 pub(super) fn compact(source: impl Read) -> impl Read {
     OmpOutput {
+        results: VecDeque::new(),
         input: BufReader::new(source),
         pending: io::Cursor::default(),
     }
@@ -65,6 +100,7 @@ impl<R: Read> Read for OmpOutput<R> {
             if line.ends_with(b"\n")
                 && let Ok(mut frame) = serde_json::from_slice::<Value>(line)
             {
+                let oversized = line.len() > FRAME_LIMIT + 1;
                 if frame["type"] == "agent_end" {
                     if let Some(Value::Array(messages)) = frame.get_mut("messages") {
                         let last = messages
@@ -74,6 +110,7 @@ impl<R: Read> Read for OmpOutput<R> {
                             .map(Value::take);
                         messages.clear();
                         if let Some(mut last) = last {
+                            trim_message(&mut last, &self.results, oversized);
                             if let Some(obj) = last.as_object_mut() {
                                 obj.remove("content");
                             }
@@ -111,34 +148,54 @@ impl<R: Read> Read for OmpOutput<R> {
                     let mut changed = false;
                     for path in ["/message", "/assistantMessageEvent/partial"] {
                         if let Some(Value::Object(snapshot)) = frame.pointer_mut(path) {
-                            changed |= snapshot.remove("content").is_some();
+                            // The final assistant message carries model and usage.
+                            for field in [
+                                "content",
+                                "usage",
+                                "model",
+                                "provider",
+                                "api",
+                                "timestamp",
+                                "credentialId",
+                                "providerPayload",
+                                "inputTransformations",
+                            ] {
+                                changed |= snapshot.remove(field).is_some();
+                            }
                         }
                     }
                     if !changed {
                         return self.pending.read(buf);
                     }
-                } else if line.len() > FRAME_LIMIT + 1 {
-                    // OMP copies the Bash trace into multiple result envelopes.
-                    // Preserve actual output, error flags and all other metadata.
-                    match frame["type"].as_str() {
-                        Some("tool_execution_end") => {
-                            if let Some(result) = frame.get_mut("result") {
-                                remove_trace(result);
-                            }
+                } else if frame["type"] == "response" && frame["command"] == "get_state" {
+                    if let Some(Value::Object(state)) = frame.get_mut("data") {
+                        state.remove("dumpTools");
+                        state.remove("systemPrompt");
+                    }
+                } else if frame["type"] == "tool_execution_end" {
+                    if let Some(key) = result_key(&frame["toolCallId"], &frame["result"]) {
+                        if self.results.len() == 128 {
+                            self.results.pop_front();
                         }
-                        Some("message_start" | "message_end") => {
-                            if let Some(message) = frame.get_mut("message")
-                                && message["role"] == "toolResult"
-                            {
-                                remove_trace(message);
-                            }
+                        self.results.push_back(key);
+                    }
+                    if !oversized {
+                        return self.pending.read(buf);
+                    }
+                    if let Some(result) = frame.get_mut("result") {
+                        remove_trace(result);
+                    }
+                } else if matches!(
+                    frame["type"].as_str(),
+                    Some("message_start" | "message_end" | "turn_end")
+                ) {
+                    if let Some(message) = frame.get_mut("message") {
+                        trim_message(message, &self.results, oversized);
+                    }
+                    if let Some(Value::Array(results)) = frame.get_mut("toolResults") {
+                        for result in results {
+                            trim_message(result, &self.results, oversized);
                         }
-                        Some("turn_end") => {
-                            if let Some(Value::Array(results)) = frame.get_mut("toolResults") {
-                                results.iter_mut().for_each(remove_trace);
-                            }
-                        }
-                        _ => return self.pending.read(buf),
                     }
                 } else {
                     return self.pending.read(buf);
@@ -210,6 +267,132 @@ mod tests {
         assert!(events.iter().all(|e| e["toolCallId"] == "a"));
         assert_eq!(events.last(), Some(&end));
         assert!(output.len() < 32000);
+    }
+
+    #[test]
+    fn long_turn_sends_each_tool_result_once_and_keeps_receipts() {
+        let mut input = String::new();
+        for n in 0..128 {
+            let result = json!({"content":[{"text":"x".repeat(32_768)}],"details":{"exitCode":2}});
+            let id = format!("tool-{n}");
+            let message = json!({"role":"toolResult","toolCallId":id,"isError":true,
+                "content":result["content"],"details":result["details"]});
+            for frame in [
+                json!({"type":"tool_execution_end","toolCallId":id,"isError":true,"result":result}),
+                json!({"type":"message_start","message":message}),
+                json!({"type":"message_end","message":message}),
+                json!({"type":"turn_end","toolResults":[message]}),
+            ] {
+                input.push_str(&format!("{frame}\n"));
+            }
+        }
+        assert!(input.len() > SNAPSHOT_LIMIT);
+        let output = drain(input).unwrap();
+        assert!(output.len() < 5 * 1024 * 1024);
+        assert_eq!(output.lines().count(), 512);
+        for (n, line) in output.lines().enumerate() {
+            let frame: Value = serde_json::from_str(line).unwrap();
+            let record = match n % 4 {
+                0 => {
+                    assert_eq!(
+                        frame["result"]["content"][0]["text"]
+                            .as_str()
+                            .unwrap()
+                            .len(),
+                        32_768
+                    );
+                    assert_eq!(frame["result"]["details"]["exitCode"], 2);
+                    &frame
+                }
+                3 => &frame["toolResults"][0],
+                _ => &frame["message"],
+            };
+            assert_eq!(record["toolCallId"], format!("tool-{}", n / 4));
+            assert_eq!(record["isError"], true);
+            assert!(record.get("content").is_none() && record.get("details").is_none());
+        }
+    }
+
+    #[test]
+    fn unpaired_or_changed_tool_results_are_preserved() {
+        let message =
+            json!({"role":"toolResult","toolCallId":"a","content":"out","details":{"exitCode":1}});
+        let end = json!({"type":"tool_execution_end","toolCallId":"a","result":{"content":"out","details":{"exitCode":1}}});
+        let mut input = format!(
+            "{}\n{end}\n",
+            json!({"type":"message_end","message":message})
+        );
+        for (field, change) in [
+            ("toolCallId", json!("b")),
+            ("content", json!("more")),
+            ("details", json!({"exitCode":2})),
+        ] {
+            let mut different = message.clone();
+            different[field] = change;
+            input.push_str(&format!(
+                "{}\n",
+                json!({"type":"message_start","message":different})
+            ));
+        }
+        assert_eq!(drain(input.clone()).unwrap(), input);
+    }
+
+    #[test]
+    fn oversized_state_compacts_known_snapshots_only() {
+        let data = "x".repeat(FRAME_LIMIT + 2);
+        let state = format!(
+            r#"{{"id":"get_state","type":"response","command":"get_state","success":true,"data":{{"sessionId":"s","dumpTools":"{data}","tokensPerSecond":1.2345678901234567}}}}"#
+        );
+        let output = drain(format!("{state}\n")).unwrap();
+        assert!(output.contains("1.2345678901234567"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&output).unwrap()["data"]["sessionId"],
+            "s"
+        );
+        for input in [
+            state.replace("get_state", "unknown"),
+            state.replace("dumpTools", "errorMessage"),
+        ] {
+            assert_eq!(drain(format!("{input}\n")), Err(Fault::OutputLimit));
+        }
+    }
+
+    #[test]
+    fn state_and_deltas_keep_session_identity_and_actual_errors() {
+        let metadata = "x".repeat(24000);
+        let state = json!({"type":"response","id":"get_state","command":"get_state","success":true,
+            "data":{"sessionId":"s","sessionFile":"path","isSettled":true,"messageCount":4,
+              "dumpTools":metadata,"systemPrompt":metadata,"model":{"id":"model"},"error":"test"}});
+        let msg = json!({"role":"assistant","model":"model","provider":"p","stopReason":"error",
+            "errorMessage":"failed","content":"answer","usage":{"total":11},"providerPayload":metadata,"inputTransformations":metadata});
+        let delta = json!({"type":"message_update","message":msg,
+            "assistantMessageEvent":{"type":"toolcall_delta","partial":msg,"delta":"arg"}});
+        let end = json!({"type":"message_end","message":msg});
+        let mut stream = format!("{state}\n{delta}\n").repeat(122);
+        stream.push_str(&format!("{end}\n"));
+        assert!(stream.len() > SNAPSHOT_LIMIT);
+        let output = drain(stream).unwrap();
+        assert!(output.len() < 100_000);
+        let events: Vec<Value> = output
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(events.len(), 245);
+        assert_eq!(
+            events[0]["data"],
+            json!({"sessionId":"s","sessionFile":"path","isSettled":true,
+            "messageCount":4,"model":{"id":"model"},"error":"test"})
+        );
+        assert_eq!(events[1]["assistantMessageEvent"]["delta"], "arg");
+        assert_eq!(events[1]["message"]["stopReason"], "error");
+        assert_eq!(events[1]["message"]["errorMessage"], "failed");
+        assert!(events[1]["message"].get("usage").is_none());
+        let last = &events.last().unwrap()["message"];
+        assert_eq!(last["model"], "model");
+        assert_eq!(last["provider"], "p");
+        assert_eq!(last["content"], "answer");
+        assert_eq!(last["usage"]["total"], 11);
+        assert_eq!(last["errorMessage"], "failed");
     }
 
     #[test]

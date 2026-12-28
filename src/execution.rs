@@ -200,6 +200,7 @@ pub struct Executor {
     pub qoder_pipe: bool,
     pub local_probe: bool,
     pub turn_recovery: bool,
+    pub prelaunch_cancel: bool,
     pub pty: bool,
     pub model_probe: bool,
     pub local_pty: bool,
@@ -210,6 +211,8 @@ pub struct Executor {
     pub tools: Option<aaru_worker::bindings::Bindings>,
     #[cfg(any(windows, target_os = "linux"))]
     pipes: HashMap<String, pipes::Route>,
+    #[cfg(any(windows, target_os = "linux"))]
+    recovery: Option<pipes::RecoveryQueue>,
     pending_check: Option<JoinHandle<HashMap<String, RunnerProof>>>,
     pub managed: bool,
     pub config: Option<Arc<Config>>,
@@ -241,6 +244,7 @@ impl Executor {
             qoder_pipe: false,
             local_probe: false,
             turn_recovery: false,
+            prelaunch_cancel: false,
             pty: false,
             model_probe: false,
             local_pty: false,
@@ -251,6 +255,8 @@ impl Executor {
             tools: None,
             #[cfg(any(windows, target_os = "linux"))]
             pipes: HashMap::new(),
+            #[cfg(any(windows, target_os = "linux"))]
+            recovery: None,
             pending_check: None,
             jobs: HashMap::new(),
             tx,
@@ -263,7 +269,7 @@ impl Executor {
         &mut self,
         mut response: Value,
         pty: bool,
-        extensions: (bool, bool, bool, bool, bool, bool, bool, bool, bool),
+        extensions: (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool),
         storage: (bool, bool),
         adapters: bool,
         local: Option<Value>,
@@ -272,13 +278,14 @@ impl Executor {
         let config = self.config.clone().ok_or(4008u16)?;
         let tx = self.tx.clone();
         self.pending_check=Some(thread::Builder::new().spawn(move||{
-            let (acp,recovery,qoder,probe,local_pty,history,models,runner_probe,history_reset)=extensions;
+            let (acp,recovery,qoder,probe,local_pty,history,models,runner_probe,history_reset,prelaunch_cancel)=extensions;
 
 let mut proof=json!({"pipe":config.current(),"pty":pty,"processTree":if cfg!(windows){"windows-job"}else{"process-group"},"resourceCoordinator":"none"});
             let mut tools=HashMap::new();
             if proof["pipe"]==true&&let Ok(coordinator)=config.coordinator(){
                 if local_pty && proof["pty"]==true && recovery && config.node_id=="stdio" {proof["localPtyVersion"]=json!(1);}
                 if recovery {proof["turnRecoveryVersion"]=json!(1);}
+                if recovery && prelaunch_cancel {proof["prelaunchCancelVersion"]=json!(1);}
                 if recovery && history {
                     proof["nativeHistoryVersion"]=json!(1);
                     if history_reset {proof["historyResetVersion"]=json!(1);}
@@ -376,6 +383,7 @@ let mut proof=json!({"pipe":config.current(),"pty":pty,"processTree":if cfg!(win
                     self.workspace_usage && proof["conditionalCleanupV1"] == true;
                 self.runner_probe = self.read_pipes && proof["runnerProbeVersion"] == 1;
                 self.turn_recovery = self.read_pipes && proof["turnRecoveryVersion"] == 1;
+                self.prelaunch_cancel = self.turn_recovery && proof["prelaunchCancelVersion"] == 1;
                 self.local_probe = self.read_pipes && proof["localProbeVersion"] == 1;
                 self.qoder_pipe = self.turn_recovery && proof["localQoderVersion"] == 1;
                 self.acp_pipe = proof["acpPipeVersion"] == 1;
@@ -542,6 +550,11 @@ impl Drop for Executor {
         }
         if let Some(check) = self.pending_check.take() {
             let _ = check.join();
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some((sender, worker)) = self.recovery.take() {
+            drop(sender);
+            let _ = worker.join();
         }
         for (_, job) in self.jobs.drain() {
             let _ = job.thread.join();
