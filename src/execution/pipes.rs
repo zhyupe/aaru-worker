@@ -240,9 +240,11 @@ impl Executor {
 
 pub(super) struct Route {
     pty: bool,
+    acp: bool,
     links: Vec<Link>,
     session: String,
     turn: String,
+    // Monotonic. Once started, the channel itself tracks whether stdin closed.
     started: Arc<AtomicBool>,
     input: SyncSender<Value>,
     cancel: Arc<AtomicBool>,
@@ -322,8 +324,12 @@ impl Executor {
         }
         if let Err(e) = route.input.try_send(req) {
             use std::sync::mpsc::TrySendError::*;
-            let (Full(req) | Disconnected(req)) = e;
-            return Some(reject(&req, 409, "WORKER_INPUT_STATE"));
+            // ACP can exit with its last reply before the peer closes stdin.
+            // Only the terminal receipt may settle this EOF. Never ACK it here.
+            return match e {
+                Disconnected(req) if route.acp && req["type"] == "exec.end" => None,
+                Full(req) | Disconnected(req) => Some(reject(&req, 409, "WORKER_INPUT_STATE")),
+            };
         }
         None
     }
@@ -375,6 +381,7 @@ impl Executor {
         };
         let route = Route {
             pty: req["mode"] == "pty",
+            acp: req["turn"]["adapterKind"] == "antigravity",
             links: bound
                 .iter()
                 .flat_map(|b| {
@@ -424,6 +431,9 @@ fn reject_preflight(
     let (status, code) = match failure.kind() {
         io::ErrorKind::PermissionDenied => (403, "WORKER_SCOPE_FORBIDDEN"),
         io::ErrorKind::InvalidInput => (400, "INVALID_WORKER_TASK"),
+        // A conflict before admission has no receipt. If this request ever
+        // held a workspace, the distinct denial scope below cannot replace it.
+        io::ErrorKind::WouldBlock => (502, "WORKER_PREPARATION_FAILED"),
         _ => return Err(failure),
     };
     let id = Uuid::try_parse(req["id"].as_str().ok_or(io::ErrorKind::InvalidInput)?)
@@ -479,6 +489,45 @@ fn preparation_is_replayable_but_late_errors_stay_unknown() {
 }
 
 #[test]
+fn only_closed_acp_stdin_absorbs_an_empty_end_after_start() {
+    let mut executor = Executor::new(None);
+    let (input, rx) = sync_channel(1);
+    let started = Arc::new(AtomicBool::new(false));
+    executor.pipes.insert(
+        "id".to_owned(),
+        Route {
+            pty: false,
+            acp: true,
+            links: vec![],
+            session: "s".into(),
+            turn: "t".into(),
+            started: started.clone(),
+            input,
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
+    );
+    let end = json!({"type":"exec.end","id":"id","turnId":"t","sessionId":"s","seq":2});
+    let rejected = |req| executor.input(req).unwrap()["code"].clone();
+    assert_eq!(rejected(end.clone()), "WORKER_INPUT_STATE");
+    started.store(true, Ordering::Release);
+    assert!(executor.input(end.clone()).is_none());
+    assert_eq!(rejected(end.clone()), "WORKER_INPUT_STATE"); // full, still connected
+    assert_eq!(rx.recv().unwrap(), end);
+    drop(rx);
+    assert!(executor.input(end.clone()).is_none());
+    let mut prompt = end.clone();
+    prompt["data"] = json!("YQ==");
+    assert_eq!(rejected(prompt.clone()), "INVALID_WORKER_TASK");
+    prompt["type"] = json!("exec.input");
+    assert_eq!(rejected(prompt), "WORKER_INPUT_STATE");
+    let mut foreign = end.clone();
+    foreign["sessionId"] = json!("other");
+    assert_eq!(rejected(foreign), "RUNNER_INPUT_DENIED");
+    executor.pipes.get_mut("id").unwrap().acp = false;
+    assert_eq!(executor.input(end).unwrap()["code"], "WORKER_INPUT_STATE");
+}
+
+#[test]
 fn coordinator_replays_only_the_preparation_failure() {
     let dir = tempfile::tempdir().unwrap();
     let root = crate::identity::canonical(dir.path()).unwrap();
@@ -513,6 +562,44 @@ fn coordinator_replays_only_the_preparation_failure() {
             assert_eq!(replay.unwrap_err().kind(), io::ErrorKind::WouldBlock);
         } else {
             assert_eq!(first.unwrap(), replay.unwrap());
+        }
+    }
+}
+
+#[test]
+fn only_a_pre_admission_conflict_can_be_proven_as_preparation_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let cfg = crate::identity::execution_in(None, Some(&work), "stdio", &dir.path().join("state"))
+        .unwrap();
+    let stop = AtomicBool::new(false);
+    let owner = cfg.coordinator().unwrap();
+    let target = work.join("repo");
+    for reserved in [true, false] {
+        let id = Uuid::new_v4();
+        let req = json!({"id":id.to_string(),"sessionId":Uuid::new_v4().to_string(),"turnId":Uuid::new_v4().to_string()});
+        let result = owner.workspace_with_kind(
+            "workspace-write",
+            id,
+            cfg.operation_scope(&req).unwrap(),
+            &stop,
+            || {
+                Ok(vec![
+                    cfg.records.join("executions").join(id.to_string()),
+                    target.clone(),
+                ])
+            },
+            || {
+                assert!(reserved);
+                Err(io::ErrorKind::WouldBlock.into())
+            },
+        );
+        let refused = reject_preflight(&cfg, &req, &stop, result.unwrap_err());
+        if reserved {
+            assert!(refused.is_err());
+        } else {
+            assert_eq!(refused.unwrap()["code"], "WORKER_PREPARATION_FAILED");
         }
     }
 }
@@ -645,7 +732,10 @@ fn execute(
     } else {
         "workspace"
     };
-    cfg.coordinator()?.workspace_with_kind(
+    let coordinator = cfg.coordinator()?;
+    // Load prior terminal receipts before checking for overlapping paths.
+    coordinator.prepare_turns(&cfg.records, &cfg.node_id)?;
+    coordinator.workspace_with_kind(
         kind,
         id,
         scope,
@@ -673,7 +763,7 @@ fn execute(
             if stop.load(Ordering::Acquire) || !cfg.live(req) {
                 return Ok(error(req, 403, "WORKER_SCOPE_FORBIDDEN"));
             }
-            let _pins = cfg.pin_turn(&work, &req)?;
+            let _pins = cfg.pin_turn(&work, req)?;
             let _root = identity::session_directory(&work)?;
             if initialize {
                 *effects = true;
@@ -803,17 +893,14 @@ fn execute(
                     fresh: history.as_ref().is_some_and(|h| h.fresh),
                 },
             );
-            started.store(false, Ordering::Release);
             running.close()?;
             *live = false;
             let _ = phase("reaped");
             // Reaping and business outcome are independent facts. A transport
             // or journal I/O error must not imply a retryable startup failure.
             let reply = result.unwrap_or_else(|_| error(req, 409, "WORKER_RESULT_UNKNOWN"));
-            if reply["code"] == "WORKER_RESULT_UNKNOWN" {
-                ledger.finish(&reply, stop.load(Ordering::Acquire))?;
-                return Err(io::ErrorKind::WouldBlock.into());
-            }
+            // Once reaped, publish the exact failure to the workspace as
+            // well. An unknown business result does not keep a writer alive.
             ledger.finish_native(
                 &reply,
                 stop.load(Ordering::Acquire),

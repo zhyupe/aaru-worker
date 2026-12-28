@@ -5,6 +5,8 @@ mod ledger;
 mod slots;
 pub(crate) use ledger::{Recovery, Turn};
 pub(crate) use slots::{Permit, Slots};
+#[cfg(any(windows, target_os = "linux"))]
+mod storage;
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{
@@ -31,7 +33,7 @@ enum Phase {
     Aborted,
 }
 
-#[derive(Deserialize, Serialize, Clone)]
+#[derive(Deserialize, Serialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Receipt {
     generation: u64,
@@ -160,13 +162,16 @@ impl Coordinator {
     }
     // Pins protect removal only. Ordinary readers and writers share these locks;
     // content publication still uses the separate conflict queue.
-    pub(crate) fn pin(&self, path: &Path, remove: bool) -> io::Result<File> {
+    fn pin_name(path: &Path) -> io::Result<String> {
         require(path.is_absolute())?;
         let mut key = path.to_str().ok_or(io::ErrorKind::InvalidInput)?.to_owned();
         if cfg!(windows) {
             key = key.replace('/', "\\").to_lowercase();
         }
-        let name = format!("{:x}.use", Sha256::digest(key.as_bytes()));
+        Ok(format!("{:x}.use", Sha256::digest(key.as_bytes())))
+    }
+    pub(crate) fn pin(&self, path: &Path, remove: bool) -> io::Result<File> {
+        let name = Self::pin_name(path)?;
         let directory = Directory::open(self.root.clone(), false)?;
         match directory.create(OsStr::new(&name)) {
             Ok(_) => (),
@@ -227,6 +232,8 @@ impl Coordinator {
                     && !row.intent.paths.is_empty()
                     && row.intent.paths.iter().all(|p| p.is_absolute()),
             )?;
+            #[cfg(any(windows, target_os = "linux"))]
+            let row = storage::recover(&root, key, row)?;
             require(state.receipts.len() < 65536)?;
             state.receipts.insert(key.to_owned(), row);
         }

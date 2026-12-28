@@ -233,6 +233,10 @@ pub struct Executor {
     pub base_sets: bool,
     pub endpoint_inspection: bool,
     pub execution_v2: bool,
+    pub workspace_usage: bool,
+    pub conditional_cleanup: bool,
+    #[cfg(any(windows, target_os = "linux"))]
+    storage_scans: Arc<std::sync::Mutex<workspace::storage::Scans>>,
     pub read_pipes: bool,
     pub runner_probe: bool,
     pub(crate) capacity: capacity::Capacity,
@@ -240,6 +244,7 @@ pub struct Executor {
     pub qoder_pipe: bool,
     pub local_probe: bool,
     pub turn_recovery: bool,
+    pub prelaunch_cancel: bool,
     pub pty: bool,
     pub model_probe: bool,
     pub local_pty: bool,
@@ -273,6 +278,10 @@ impl Executor {
             base_sets: false,
             endpoint_inspection: false,
             execution_v2: false,
+            workspace_usage: false,
+            conditional_cleanup: false,
+            #[cfg(any(windows, target_os = "linux"))]
+            storage_scans: Default::default(),
             read_pipes: false,
             runner_probe: false,
             capacity: Default::default(),
@@ -280,6 +289,7 @@ impl Executor {
             qoder_pipe: false,
             local_probe: false,
             turn_recovery: false,
+            prelaunch_cancel: false,
             pty: false,
             model_probe: false,
             local_pty: false,
@@ -304,7 +314,20 @@ impl Executor {
         &mut self,
         mut response: Value,
         pty: bool,
-        extensions: (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool),
+        extensions: (
+            bool,
+            bool,
+            bool,
+            bool,
+            bool,
+            bool,
+            bool,
+            bool,
+            bool,
+            bool,
+            bool,
+        ),
+        storage: (bool, bool),
         adapters: bool,
         local: Option<Value>,
     ) -> Result<(), u16> {
@@ -312,13 +335,14 @@ impl Executor {
         let config = self.config.clone().ok_or(4008u16)?;
         let tx = self.tx.clone();
         self.pending_check=Some(thread::Builder::new().spawn(move||{
-            let (acp,recovery,qoder,probe,local_pty,history,models,runner_probe,history_reset,capacity)=extensions;
+            let (acp,recovery,qoder,probe,local_pty,history,models,runner_probe,history_reset,capacity,prelaunch_cancel)=extensions;
 
 let mut proof=json!({"pipe":config.current(),"pty":pty,"processTree":if cfg!(windows){"windows-job"}else{"process-group"},"resourceCoordinator":"none"});
             let mut tools=HashMap::new();
             if proof["pipe"]==true&&let Ok(coordinator)=config.coordinator(){
                 if local_pty && proof["pty"]==true && recovery && config.node_id=="stdio" {proof["localPtyVersion"]=json!(1);}
                 if recovery {proof["turnRecoveryVersion"]=json!(1);}
+                if recovery && prelaunch_cancel {proof["prelaunchCancelVersion"]=json!(1);}
                 if recovery && history {
                     proof["nativeHistoryVersion"]=json!(1);
                     if history_reset {proof["historyResetVersion"]=json!(1);}
@@ -338,6 +362,10 @@ let mut proof=json!({"pipe":config.current(),"pty":pty,"processTree":if cfg!(win
 
                 proof["resourceCoordinator"]=json!("node-v1");
                 proof["coordinationDomain"]=json!(coordinator.domain());
+                if config.node_id != "stdio" && storage.0 {
+                    proof["workspaceUsageV1"]=json!(true);
+                    if storage.1 {proof["conditionalCleanupV1"]=json!(true);}
+                }
                 if local.as_ref().is_none_or(|t|t["adapterKind"]=="codex") && let Some(p)=config.check_codex_tools(&mut response["inventory"],local.clone()){tools.insert("codex".into(),p);}
                 if adapters && response["inventory"]["discovery"].is_object(){
                     let deadline=std::time::Instant::now()+Duration::from_secs(8);
@@ -429,10 +457,14 @@ let mut proof=json!({"pipe":config.current(),"pty":pty,"processTree":if cfg!(win
                 self.read_pipes = self.execution_v2
                     && proof["pipe"] == true
                     && proof["resourceCoordinator"] == "node-v1";
+                self.workspace_usage = self.read_pipes && proof["workspaceUsageV1"] == true;
+                self.conditional_cleanup =
+                    self.workspace_usage && proof["conditionalCleanupV1"] == true;
                 self.runner_probe = self.read_pipes && proof["runnerProbeVersion"] == 1;
                 self.capacity
                     .configure(self.config.as_deref(), &proof["pipeCapacity"]);
                 self.turn_recovery = self.read_pipes && proof["turnRecoveryVersion"] == 1;
+                self.prelaunch_cancel = self.turn_recovery && proof["prelaunchCancelVersion"] == 1;
                 self.local_probe = self.read_pipes && proof["localProbeVersion"] == 1;
                 self.qoder_pipe = self.turn_recovery && proof["localQoderVersion"] == 1;
                 self.acp_pipe = proof["acpPipeVersion"] == 1;

@@ -324,6 +324,8 @@ pub fn respond(
                 owner: config.map(|c| &c.policy),
             };
             executor.execution_v2 = false;
+            executor.workspace_usage = false;
+            executor.conditional_cleanup = false;
             #[cfg(any(windows, target_os = "linux"))]
             if config.is_some() && probe["executionVersions"] == serde_json::json!([2]) {
                 executor.negotiate_execution(
@@ -340,6 +342,11 @@ pub fn respond(
                         probe["runnerProbeVersions"] == serde_json::json!([1]),
                         probe["historyResetVersions"] == serde_json::json!([1]),
                         probe["pipeCapacityVersions"] == serde_json::json!([1]),
+                        probe["prelaunchCancelVersions"] == serde_json::json!([1]),
+                    ),
+                    (
+                        probe["workspaceUsageV1"] == true,
+                        probe["conditionalCleanupV1"] == true,
                     ),
                     probe["toolAdapterVersions"] == serde_json::json!([1]),
                     local,
@@ -407,11 +414,25 @@ pub fn respond(
             || !requests::uuid(&lookup.session_id)
             || !requests::uuid(&lookup.turn_id)
             || (lookup.ack.is_some() && lookup.after.is_some())
+            || lookup.cancel_unstarted.as_ref().is_some_and(|cancel| {
+                !executor.prelaunch_cancel
+                    || lookup.after != Some(0)
+                    || !requests::uuid(&cancel.request_id)
+                    || !requests::uuid(&cancel.instance)
+                    || cancel.generation == 0
+            })
         {
             return Err(INVALID_MESSAGE);
         }
         config.ok_or(INVALID_MESSAGE)?;
         let reply = serde_json::json!({"type":"turn.recovered","id":id,"turnId":lookup.turn_id,"sessionId":lookup.session_id,"status":null});
+        if lookup
+            .cancel_unstarted
+            .as_ref()
+            .is_some_and(|cancel| executor.active(&cancel.request_id))
+        {
+            return encode(reply);
+        }
         return match executor.request_recovery(reply, q.lookup) {
             Ok(()) => Ok(None),
             // No evidence is available if the bounded reader cannot accept this lookup.
@@ -686,6 +707,19 @@ pub fn respond(
             }
         }
         kind => match requests::task(kind, value).ok_or(INVALID_MESSAGE)? {
+            Refusal::Storage if raw.len() > MAX_CONTROL => return Err(INVALID_MESSAGE),
+            #[cfg(any(windows, target_os = "linux"))]
+            Refusal::Storage if config.is_some() => {
+                let Err((status, code)) = executor.storage(id, parse()?) else {
+                    return Ok(None);
+                };
+                Reply::TaskError {
+                    id,
+                    status,
+                    code,
+                    message: "Worker storage admission failed",
+                }
+            }
             Refusal::Forbidden if kind == "task.repository" && config.is_some() => {
                 let Err((status, code)) = executor.repository(id, parse()?, raw) else {
                     return Ok(None);
@@ -823,7 +857,7 @@ pub fn respond(
                     message: "Worker file queue is busy",
                 }
             }
-            Refusal::Forbidden => Reply::TaskError {
+            Refusal::Forbidden | Refusal::Storage => Reply::TaskError {
                 id,
                 status: 403,
                 code: "WORKER_SCOPE_FORBIDDEN",

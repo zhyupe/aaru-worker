@@ -50,6 +50,91 @@ fn allowed(kind: &str, path: &str) -> bool {
             Some("settings.json" | "auth.json" | "config.json" | "credentials.json" | "mcp.json")
         )
 }
+// agy stores the workspace association in its index, not in the transcript.
+fn agy_sqlite(home: &Path, cwd: &Path, vendor: &str) -> io::Result<()> {
+    use rusqlite::{Connection, OpenFlags};
+    use url::Url;
+    let id = Uuid::try_parse(vendor).map_err(|_| io::ErrorKind::InvalidInput)?;
+    check(id.to_string() == vendor)?;
+    let root = home.join(".gemini/antigravity-cli");
+    let index = root.join("conversation_summaries.db");
+    let transcript = root.join("conversations").join(format!("{id}.db"));
+    for path in [&index, &transcript] {
+        let meta = path.symlink_metadata()?;
+        check(meta.is_file() && meta.len() > 0 && identity::canonical(path)? == *path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            check(
+                meta.uid() == rustix::process::geteuid().as_raw()
+                    && meta.nlink() == 1
+                    && meta.mode() & 0o022 == 0,
+            )?;
+        }
+    }
+    let mut header = [0; 16];
+    std::io::Read::read_exact(&mut fs::File::open(&transcript)?, &mut header)?;
+    check(&header == b"SQLite format 3\0")?;
+    // No sidecars or locks on the CLI's live store. A pending journal could
+    // contain a newer binding, so fall back to a fresh conversation.
+    let clean = || -> io::Result<()> {
+        for ext in ["db-wal", "db-journal"] {
+            check(!index.with_extension(ext).try_exists()?)?;
+        }
+        Ok(())
+    };
+    clean()?;
+    let mut uri = Url::from_file_path(&index).map_err(|_| io::ErrorKind::InvalidInput)?;
+    uri.set_query(Some("immutable=1"));
+    let db = Connection::open_with_flags(
+        uri.as_str(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(io::Error::other)?;
+    let workspaces: String = db
+        .query_row(
+            "SELECT workspace_uris FROM conversation_summaries WHERE conversation_id=?1
+         AND nesting_depth=0 AND parent_conversation_id='' AND non_top_level=0
+         AND killed=0 AND status='CASCADE_RUN_STATUS_IDLE' AND length(workspace_uris)<=8192",
+            [vendor],
+            |row| row.get(0),
+        )
+        .map_err(io::Error::other)?;
+    let paths: Vec<String> = serde_json::from_str(&workspaces)?;
+    let expected = Url::from_file_path(cwd).map_err(|_| io::ErrorKind::InvalidInput)?;
+    check(paths.len() == 1 && paths[0] == expected.as_str())?;
+    clean()
+}
+
+// OMP appends the entire conversation after a fixed header. Bound the
+// header itself, without loading or imposing a size limit on the messages.
+fn omp_header(path: &Path) -> io::Result<Value> {
+    use std::io::{BufRead, BufReader, Read};
+    const HEADER_LIMIT: u64 = 64 * 1024;
+    identity::read_transcript_header(path, |file| {
+        let mut input = BufReader::new(file).take(HEADER_LIMIT + 1);
+        let mut line = || -> io::Result<Value> {
+            let mut text = String::new();
+            input.read_line(&mut text)?;
+            check(input.limit() > 0)?;
+            Ok(serde_json::from_str(&text)?)
+        };
+        let first = line()?;
+        // A mutable title can precede the header. Never search later records.
+        if first["type"] == "title" {
+            let session = line()?;
+            check(session["type"] == "session")?;
+            Ok(session)
+        } else {
+            // Older files have no type discriminator.
+            check(first.get("type").is_none() || first["type"] == "session")?;
+            Ok(first)
+        }
+    })
+}
+
 // Never accept a caller-selected archive or scan arbitrary directories.
 // Old local CLIs wrote JSON transcripts under the service account. Require
 // both the native conversation id and the original task cwd in the header.
@@ -63,6 +148,15 @@ fn verify_native(req: &Value, kind: &str, vendor: &str) -> io::Result<()> {
         .as_str()
         .ok_or(io::ErrorKind::InvalidInput)?;
     let user = std::env::home_dir().ok_or(io::ErrorKind::NotFound)?;
+    if kind == "antigravity"
+        && Uuid::try_parse(vendor).is_ok()
+        && user
+            .join(".gemini/antigravity-cli/conversations")
+            .join(format!("{vendor}.db"))
+            .try_exists()?
+    {
+        return agy_sqlite(&user, &cwd, vendor);
+    }
     let mut pending = Vec::new();
     if kind == "omp" {
         pending.push((
@@ -117,21 +211,15 @@ fn verify_native(req: &Value, kind: &str, vendor: &str) -> io::Result<()> {
                 use std::os::unix::fs::MetadataExt;
                 check(path.symlink_metadata()?.uid() == rustix::process::geteuid().as_raw())?;
             }
-            let text = identity::read_transcript(&path, LIMIT as u64)?;
-            let header: Value = if name.ends_with(".jsonl") {
-                let mut lines = text.lines();
-                let first: Value = serde_json::from_str(lines.next().unwrap_or(""))?;
-                // OMP can reserve the first line for a mutable title. Only the
-                // immediately following session header can establish identity.
-                if kind == "omp" && first["type"] == "title" {
-                    let session: Value = serde_json::from_str(lines.next().unwrap_or(""))?;
-                    check(session["type"] == "session")?;
-                    session
-                } else {
-                    first
-                }
+            let header: Value = if kind == "omp" && name.ends_with(".jsonl") {
+                omp_header(&path)?
             } else {
-                serde_json::from_str(&text)?
+                let text = identity::read_transcript(&path, LIMIT as u64)?;
+                if name.ends_with(".jsonl") {
+                    serde_json::from_str(text.lines().next().unwrap_or(""))?
+                } else {
+                    serde_json::from_str(&text)?
+                }
             };
             let meta = if kind == "codex" {
                 check(header["type"] == "session_meta")?;
@@ -239,6 +327,60 @@ impl History {
 }
 
 #[test]
+fn agy_history_is_bound_to_the_exact_top_level_workspace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = identity::canonical(tmp.path()).unwrap();
+    let cwd = home.join("a task");
+    let root = home.join(".gemini/antigravity-cli");
+    fs::create_dir_all(root.join("conversations")).unwrap();
+    let id = Uuid::new_v4().to_string();
+    let uri = url::Url::from_file_path(&cwd).unwrap();
+    let index = root.join("conversation_summaries.db");
+    let db = rusqlite::Connection::open(&index).unwrap();
+    db.execute_batch("CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY,workspace_uris TEXT,nesting_depth INTEGER,parent_conversation_id TEXT,non_top_level INTEGER,killed INTEGER,status TEXT)").unwrap();
+    db.execute(
+        "INSERT INTO conversation_summaries VALUES (?, ?, 0, '', 0, 0,'CASCADE_RUN_STATUS_IDLE')",
+        [&id, &json!([uri.as_str()]).to_string()],
+    )
+    .unwrap();
+    let test = || agy_sqlite(&home, &cwd, &id);
+    assert!(test().is_err());
+    let file = root.join("conversations").join(format!("{id}.db"));
+    fs::write(&file, b"data").unwrap();
+    #[cfg(unix)]
+    for p in [&file, &index] {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(p, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert!(test().is_err());
+    fs::write(&file, b"SQLite format 3\0").unwrap();
+    test().unwrap();
+    fs::write(index.with_extension("db-wal"), b"unsettled").unwrap();
+    assert!(test().is_err());
+    fs::remove_file(index.with_extension("db-wal")).unwrap();
+    assert!(agy_sqlite(&home, &home, &id).is_err());
+    assert!(agy_sqlite(&home, &cwd, "../wrong").is_err());
+    for stmt in ["nested", "running", "multi", "wrong"] {
+        let (depth, status, paths) = match stmt {
+            "nested" => (1, "IDLE", json!([uri.as_str()])),
+            "running" => (0, "RUNNING", json!([uri.as_str()])),
+            "multi" => (0, "IDLE", json!([uri.as_str(), uri.as_str()])),
+            _ => (0, "IDLE", json!(["file:///other"])),
+        };
+        db.execute(
+            "UPDATE conversation_summaries SET nesting_depth=?,status=?,workspace_uris=?",
+            rusqlite::params![
+                depth,
+                format!("CASCADE_RUN_STATUS_{status}"),
+                paths.to_string()
+            ],
+        )
+        .unwrap();
+        assert!(test().is_err());
+    }
+}
+
+#[test]
 fn omp_history_requires_matching_task_directory_and_id() {
     let root = tempfile::tempdir().unwrap();
     let cwd = identity::canonical(root.path()).unwrap();
@@ -259,6 +401,27 @@ fn omp_history_requires_matching_task_directory_and_id() {
     )
     .unwrap();
     verify_native(&req, "omp", &vendor).unwrap();
+    // A long conversation must not turn a verified header into lost history.
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(LIMIT as u64 + 1)
+        .unwrap();
+    verify_native(&req, "omp", &vendor).unwrap();
+    fs::write(&path, format!("{title}\n{session}\n")).unwrap();
+    let alias = dir.join(format!("copy-{vendor}.jsonl"));
+    fs::copy(&path, &alias).unwrap();
+    assert!(verify_native(&req, "omp", &vendor).is_err());
+    fs::remove_file(alias).unwrap();
+    fs::write(&path, format!("{}{}\n", " ".repeat(65536), session)).unwrap();
+    assert!(verify_native(&req, "omp", &vendor).is_err());
+    fs::write(
+        &path,
+        format!("{}\n", json!({"type":"message","id":vendor,"cwd":cwd})),
+    )
+    .unwrap();
+    assert!(verify_native(&req, "omp", &vendor).is_err());
     for other in [
         json!({"type":"session","id":vendor,"cwd":dir}),
         json!({"type":"session","id":sid,"cwd":cwd}),

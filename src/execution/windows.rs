@@ -12,6 +12,10 @@ pub(super) struct Tree(OwnedHandle);
 
 impl Tree {
     pub fn prepare(command: &mut Command, _: &Record) -> io::Result<Self> {
+        Self::suspended(command)
+    }
+
+    pub(super) fn suspended(command: &mut Command) -> io::Result<Self> {
         command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
         // SAFETY: unnamed non-inheritable job, owned until the last child exits.
         unsafe {
@@ -36,13 +40,21 @@ impl Tree {
     }
 
     pub fn start(&self, child: &Child, lease: &mut Lease, record: &Record) -> io::Result<()> {
+        self.start_with(child, || lease.publish(record))
+    }
+
+    pub(super) fn start_with(
+        &self,
+        child: &Child,
+        before_resume: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         // SAFETY: the process is still suspended. Check the opened thread's
         // owner before resuming it, even if the snapshot has become stale.
         unsafe {
             if AssignProcessToJobObject(self.0.as_raw_handle(), child.as_raw_handle()) == 0 {
                 return Err(io::Error::last_os_error());
             }
-            lease.publish(record)?;
+            before_resume()?;
             let raw = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
             if raw == INVALID_HANDLE_VALUE {
                 return Err(io::Error::last_os_error());

@@ -13,7 +13,7 @@ impl Entry {
     fn from_stat(stat: Stat) -> Self {
         let kind = FileType::from_raw_mode(stat.st_mode);
         Self {
-            id: (stat.st_dev as u64, stat.st_ino as u64),
+            id: (stat.st_dev as _, stat.st_ino as _),
             directory: kind.is_dir(),
             single_file: kind.is_file() && stat.st_nlink == 1,
             private: stat.st_uid == geteuid().as_raw()
