@@ -27,9 +27,22 @@ fn has_snapshot(line: &[u8]) -> bool {
         )
 }
 
-fn remove_trace(result: &mut Value) {
+fn trim_oversized_result(result: &mut Value) {
     if let Some(Value::Object(details)) = result.get_mut("details") {
         details.remove("trace");
+        // OMP also embeds a diff preview per changed file in bash results.
+        // Keep paths, operations and diagnostics; the native history is intact.
+        if let Some(Value::Array(changes)) = details.get_mut("changes") {
+            for change in changes {
+                if change["tool"] == "edit"
+                    && let Some(Value::Object(inner)) = change.get_mut("inner")
+                    && inner.get("diff").is_some_and(Value::is_string)
+                {
+                    inner.insert("diff".into(), Value::String(String::new()));
+                    inner.insert("diffOmitted".into(), Value::Bool(true));
+                }
+            }
+        }
     }
 }
 
@@ -59,7 +72,7 @@ fn trim_message(message: &mut Value, results: &VecDeque<[u8; 32]>, oversized: bo
                 obj.remove("details");
             }
         } else if oversized {
-            remove_trace(message);
+            trim_oversized_result(message);
         }
     }
 }
@@ -183,7 +196,7 @@ impl<R: Read> Read for OmpOutput<R> {
                         return self.pending.read(buf);
                     }
                     if let Some(result) = frame.get_mut("result") {
-                        remove_trace(result);
+                        trim_oversized_result(result);
                     }
                 } else if matches!(
                     frame["type"].as_str(),
@@ -428,6 +441,36 @@ mod tests {
         assert_eq!(events[3]["message"], result);
         assert_eq!(events[4]["message"], result);
         assert_eq!(events[5]["toolResults"][0], result);
+    }
+
+    #[test]
+    fn oversized_edit_previews_keep_paths_and_command_receipts() {
+        let change = json!({"tool":"edit","mode":"execute","inner":{
+            "path":"vendor/tools/config.ts","op":"delete","diff":"- line\n".repeat(520)
+        }});
+        let mut result = json!({"role":"toolResult","content":[{"text":"worktree is dirty"}],
+            "isError":true,"details":{"exitCode":128,"changes":[change.clone()]}});
+        let small = format!("{{\"type\":\"tool_execution_end\",\"result\":{result}}}\n");
+        assert_eq!(drain(small.clone()).unwrap(), small);
+        result["details"]["changes"] = Value::Array(vec![change; 179]);
+        let input = format!(
+            "{{\"type\":\"tool_execution_end\",\"toolCallId\":\"a\",\"result\":{result}}}\n\
+             {{\"type\":\"message_end\",\"message\":{result}}}\n\
+             {{\"type\":\"turn_end\",\"toolResults\":[{result}]}}\n"
+        );
+        assert!(input.lines().all(|line| line.len() > FRAME_LIMIT));
+        let output = drain(input).unwrap();
+        for change in result["details"]["changes"].as_array_mut().unwrap() {
+            change["inner"]["diff"] = json!("");
+            change["inner"]["diffOmitted"] = json!(true);
+        }
+        let frames: Vec<Value> = output
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(frames[0]["result"], result);
+        assert_eq!(frames[1]["message"], result);
+        assert_eq!(frames[2]["toolResults"][0], result);
     }
 
     #[test]
