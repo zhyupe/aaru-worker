@@ -301,8 +301,31 @@ pub(super) fn inspect(
         .ok_or(io::ErrorKind::InvalidInput)?
     {
         require(!stop.load(Ordering::Acquire) && seen.insert(&item["repo"]))?;
-        let repo = get(&item["repo"])?;
-        let (dir, sha) = head(work, repo, branch, &item["candidateSha"])?;
+        let (dir, sha, repo) = if let Some(extra) = item.get("additional") {
+            let slug = item["repo"].as_str().ok_or(io::ErrorKind::InvalidInput)?;
+            require(
+                !prepare
+                    && !repos.contains_key(slug)
+                    && item["remote"] == "origin"
+                    && extra["baseBranch"] != branch
+                    && extra.get("read").is_none()
+                    && (extra.get("cloneIdentity").is_some()
+                        != extra.get("checkoutIdentity").is_some()),
+            )?;
+            let dir = work.join("additional").join(slug);
+            require(same(&canonical(&dir)?, &dir))?;
+            repository::verify_input(&dir, plan, extra)?;
+            let sha = commit(&dir, "HEAD")?;
+            require(
+                item["candidateSha"] == sha
+                    && commit(&dir, &format!("refs/heads/{branch}"))? == sha,
+            )?;
+            (dir, sha, extra)
+        } else {
+            let repo = get(&item["repo"])?;
+            let (dir, sha) = head(work, repo, branch, &item["candidateSha"])?;
+            (dir, sha, repo)
+        };
         let base = repo["baseBranch"]
             .as_str()
             .ok_or(io::ErrorKind::InvalidInput)?;
@@ -324,7 +347,7 @@ pub(super) fn inspect(
                 .as_deref()
                 .or_else(|| repo["sourceDir"].as_str())
                 .ok_or(io::ErrorKind::InvalidInput)?;
-            locations.push(graph::Location::parse(origin, &dir, None)?);
+            locations.push((graph::Location::parse(origin, &dir, None)?, dir.clone()));
         }
         let digest = format!(
             "{:x}",
@@ -368,7 +391,7 @@ pub(super) fn inspect(
         items.push(row);
     }
     if capture {
-        graph::capture(work, &mut items, locations, stop)?;
+        graph::capture(&mut items, locations, stop)?;
     }
     if prepare {
         let prepared=items.iter().enumerate().map(|(idx,i)|json!({
@@ -403,7 +426,11 @@ pub(super) fn check(
                 .and_then(|a| a.iter().find(|i| i["repo"] == row["repo"]))
                 .ok_or(io::ErrorKind::InvalidInput)?;
             let dir = work
-                .join("repos")
+                .join(if item.get("additional").is_some() {
+                    "additional"
+                } else {
+                    "repos"
+                })
                 .join(row["repo"].as_str().ok_or(io::ErrorKind::InvalidInput)?);
             let url = remote_url(
                 &dir,

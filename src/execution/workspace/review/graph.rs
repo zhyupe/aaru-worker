@@ -160,14 +160,14 @@ pub(super) fn dependencies(dir: &Path, url: &str, head: &str, base: &str) -> io:
 }
 
 pub(super) fn capture(
-    work: &Path,
     rows: &mut Vec<Value>,
-    locations: Vec<Location>,
+    locations: Vec<(Location, PathBuf)>,
     stop: &AtomicBool,
 ) -> io::Result<()> {
     let mut by_location = HashMap::new();
     let mut heads = HashMap::new();
-    for (row, location) in rows.iter().zip(&locations) {
+    require(rows.len() == locations.len())?;
+    for (row, (location, _)) in rows.iter().zip(&locations) {
         let name = text(&row["repo"])?.to_owned();
         heads.insert(name.clone(), text(&row["head"])?.to_owned());
         by_location
@@ -175,15 +175,14 @@ pub(super) fn capture(
             .and_modify(|v| *v = None)
             .or_insert(Some(name));
     }
-    for (row, location) in rows.iter_mut().zip(&locations) {
+    for (row, (location, dir)) in rows.iter_mut().zip(&locations) {
         require(!stop.load(Ordering::Acquire))?;
-        let dir = work.join("repos").join(text(&row["repo"])?);
         let head = text(&row["head"])?;
         let local = text(&row["baseHead"])?;
         let mut base = local;
         if let Some(remote) = row["remoteBaseHead"].as_str() {
             let common = git(
-                &dir,
+                dir,
                 &["--no-replace-objects", "merge-base", "--all", local, remote],
             )?;
             if common.trim_end() != remote {
@@ -191,15 +190,15 @@ pub(super) fn capture(
             }
         }
         let fork = git(
-            &dir,
+            dir,
             &["--no-replace-objects", "merge-base", "--all", base, head],
         )?;
         let prior = if fork.lines().count() == 1 {
-            links(&dir, fork.trim_end(), location)?
+            links(dir, fork.trim_end(), location)?
         } else {
             Links::new()
         };
-        let current = links(&dir, head, location)?;
+        let current = links(dir, head, location)?;
         let mut deps = Vec::new();
         for name in row["dependsOnRepos"].as_array().ok_or_else(invalid)? {
             let value = text(name)?.to_owned();
@@ -221,7 +220,7 @@ pub(super) fn capture(
             }
         }
         git(
-            &dir,
+            dir,
             &[
                 "--no-replace-objects",
                 "merge-tree",
@@ -301,11 +300,43 @@ mod tests {
         (dir, head)
     }
     #[test]
+    fn review_checks_the_bound_additional_checkout_and_live_head() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = canonical(temp.path()).unwrap();
+        let (child, base) = repository(&root, "worker");
+        let dir = root.join("additional/worker");
+        fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        fs::rename(child, &dir).unwrap();
+        let url = "https://example.invalid/org/worker.git";
+        git(&dir, &["remote", "add", "origin", url]).unwrap();
+        git(&dir, &["checkout", "-b", "task/test"]).unwrap();
+        fs::write(dir.join("base"), "revision").unwrap();
+        git(&dir, &["add", "base"]).unwrap();
+        let head = save(&dir, "revision");
+        let plan = json!({"branch":"task/test","repos":[]});
+        let mut command = json!({"op":"review","branch":"task/test","repo":"worker","capture":false,
+            "items":[{"repo":"worker","candidateSha":head,"remote":"origin","remotes":[{"name":"origin","url":url}],"dependsOnRepos":[],
+                "additional":{"bindingId":uuid::Uuid::new_v4().to_string(),"url":url,"baseBranch":"main","cloneIdentity":repository::identity_of(&dir).unwrap()}}]});
+        let check =
+            |request: &Value| super::super::check(&plan, &root, request, &AtomicBool::new(false));
+        let result = check(&command).unwrap();
+        assert_eq!(result["items"][0]["baseHead"], base);
+        assert_eq!(result["items"][0]["head"], head);
+        command["items"][0]["candidateSha"] = json!(base);
+        assert!(check(&command).is_err());
+        command["items"][0]["candidateSha"] = json!(head);
+        command["items"][0]["additional"]["cloneIdentity"] = json!("0".repeat(64));
+        assert!(check(&command).is_err());
+    }
+    #[test]
     fn captured_graph_checks_actual_gitlinks_and_keeps_the_index() {
         let temp = tempfile::tempdir().unwrap();
         let root = canonical(temp.path()).unwrap();
         let (parent, base) = repository(&root, "app");
-        let (_, pinned) = repository(&root, "worker");
+        let (child, pinned) = repository(&root, "worker");
+        let extra = root.join("additional/worker");
+        fs::create_dir_all(extra.parent().unwrap()).unwrap();
+        fs::rename(child, &extra).unwrap();
         fs::write(
             parent.join(".gitmodules"),
             "[submodule \"child\"]\n path = crates/worker\n url = ../worker.git\n",
@@ -325,8 +356,14 @@ mod tests {
         let app = save(&parent, "pin");
         let index = fs::read(parent.join(".git/index")).unwrap();
         let locations = vec![
-            Location::parse("https://example.invalid/org/app.git", &parent, None).unwrap(),
-            Location::parse("git@example.invalid:org/worker", &parent, None).unwrap(),
+            (
+                Location::parse("https://example.invalid/org/app.git", &parent, None).unwrap(),
+                parent.clone(),
+            ),
+            (
+                Location::parse("git@example.invalid:org/worker", &extra, None).unwrap(),
+                extra,
+            ),
         ];
         let rows = vec![
             json!({"repo":"app","baseHead":base,"head":app,"dependsOnRepos":[]}),
@@ -334,15 +371,14 @@ mod tests {
         ];
         let stop = AtomicBool::new(false);
         let mut sorted = rows.clone();
-        capture(&root, &mut sorted, locations.clone(), &stop).unwrap();
+        capture(&mut sorted, locations.clone(), &stop).unwrap();
         assert_eq!(sorted[0]["repo"], "worker");
         assert_eq!(sorted[1]["dependsOnRepos"], json!(["worker"]));
         let mut mismatch = rows.clone();
         mismatch[1]["head"] = json!(base);
-        assert!(capture(&root, &mut mismatch, locations.clone(), &stop).is_err());
+        assert!(capture(&mut mismatch, locations.clone(), &stop).is_err());
         assert!(
             capture(
-                &root,
                 &mut vec![rows[0].clone()],
                 vec![locations[0].clone()],
                 &stop
@@ -368,7 +404,14 @@ mod tests {
         let objects = git(&dir, &["count-objects", "-v"]).unwrap();
         let mut rows = vec![json!({"repo":"app","head":topic,"baseHead":main,"dependsOnRepos":[]})];
         let location = Location::parse("https://example.invalid/org/app.git", &dir, None).unwrap();
-        assert!(capture(&root, &mut rows, vec![location], &AtomicBool::new(false)).is_err());
+        assert!(
+            capture(
+                &mut rows,
+                vec![(location, dir.clone())],
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
         assert_eq!(git(&dir, &["count-objects", "-v"]).unwrap(), objects);
         assert_eq!(commit(&dir, "HEAD").unwrap(), main);
         assert_eq!(fs::read(dir.join("base")).unwrap(), b"main");

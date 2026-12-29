@@ -69,6 +69,7 @@ fn offer(
                         "session.tools.namespaces.v1",
                         "session.tools.edit.v1",
                         "session.tools.business.v1",
+                        "session.tools.full.v1",
                     ]
                     .iter(),
                 )
