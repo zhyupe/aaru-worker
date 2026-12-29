@@ -120,6 +120,7 @@ pub(crate) fn execution_in(
         records,
         history: None,
         node_id: origin.to_owned(),
+        local_worktrees: origin == "stdio" && home.is_some() && file.is_none(),
         coordinator: Default::default(),
         file: file.map(Path::to_owned),
         home: home.map(Path::to_owned),

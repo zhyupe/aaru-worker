@@ -25,19 +25,7 @@ pub(super) struct Program {
 }
 impl Config {
     pub(super) fn template(&self, req: &Value) -> Option<Program> {
-        for repo in req["plan"]["repos"].as_array()? {
-            let source = std::path::Path::new(repo["sourceDir"].as_str()?);
-            if !source.is_absolute()
-                || !self
-                    .policy
-                    .allowed_roots
-                    .iter()
-                    .any(|root| source.starts_with(root))
-                || identity::canonical(source).ok()? != source
-            {
-                return None;
-            }
-        }
+        self.authorize_turn_sources(&req["plan"])?;
         if let Some(command) = req["turn"]["localCommand"].as_str() {
             if self.node_id != "stdio"
                 || req["plan"]["kind"] == "triage"

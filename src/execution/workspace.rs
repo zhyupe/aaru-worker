@@ -555,11 +555,13 @@ impl Config {
                 }
                 continue;
             }
+            let allowed = self
+                .policy
+                .allowed_roots
+                .iter()
+                .any(|root| contains(Path::new(root), source));
             require(
-                self.policy
-                    .allowed_roots
-                    .iter()
-                    .any(|root| contains(Path::new(root), source))
+                (allowed || (input.get("turn").is_some() && self.local_worktree(plan, repo)))
                     && same(&canonical(source)?, source),
             )?;
             let git_dir = common(source)?;
@@ -747,6 +749,22 @@ mod tests {
             resource(&plan, &work, &options).unwrap()["ownership"],
             "worktree"
         );
+        let state = tempfile::tempdir().unwrap();
+        let home = source.join("tasks");
+        let state = canonical(state.path()).unwrap();
+        let local = identity::execution_in(None, Some(&home), "stdio", &state).unwrap();
+        let mut bound = plan.clone();
+        bound["workspaceDir"] = json!(work);
+        bound["scope"] = json!({"projectId":"p","taskId":"t","profileId":"a"});
+        assert!(local.authorize_turn_sources(&bound).is_some());
+        bound["repos"][0]["read"] = json!(true);
+        assert!(local.authorize_turn_sources(&bound).is_none());
+        bound["repos"][0].as_object_mut().unwrap().remove("read");
+        let mut paired = identity::execution_in(None, Some(&home), "https://host", &state).unwrap();
+        paired.node_id = "stdio".into();
+        assert!(paired.authorize_turn_sources(&bound).is_none());
+        bound["repos"][0]["repoSlug"] = json!("missing");
+        assert!(local.authorize_turn_sources(&bound).is_none());
         std::fs::write(path.join("pending"), "local").unwrap();
         {
             let stop = AtomicBool::new(false);

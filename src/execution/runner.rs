@@ -71,6 +71,41 @@ impl Config {
         }
     }
 
+    // The private Server binds an existing checkout, not permission to prepare
+    // a new one outside policy. checkout() verifies its common Git dir and branch.
+    pub(super) fn local_worktree(&self, plan: &Value, repo: &Value) -> bool {
+        if !self.local_worktrees
+            || plan["kind"] == "triage"
+            || repo["read"] == true
+            || repo.get("standalone").is_some()
+        {
+            return false;
+        }
+        let (Some(work), Some(slug)) = (self.directory(plan), repo["repoSlug"].as_str()) else {
+            return false;
+        };
+        let tree = work.join("repos").join(slug);
+        tree.is_dir() && canonical(&tree).is_ok_and(|real| real == tree)
+    }
+
+    pub(super) fn authorize_turn_sources(&self, plan: &Value) -> Option<()> {
+        for repo in plan["repos"].as_array()? {
+            let source = Path::new(repo["sourceDir"].as_str()?);
+            let allowed = self
+                .policy
+                .allowed_roots
+                .iter()
+                .any(|root| source.starts_with(root));
+            if !source.is_absolute()
+                || (!allowed && !self.local_worktree(plan, repo))
+                || canonical(source).ok()? != source
+            {
+                return None;
+            }
+        }
+        Some(())
+    }
+
     pub(super) fn invocation(&self, req: &Value) -> Option<(Command, String, PathBuf)> {
         let plan = &req["plan"];
         let turn = &req["turn"];
@@ -101,19 +136,7 @@ impl Config {
         {
             return None;
         }
-        for repo in plan["repos"].as_array()? {
-            let source = Path::new(repo["sourceDir"].as_str()?);
-            if !source.is_absolute()
-                || !self
-                    .policy
-                    .allowed_roots
-                    .iter()
-                    .any(|r| source.starts_with(r))
-                || canonical(source).ok()? != source
-            {
-                return None;
-            }
-        }
+        self.authorize_turn_sources(plan)?;
         let mut cmd = Command::new(bin);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())

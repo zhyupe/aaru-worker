@@ -1260,6 +1260,7 @@ fn pipe_and_task_capacity_are_independent_and_bounded() {
         .unwrap(),
         records: PathBuf::new(),
         node_id: "test".into(),
+        local_worktrees: false,
         history: None,
         coordinator: Default::default(),
         file: None,

@@ -40,6 +40,8 @@ pub struct Config {
     pub policy: Policy,
     pub records: PathBuf,
     pub(crate) node_id: String,
+    // Set at bootstrap, never inferred from a paired node's server-assigned ID.
+    pub(crate) local_worktrees: bool,
     pub(crate) history: Option<PathBuf>,
     pub(crate) coordinator: std::sync::OnceLock<io::Result<identity::Coordinator>>,
     pub(crate) file: Option<PathBuf>,
