@@ -10,7 +10,7 @@ impl Stage {
         live: &mut bool,
     ) -> io::Result<Running> {
         let child = self.launch.launch_pty(args, cols, rows);
-        self.attach(child, live, |child| {
+        Self::attach(self.private, child, live, |child| {
             #[cfg(windows)]
             let (input, output, err) = child.pipes()?;
             #[cfg(target_os = "linux")]

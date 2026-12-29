@@ -63,7 +63,7 @@ impl Stage {
         live: &mut bool,
     ) -> io::Result<Running> {
         let child = self.launch.launch(args);
-        self.attach(child, live, |child| {
+        Self::attach(self.private, child, live, |child| {
             let (input, output, err) = child.pipes()?;
             if omp_rpc {
                 Duplex::connect(input, omp_output::compact(output), err)
@@ -74,7 +74,7 @@ impl Stage {
     }
 
     fn attach(
-        self,
+        private: tempfile::TempDir,
         child: io::Result<Process>,
         live: &mut bool,
         connect: impl FnOnce(&mut Process) -> io::Result<Duplex>,
@@ -87,7 +87,7 @@ impl Stage {
         Ok(Running {
             child,
             channel,
-            private: self.private,
+            private,
         })
     }
 }
@@ -300,4 +300,23 @@ pub(crate) fn query_stage(
     })();
     run.close()?;
     result
+}
+
+#[test]
+fn failed_launch_releases_the_stage_for_both_transports() -> io::Result<()> {
+    let parent = tempfile::tempdir()?;
+    for pty in [false, true] {
+        let stage = Stage::new(parent.path(), &parent.path().join("missing-executable"))?;
+        let root = stage.root.clone();
+        let mut live = true;
+        let result = if pty {
+            stage.launch_pty(&[], 0, 24, &mut live)
+        } else {
+            stage.launch_pipe(&[], false, &mut live)
+        };
+        assert!(result.is_err());
+        assert!(!live);
+        assert!(!root.try_exists()?);
+    }
+    Ok(())
 }
