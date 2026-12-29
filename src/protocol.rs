@@ -501,41 +501,17 @@ pub fn respond(
                 && has_proof;
             #[cfg(any(windows, target_os = "linux"))]
             let tool = {
-                // Read-only workspaces may emit bounded coordination intents.
-                // They use the same durable journal as edit turns. No plugin
-                // mutations, repository operations or permission grants here.
+                // The workspace mode governs filesystem access. Server tools use
+                // their own journal, including on coordination and triage turns.
                 let coordination = (negotiation.edit_tools() || negotiation.business())
                     && request["mode"] == "pipe"
                     && request["turn"]["writeMode"] == "readonly";
-                executor
-                    .claim_pipe_tools(
-                        id,
-                        now,
-                        original.get("toolBindings"),
-                        !edit_tools && !coordination,
-                    )
-                    .and_then(|bindings| {
-                        if coordination && let Some(endpoints) = &bindings {
-                            let triage = request["plan"]["kind"] == "triage";
-                            for (namespace, endpoint) in endpoints {
-                                for (name, access) in endpoint.tools() {
-                                    if access == aaru_worker::bindings::Access::Write
-                                        && (namespace != "aaru"
-                                            || !(if triage {
-                                                matches!(name, "dispatch_task" | "route_to_task")
-                                            } else {
-                                                matches!(name, "return_to_sender" | "ask_user")
-                                                    || (name == "submit_code_review"
-                                                        && negotiation.business())
-                                            }))
-                                    {
-                                        return Err(());
-                                    }
-                                }
-                            }
-                        }
-                        Ok(bindings)
-                    })
+                executor.claim_pipe_tools(
+                    id,
+                    now,
+                    original.get("toolBindings"),
+                    !edit_tools && !coordination,
+                )
             };
             let (status, code) = if !requests::exec_start(value) {
                 (400, "INVALID_WORKER_TASK")

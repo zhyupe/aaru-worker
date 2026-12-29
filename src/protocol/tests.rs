@@ -672,6 +672,11 @@ fn read_only_review_rejects_extra_candidate_fields() {
                 "dependsOnRepos":[], "remotes":[]}]}
     });
     task_error(&input, 403);
+    input["command"]["items"][0]["additional"] = json!({
+        "bindingId": ID, "url": "https://example.invalid/a.git",
+        "baseBranch":"main", "cloneIdentity":"a".repeat(64)
+    });
+    task_error(&input, 403);
     input["command"]["items"][0]["forcePush"] = json!(true);
     task_error(&input, 400);
 }

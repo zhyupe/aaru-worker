@@ -83,6 +83,7 @@ fn tool_grant_requires_manifest_live_proof_and_successful_final_send() {
         ];
         if manifest {
             caps.push("session.tools.manifest.v1");
+            caps.push("session.tools.full.v1");
         }
         request["negotiation"]["capabilities"] = json!(caps);
         request["negotiation"]["maxBytes"] = json!(limit);

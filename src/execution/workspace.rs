@@ -471,6 +471,28 @@ fn metadata(store: &Path, branch: &str) -> io::Result<Vec<PathBuf>> {
     ])
 }
 
+fn additional_paths(work: &Path, command: &Value) -> io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    let mut add = |item: &Value| -> io::Result<()> {
+        let slug = item["repo"].as_str().ok_or(io::ErrorKind::InvalidInput)?;
+        paths.push(work.join("additional").join(slug));
+        Ok(())
+    };
+    if command.get("additionalBase").is_some() {
+        add(command)?;
+    } else if command["op"] == "review" {
+        for item in command["items"]
+            .as_array()
+            .ok_or(io::ErrorKind::InvalidInput)?
+        {
+            if item.get("additional").is_some() {
+                add(item)?;
+            }
+        }
+    }
+    Ok(paths)
+}
+
 impl Config {
     fn inspection_targets(&self, work: &Path, input: &Value) -> io::Result<Vec<PathBuf>> {
         let plan = &input["plan"];
@@ -503,15 +525,7 @@ impl Config {
             paths.extend(metadata(&store, branch)?);
             paths.push(dir);
         }
-        if input["command"].get("additionalBase").is_some() {
-            paths.push(
-                work.join("additional").join(
-                    input["command"]["repo"]
-                        .as_str()
-                        .ok_or(io::ErrorKind::InvalidInput)?,
-                ),
-            );
-        }
+        paths.extend(additional_paths(work, &input["command"])?);
         Ok(paths)
     }
     pub(super) fn targets(&self, work: &Path, input: &Value) -> io::Result<Vec<PathBuf>> {
@@ -609,20 +623,8 @@ fn execute_resource(
 ) -> io::Result<Value> {
     let plan = &input["plan"];
     let mut pins = cfg.pin_work(work, plan)?;
-    if input["type"] == "task.git"
-        && matches!(
-            input["command"]["op"].as_str(),
-            Some("advertisement" | "candidate")
-        )
-        && input["command"].get("additionalBase").is_some()
-    {
-        let slug = input["command"]["repo"]
-            .as_str()
-            .ok_or(io::ErrorKind::InvalidInput)?;
-        pins.push(
-            cfg.coordinator()?
-                .pin(&work.join("additional").join(slug), false)?,
-        );
+    for path in additional_paths(work, &input["command"])? {
+        pins.push(cfg.coordinator()?.pin(&path, false)?);
     }
     let id = &input["id"];
     require(!stop.load(Ordering::Acquire) && cfg.current())?;
@@ -661,11 +663,9 @@ impl Executor {
         if plan["kind"] == "triage"
             || (repos.is_empty()
                 && !(input["type"] == "task.git"
-                    && matches!(
-                        input["command"]["op"].as_str(),
-                        Some("advertisement" | "candidate")
-                    )
-                    && input["command"].get("additionalBase").is_some()))
+                    && !additional_paths(&work, &input["command"])
+                        .map_err(|_| 403u16)?
+                        .is_empty()))
             || (input["type"] == "task.prepare" && repos.len() != 1)
         {
             return Err(403);

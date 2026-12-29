@@ -355,6 +355,7 @@ fn candidate(v: &Json, review: bool) -> bool {
             force,
             Some(dependencies),
             Some(urls),
+            additional,
         ],
     ) = strict(
         v,
@@ -366,12 +367,14 @@ fn candidate(v: &Json, review: bool) -> bool {
             "forcePush",
             "dependsOnRepos",
             "remotes",
+            "additional",
         ],
     )
     else {
         return false;
     };
-    (!review || (branch.is_none() && force.is_none()))
+    additional.is_none_or(|v| review && additional_input(v))
+        && (!review || (branch.is_none() && force.is_none()))
         && repo(slug)
         && branch.is_none_or(bounded::<1024>)
         && sha(head)
