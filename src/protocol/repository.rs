@@ -516,7 +516,7 @@ pub(super) fn git(v: &Json) -> bool {
                 && joint.is_none_or(|v|v.get()=="true")
                 && initial.is_none_or(sha)
                 && initial.is_some()==(joint.is_some() && base.is_some() && checkout.is_some())
-                && approval.is_none_or(|a|matches!(strict(a,["base","endpointId","scopeDigest"]),Some([Some(b),Some(e),Some(d)]) if sha(b)&&digest(e)&&digest(d)))
+                && approval.is_none_or(|a|matches!(strict(a,["base","endpointId","scopeDigest","mergeResult"]),Some([Some(b),Some(e),Some(d),merge]) if sha(b)&&digest(e)&&digest(d)&&merge.is_none_or(|v| v.get()=="true")))
                 && clone.is_none_or(|c| base.is_some() && checkout.is_none() && matches!(strict(c,["identity","digest"]),Some([Some(i),Some(d)]) if digest(i)&&digest(d)))
         }
         Some("review") => {

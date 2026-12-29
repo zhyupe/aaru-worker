@@ -149,7 +149,9 @@ fn command_bytes(req: &Value) -> io::Result<String> {
         for &name in keys {
             if let Some(v) = value.get(name) {
                 let encoded = match name {
-                    "approval" => ordered(v, &["base", "endpointId", "scopeDigest"])?,
+                    "approval" => {
+                        ordered(v, &["base", "endpointId", "scopeDigest", "mergeResult"])?
+                    }
                     "standalone" => ordered(v, &["bindingId", "checkoutIdentity", "url"])?,
                     "clone" => ordered(v, &["identity", "digest"])?,
                     _ => serde_json::to_string(v)?,
@@ -239,7 +241,27 @@ pub(super) fn evidence(
             result["dependencies"] = graph::dependencies(dir, url, head, tip)?;
         }
         if let Some(old) = base.filter(|b| *b != tip) {
-            relation = Some(if ancestor(dir, head, tip)? {
+            // A later descendant is not the result of this merge. Bind both
+            // parents, in order, to the reviewed base and task commit.
+            let merged = req["approval"]["mergeResult"] == true
+                && git(
+                    dir,
+                    &[
+                        "--no-replace-objects",
+                        "-c",
+                        "core.commitGraph=false",
+                        "rev-list",
+                        "--parents",
+                        "--max-count=1",
+                        tip,
+                        "--",
+                    ],
+                )?
+                .trim()
+                    == format!("{tip} {old} {head}");
+            relation = Some(if merged {
+                "merged"
+            } else if ancestor(dir, head, tip)? {
                 "contains"
             } else if ancestor(dir, old, tip)? {
                 "advanced"

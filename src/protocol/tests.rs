@@ -659,6 +659,14 @@ fn candidate_inspection_requires_bound_endpoints_and_rejects_write_options() {
     input["command"]["endpointIds"] = json!([]);
     task_error(&input, 400);
     input["command"]["endpointIds"] = json!(["b".repeat(64)]);
+    input["command"]["approval"] = json!({
+        "base":"c".repeat(40), "endpointId":"b".repeat(64),
+        "scopeDigest":"d".repeat(64), "mergeResult":true
+    });
+    task_error(&input, 403);
+    input["command"]["approval"]["mergeResult"] = json!("true");
+    task_error(&input, 400);
+    input["command"].as_object_mut().unwrap().remove("approval");
     input["command"]["forcePush"] = json!(true);
     task_error(&input, 400);
 }
