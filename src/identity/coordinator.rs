@@ -324,6 +324,42 @@ impl Coordinator {
         self.persist(&mut state, id, row)
     }
 
+    // A legacy archive callback could return an I/O error after deleting
+    // the checkout but before discarding history. Only an exact new archive
+    // request for the absent workspace can identify that old failure.
+    pub(crate) fn settle_interrupted_archive(
+        &self,
+        current: Uuid,
+        workspace: &Path,
+        scope_for: impl Fn(&str) -> io::Result<String>,
+    ) -> io::Result<()> {
+        let failures = {
+            let state = self.state.lock().map_err(|_| io::ErrorKind::Other)?;
+            if state.poisoned || state.receipts.contains_key(&current.to_string()) {
+                return Ok(());
+            }
+            let mut ids = Vec::new();
+            for (id, row) in &state.receipts {
+                if row.generation < self.generation
+                    && row.phase == Phase::Unknown
+                    && row.result.is_none()
+                    && row.intent.digest == "workspace"
+                    && row.intent.paths == [workspace]
+                    && row.intent.scope == scope_for(id)?
+                {
+                    ids.push(id.clone());
+                }
+            }
+            ids
+        };
+        for id in failures {
+            let reply = serde_json::json!({"type":"task.error","id":id,"status":502,
+                "code":"WORKER_RESULT_UNKNOWN","message":"上一次工作区归档没有完整的清理回执"});
+            self.complete(&id, Phase::Published, Some(reply))?;
+        }
+        Ok(())
+    }
+
     // Never persist a command, prompt, process output, or an unfiltered request.
     // Only the bounded preparation reply is eligible for a receipt.
     pub(crate) fn workspace(

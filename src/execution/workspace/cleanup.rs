@@ -610,6 +610,14 @@ fn execute(
         )?)
     };
     let keys = history_keys(input)?;
+    if plan["kind"] == "workspace" && !dir(work)? && !cancel.load(Ordering::Acquire) {
+        targets(cfg, plan, work)?;
+        owner.settle_interrupted_archive(key, work, |prior| {
+            let mut original = input.clone();
+            original["id"] = json!(prior);
+            cfg.operation_scope(&original)
+        })?;
+    }
     owner.workspace(
         key,
         cfg.operation_scope(input)?,
@@ -1056,6 +1064,68 @@ mod tests {
             workspace(&work, &plan).unwrap();
             assert!(!work.exists());
         }
+    }
+
+    #[test]
+    fn only_the_same_interrupted_archive_can_finish_a_missing_workspace_after_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(tmp.path()).unwrap();
+        let home = root.join("work");
+        let work = home.join("tasks/t");
+        fs::create_dir_all(&work).unwrap();
+        let open =
+            || identity::execution_in(None, Some(&home), "paired", &root.join("state")).unwrap();
+        let old = Uuid::new_v4();
+        let request = json!({
+            "type":"task.cleanup","id":old.to_string(),
+            "scope":{"projectId":"project","taskId":"t","profileId":"profile"},
+            "plan":{"kind":"workspace","taskId":"t","workspaceDir":work,"logicalBranch":"task/t","sessionIds":[]},
+            "history":[]
+        });
+        let cancel = AtomicBool::new(false);
+        let mut retry = request.clone();
+        retry["id"] = json!(Uuid::new_v4().to_string());
+        let run = |cfg: &Config, req: &Value| {
+            execute(cfg, req, &cleanup_plan(req).unwrap(), &work, &cancel)
+        };
+        {
+            let cfg = open();
+            cfg.coordinator()
+                .unwrap()
+                .workspace(
+                    old,
+                    cfg.operation_scope(&request).unwrap(),
+                    &cancel,
+                    || Ok(vec![work.clone()]),
+                    || {
+                        fs::remove_dir(&work)?;
+                        Err(io::Error::other("archive interrupted after removal"))
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(
+                run(&cfg, &retry).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+        let cfg = open();
+        let mut changed = retry.clone();
+        changed["scope"]["profileId"] = json!("other");
+        assert_eq!(
+            run(&cfg, &changed).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        fs::create_dir(&work).unwrap();
+        assert_eq!(
+            run(&cfg, &retry).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        fs::remove_dir(&work).unwrap();
+        assert_eq!(run(&cfg, &retry).unwrap()["type"], "task.cleaned");
+        let original = run(&cfg, &request).unwrap();
+        assert_eq!(original["type"], "task.error");
+        assert_eq!(original["code"], "WORKER_RESULT_UNKNOWN");
+        assert_eq!(original["id"], request["id"]);
     }
 
     #[test]
