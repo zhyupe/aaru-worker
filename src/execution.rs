@@ -60,7 +60,7 @@ impl Config {
             .as_ref()
             .map_err(|_| io::ErrorKind::WouldBlock.into())
     }
-    fn pin_turn(&self, work: &std::path::Path, req: &Value) -> io::Result<Vec<std::fs::File>> {
+    fn pin_turn(&self, work: &std::path::Path, req: &Value) -> io::Result<Vec<identity::FileLock>> {
         let mut pins = self.pin_work(work, &req["plan"])?;
         // A pipe turn may select existing additional checkouts alongside
         // project worktrees. Pin the actual directories for the entire turn.
@@ -89,7 +89,11 @@ impl Config {
         }
         Ok(pins)
     }
-    fn pin_work(&self, work: &std::path::Path, plan: &Value) -> io::Result<Vec<std::fs::File>> {
+    fn pin_work(
+        &self,
+        work: &std::path::Path,
+        plan: &Value,
+    ) -> io::Result<Vec<identity::FileLock>> {
         let owner = self.coordinator()?;
         let mut pins = vec![owner.pin(work, false)?];
         for repo in plan["repos"].as_array().into_iter().flatten() {

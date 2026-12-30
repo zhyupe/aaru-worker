@@ -16,7 +16,7 @@ mod triage;
 
 pub(crate) use triage::TriageHistory;
 mod coordinator;
-pub(crate) use coordinator::{Coordinator, Permit, Recovery, Slots, Turn};
+pub(crate) use coordinator::{Coordinator, FileLock, Permit, Recovery, Slots, Turn};
 mod leases;
 mod policy;
 pub(crate) use leases::Lease;

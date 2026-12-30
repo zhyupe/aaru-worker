@@ -77,9 +77,11 @@ impl Coordinator {
         drop(state);
         let _guard = ReadGuard(self, ticket);
         let path = target(&self.root, &Self::pin_name(work)?)?;
-        let pin = path.id.map(|_| path.open()).transpose()?;
-        if let Some(file) = &pin {
-            file.try_lock()?;
+        let pin = path
+            .id
+            .map(|_| FileLock::acquire(path.open()?, true))
+            .transpose()?;
+        if pin.is_some() {
             path.verify()?;
         }
         read()

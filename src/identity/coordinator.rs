@@ -51,8 +51,29 @@ struct State {
     poisoned: bool,
 }
 
+pub(crate) struct FileLock(File);
+
+impl FileLock {
+    fn acquire(file: File, exclusive: bool) -> io::Result<Self> {
+        if exclusive {
+            file.try_lock()?;
+        } else {
+            file.try_lock_shared()?;
+        }
+        Ok(Self(file))
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // A concurrent fork can keep a copy until exec. Release our lock
+        // explicitly so that copy cannot stall a restart or workspace cleanup.
+        let _ = self.0.unlock();
+    }
+}
+
 pub(crate) struct Coordinator {
-    _owner: File,
+    _owner: FileLock,
     ledger: std::sync::OnceLock<io::Result<ledger::Ledger>>,
     pub(crate) slots: std::sync::OnceLock<std::sync::Arc<Slots>>,
     domain: String,
@@ -170,7 +191,7 @@ impl Coordinator {
         }
         Ok(format!("{:x}.use", Sha256::digest(key.as_bytes())))
     }
-    pub(crate) fn pin(&self, path: &Path, remove: bool) -> io::Result<File> {
+    pub(crate) fn pin(&self, path: &Path, remove: bool) -> io::Result<FileLock> {
         let name = Self::pin_name(path)?;
         let directory = Directory::open(self.root.clone(), false)?;
         match directory.create(OsStr::new(&name)) {
@@ -179,12 +200,7 @@ impl Coordinator {
             Err(e) => return Err(e),
         }
         let path = CheckedPath::inspect(directory, name.into(), true)?;
-        let file = path.open()?;
-        if remove {
-            file.try_lock()?
-        } else {
-            file.try_lock_shared()?
-        }
+        let file = FileLock::acquire(path.open()?, remove)?;
         path.verify()?;
         Ok(file)
     }
@@ -196,8 +212,7 @@ impl Coordinator {
             Err(e) => return Err(e),
         }
         let lock = target(&root, "owner.lock")?;
-        let owner = lock.open()?;
-        owner.try_lock()?;
+        let owner = FileLock::acquire(lock.open()?, true)?;
         lock.verify()?;
         let domain_file = target(&root, "domain")?;
         let domain = if domain_file.id.is_some() {
@@ -563,6 +578,33 @@ mod tests {
             assert!(owner.state.lock().unwrap().waiting.is_empty());
         });
         owner.finish(&running, Phase::Published).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_inherited_file_descriptor_does_not_extend_a_dropped_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical(dir.path()).unwrap().join("state");
+        let owner = Coordinator::open(root.clone()).unwrap();
+        let inherited = owner._owner.0.try_clone().unwrap();
+        assert!(Coordinator::open(root.clone()).is_err());
+        drop(owner);
+        let next = Coordinator::open(root.clone()).unwrap();
+        drop(inherited);
+        assert!(Coordinator::open(root.clone()).is_err());
+        let work = root.join("workspace");
+        let pin = next.pin(&work, false).unwrap();
+        let inherited = pin.0.try_clone().unwrap();
+        let other = next.pin(&work, false).unwrap();
+        drop(pin);
+        assert!(next.pin(&work, true).is_err());
+        drop(other);
+        let removal = next.pin(&work, true).unwrap();
+        drop(inherited);
+        assert!(next.pin(&work, false).is_err());
+        drop(removal);
+        drop(next);
+        Coordinator::open(root).unwrap();
     }
 
     #[test]
