@@ -317,8 +317,9 @@ mod tests {
         let mut command = json!({"op":"review","branch":"task/test","repo":"worker","capture":false,
             "items":[{"repo":"worker","candidateSha":head,"remote":"origin","remotes":[{"name":"origin","url":url}],"dependsOnRepos":[],
                 "additional":{"bindingId":uuid::Uuid::new_v4().to_string(),"url":url,"baseBranch":"main","cloneIdentity":repository::identity_of(&dir).unwrap()}}]});
-        let check =
-            |request: &Value| super::super::check(&plan, &root, request, &AtomicBool::new(false));
+        let check = |request: &Value| {
+            super::super::check(&plan, &root, request, &AtomicBool::new(false), || true)
+        };
         let result = check(&command).unwrap();
         assert_eq!(result["items"][0]["baseHead"], base);
         assert_eq!(result["items"][0]["head"], head);

@@ -188,15 +188,19 @@ pub(super) fn candidate(
     branch: &str,
     req: &Value,
     stop: &AtomicBool,
+    current: impl Fn() -> bool,
 ) -> io::Result<Value> {
-    let result = inspect_candidate(work, repo, branch, req, stop, |url| {
-        delivery::advertise(url, None, &[])
-    })?;
+    let observe = |url: &str| {
+        let remote = delivery::advertise(url, None, &[])?;
+        if !current() {
+            return Err(io::Error::other("WORKER_SCOPE_FORBIDDEN"));
+        }
+        Ok(remote)
+    };
+    let result = inspect_candidate(work, repo, branch, req, stop, observe)?;
     if req.get("approval").is_some() && req["approval"]["base"] != result["remoteSha"] {
         require(!stop.load(Ordering::Acquire))?;
-        let second = inspect_candidate(work, repo, branch, req, stop, |url| {
-            delivery::advertise(url, None, &[])
-        })?;
+        let second = inspect_candidate(work, repo, branch, req, stop, observe)?;
         require(second == result)?;
     }
     Ok(result)

@@ -392,7 +392,87 @@ fn check_paths(dir: &Path, options: &Value) -> io::Result<()> {
     Ok(())
 }
 
-fn resource(plan: &Value, work: &Path, options: &Value) -> io::Result<Value> {
+fn remote_branch(reference: &str) -> io::Result<Option<String>> {
+    if reference == "HEAD"
+        || reference.starts_with("refs/tags/")
+        || matches!(reference.len(), 40 | 64) && reference.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Ok(None);
+    }
+    let branch = if let Some(name) = reference
+        .strip_prefix("refs/heads/")
+        .or_else(|| reference.strip_prefix("refs/remotes/origin/"))
+        .or_else(|| reference.strip_prefix("origin/"))
+    {
+        name
+    } else {
+        require(!reference.starts_with("refs/"))?;
+        reference
+    };
+    let full = format!("refs/heads/{branch}");
+    require(
+        !branch.starts_with('-')
+            && branch != "HEAD"
+            && crate::protocol::repository::full_ref(&full),
+    )?;
+    Ok(Some(full))
+}
+
+// Pin the advertised tip. A concurrent push must never switch the checkout to a
+// second observation or cause a fallback to a stale local branch.
+fn remote_start(
+    source: &Path,
+    url: &str,
+    name: &str,
+    authorize: impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<String> {
+    let store = common(source)?;
+    let check = || -> io::Result<()> {
+        authorize(&store)?;
+        require(same(&common(source)?, &store) && review::fetch_remote(source, "origin")? == url)?;
+        let objects = store.join("objects");
+        require(
+            same(&canonical(&objects)?, &objects)
+                && !objects.join("info/alternates").try_exists()?,
+        )?;
+        for entry in std::fs::read_dir(&objects)? {
+            let entry = entry?;
+            let part = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let object_dir = matches!(part.as_str(), "pack" | "info")
+                || part.len() == 2 && part.bytes().all(|b| b.is_ascii_hexdigit());
+            if object_dir
+                && (!entry.file_type()?.is_dir()
+                    || !same(&canonical(&entry.path())?, &entry.path()))
+            {
+                return Err(io::Error::other("NODE_PATH_FORBIDDEN"));
+            }
+        }
+        Ok(())
+    };
+    check()?;
+    let failed = || io::Error::other("REPOSITORY_FETCH_FAILED");
+    let seen = review::delivery::observe(url, name).map_err(|_| failed())?;
+    let sha = seen["sha"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("REPOSITORY_REF_MISSING"))?;
+    check()?;
+    let available = || commit(source, sha).is_ok_and(|id| id == sha);
+    if !available() {
+        review::delivery::fetch(source, url, name).map_err(|_| failed())?;
+        check()?;
+        if !available() {
+            return Err(failed());
+        }
+    }
+    Ok(sha.to_owned())
+}
+
+fn prepare_resource(
+    plan: &Value,
+    work: &Path,
+    options: &Value,
+    authorize: impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<Value> {
     let repo = &plan["repos"][0];
     let source = Path::new(repo["sourceDir"].as_str().unwrap());
     let base = repo["baseBranch"].as_str().unwrap();
@@ -408,28 +488,37 @@ fn resource(plan: &Value, work: &Path, options: &Value) -> io::Result<Value> {
         .unwrap()
         .iter()
         .filter(|r| r["name"] == "origin");
-    if let Some(origin) = origins.next() {
-        require(
-            origins.next().is_none()
-                && origin["url"]
-                    == git(source, &["remote", "get-url", "--all", "origin"])?.trim_end(),
-        )?;
+    let origin = origins
+        .next()
+        .map(|o| o["url"].as_str().ok_or(io::ErrorKind::InvalidData))
+        .transpose()?;
+    if let Some(url) = origin {
+        require(origins.next().is_none() && review::fetch_remote(source, "origin")? == url)?;
     }
     let base_ref = format!("refs/heads/{base}");
-    let base_sha = commit(source, &base_ref)?;
     let reference = options["ref"].as_str().unwrap_or(&base_ref);
-    let start = commit(source, reference)?;
-    let (target, path, sha, owner) = if repo["read"] == true {
-        require(
-            reference == "HEAD"
-                || reference.starts_with("refs/tags/")
-                || reference == start
-                || !options["remotes"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|r| r["name"] == "origin"),
-        )?;
+    let read = repo["read"] == true;
+    let target = work.join("repos").join(slug);
+    let fresh = !read && options["bound"] != true && !target.try_exists()?;
+    let mut base_sha = commit(source, &base_ref)?;
+    let start = if let Some(url) = origin
+        && (read || fresh)
+        && let Some(name) = remote_branch(reference)?
+        && (read || name == base_ref)
+    {
+        // No snapshot or task branch has been published yet. A failed
+        // observation is a definite precondition failure, never an unknown
+        // workspace mutation that would block the next preparation.
+        let sha = remote_start(source, url, &name, authorize)
+            .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?;
+        if fresh {
+            base_sha = sha.clone();
+        }
+        sha
+    } else {
+        commit(source, reference)?
+    };
+    let (target, path, sha, owner) = if read {
         (
             snapshot(work, source, slug, &start)?,
             format!("snapshots/{slug}/{start}"),
@@ -437,9 +526,8 @@ fn resource(plan: &Value, work: &Path, options: &Value) -> io::Result<Value> {
             "snapshot",
         )
     } else {
-        let target = work.join("repos").join(slug);
         require(branch != base)?;
-        if !target.try_exists()? && options["bound"] != true {
+        if fresh {
             let name = format!("refs/heads/{branch}");
             require(
                 !git(source, &["for-each-ref", "--format=%(refname)", &name])?
@@ -566,15 +654,8 @@ impl Config {
             )?;
             let git_dir = common(source)?;
             if repo["read"] == true {
-                let options = &input["options"];
-                let base = format!(
-                    "refs/heads/{}",
-                    repo["baseBranch"]
-                        .as_str()
-                        .ok_or(io::ErrorKind::InvalidInput)?
-                );
-                let sha = commit(source, options["ref"].as_str().unwrap_or(&base))?;
-                paths.push(work.join("snapshots").join(slug).join(sha));
+                // A remote read resolves its SHA only after acquiring the workspace lock.
+                paths.push(work.join("snapshots").join(slug));
                 continue;
             }
             let target = work.join("repos").join(slug);
@@ -639,7 +720,17 @@ fn execute_resource(
             stop,
             || cfg.targets(work, input),
             || {
-                let result = resource(plan, work, &input["options"])?;
+                let result = prepare_resource(plan, work, &input["options"], |store| {
+                    if stop.load(Ordering::Acquire) || !cfg.current() {
+                        return Err(io::Error::other("WORKER_SCOPE_FORBIDDEN"));
+                    }
+                    require(
+                        cfg.policy
+                            .allowed_roots
+                            .iter()
+                            .any(|root| contains(Path::new(root), store)),
+                    )
+                })?;
                 Ok(json!({"type":"task.prepared","id":id,"result":result}))
             },
         );
@@ -647,7 +738,7 @@ fn execute_resource(
     let result = cfg.coordinator()?.inspect(
         stop,
         || cfg.inspection_targets(work, input),
-        || review::check(plan, work, &input["command"], stop),
+        || review::check(plan, work, &input["command"], stop, || cfg.current()),
     )?;
     require(!stop.load(Ordering::Acquire) && cfg.current())?;
     Ok(json!({"type":"task.git_result","id":id,"result":result}))
@@ -658,7 +749,7 @@ impl Executor {
         if self.task_slots_full() || self.jobs.contains_key(id) {
             return Err(429);
         }
-        let cfg = self.config.clone().ok_or(403u16)?;
+        let cfg = self.config.clone().filter(|c| c.current()).ok_or(403u16)?;
         let plan = &input["plan"];
         let work = cfg.directory(plan).ok_or(403u16)?;
         let repos = plan["repos"].as_array().ok_or(403u16)?;
@@ -695,11 +786,14 @@ impl Executor {
                 let result = execute_resource(&cfg, &input, &work, &stop);
                 let reply = result.unwrap_or_else(|error| {
                     if error.kind()==io::ErrorKind::WouldBlock {return json!({"type":"task.error","id":key,"status":502,"code":"WORKER_TASK_FAILED","message":"Check original operation before retrying"})}
-                    json!({
-                        "type":"task.error","id":key,"status":409,
-                        "code":"TASK_REPOSITORY_CHANGED",
-                        "message":"Could not verify repository binding"
-                    })
+                    let (status, code, message) = match error.to_string().as_str() {
+                        "REPOSITORY_FETCH_FAILED" => (409, "REPOSITORY_FETCH_FAILED", "无法核实或获取远端分支版本，请检查节点网络和仓库读取权限后重试"),
+                        "REPOSITORY_REF_MISSING" => (409, "REPOSITORY_REF_MISSING", "指定的远端分支不存在"),
+                        "NODE_PATH_FORBIDDEN" => (403, "NODE_PATH_FORBIDDEN", "Git 对象目录无效或包含符号链接"),
+                        "WORKER_SCOPE_FORBIDDEN" => (403, "WORKER_SCOPE_FORBIDDEN", "Worker 授权已变更"),
+                        _ => (409, "TASK_REPOSITORY_CHANGED", "Could not verify repository binding"),
+                    };
+                    json!({"type":"task.error","id":key,"status":status,"code":code,"message":message})
                 });
                 let _ = tx.blocking_send(Event(reply.to_string().into_bytes(), Some(key)));
             })
@@ -712,6 +806,81 @@ impl Executor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn resource(plan: &Value, work: &Path, options: &Value) -> io::Result<Value> {
+        prepare_resource(plan, work, options, |_| Ok(()))
+    }
+    #[test]
+    fn prepares_remote_baseline_without_rewriting_checkout_or_reusing_stale_refs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = canonical(temp.path()).unwrap();
+        let upstream = root.join("upstream");
+        let source = root.join("local");
+        let work = root.join("task");
+        git(&root, &["init", "-b", "main", "upstream"]).unwrap();
+        let advance = |msg: &str| {
+            git(
+                &upstream,
+                &[
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    msg,
+                ],
+            )
+            .unwrap();
+            commit(&upstream, "HEAD").unwrap()
+        };
+        let first = advance("first");
+        git(&root, &["clone", upstream.to_str().unwrap(), "local"]).unwrap();
+        let next = advance("next");
+        let write = json!({"branch":"task/t","repos":[{"sourceDir":source,"repoSlug":"app","baseBranch":"main"}]});
+        let mut read = write.clone();
+        read["repos"][0]["read"] = json!(true);
+        let mut options = json!({"bound":false,"remotes":[{"name":"origin","url":upstream}]});
+        let snapshot = resource(&read, &work, &options).unwrap();
+        assert_eq!(snapshot["sha"], next);
+        for reference in [
+            "main",
+            "refs/heads/main",
+            "origin/main",
+            "refs/remotes/origin/main",
+        ] {
+            options["ref"] = reference.into();
+            assert_eq!(resource(&read, &work, &options).unwrap(), snapshot);
+        }
+        options["ref"] = first.clone().into();
+        assert_eq!(resource(&read, &work, &options).unwrap()["sha"], first);
+        let tip = advance("newest");
+        options["ref"] = "main".into();
+        let created = resource(&write, &work, &options).unwrap();
+        assert_eq!(created["sha"], tip);
+        assert_eq!(created["baseSha"], tip);
+        for r in ["HEAD", "refs/heads/main", "refs/remotes/origin/main"] {
+            assert_eq!(commit(&source, r).unwrap(), first);
+        }
+        assert!(!source.join(".git/FETCH_HEAD").exists());
+        assert_eq!(
+            commit(&work.join(snapshot["path"].as_str().unwrap()), "HEAD").unwrap(),
+            next
+        );
+        let task = work.join("repos/app");
+        std::fs::write(task.join("draft"), "keep").unwrap();
+        std::fs::rename(&upstream, root.join("offline")).unwrap();
+        options["bound"] = true.into();
+        assert_eq!(resource(&write, &work, &options).unwrap()["sha"], tip);
+        assert_eq!(std::fs::read_to_string(task.join("draft")).unwrap(), "keep");
+        assert_eq!(
+            resource(&read, &work, &options).unwrap_err().to_string(),
+            "REPOSITORY_FETCH_FAILED"
+        );
+        options["ref"] = first.clone().into();
+        assert_eq!(resource(&read, &work, &options).unwrap()["sha"], first);
+    }
+
     #[test]
     fn checkout_preserves_work_and_rejects_branch_drift() {
         let root = tempfile::tempdir().unwrap();
@@ -770,7 +939,7 @@ mod tests {
             let stop = AtomicBool::new(false);
             let head = commit(&path, "HEAD").unwrap();
             let verify = json!({"op":"verify","repo":"fixture","branch":"task/t","head":head});
-            let check = |req: &Value| review::check(&plan, &work, req, &stop);
+            let check = |req: &Value| review::check(&plan, &work, req, &stop, || true);
             assert_eq!(check(&verify).unwrap(), json!({"op":"verify","sha":head}));
             let mut review = json!({"op":"review","repo":"fixture","branch":"task/t","capture":false,"items":[{"repo":"fixture","candidateSha":head,"remote":"origin","remotes":[],"dependsOnRepos":[]} ]});
             review["capture"] = json!(true);
@@ -851,7 +1020,7 @@ mod tests {
             // A distinct push URL must not block a read-only review or change its baseline.
             review["capture"] = json!(true);
             assert_eq!(
-                review::inspect(&plan, &work, &review, &stop).unwrap()["items"][0]["remoteBaseHead"],
+                review::inspect(&plan, &work, &review, &stop, || true).unwrap()["items"][0]["remoteBaseHead"],
                 head
             );
             review["capture"] = json!(false);

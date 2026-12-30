@@ -105,6 +105,8 @@ enum Reply<'a> {
         quota: Option<bool>,
         #[serde(rename = "workspaceResources", skip_serializing_if = "Option::is_none")]
         workspace: Option<bool>,
+        #[serde(rename = "readRefresh", skip_serializing_if = "Option::is_none")]
+        read_refresh: Option<bool>,
         #[serde(rename = "endpointInspection", skip_serializing_if = "Option::is_none")]
         endpoint: Option<bool>,
         #[serde(rename = "gitAdvertisement", skip_serializing_if = "Option::is_none")]
@@ -313,6 +315,7 @@ pub fn respond(
                 && config.is_some_and(|cfg| cfg.node_id != "stdio");
             executor.base_sets = executor.git_advertisement && probe["baseSets"] == true;
             let mut reply = Reply::Probe {
+                read_refresh: workspace.filter(|_| probe["readRefresh"] == true),
                 base_sets: executor.base_sets.then_some(true),
                 advertisement: executor.git_advertisement.then_some(true),
                 endpoint: executor.endpoint_inspection.then_some(true),
@@ -746,6 +749,19 @@ pub fn respond(
                         "WORKER_SCOPE_FORBIDDEN"
                     },
                     message: "Worker resource admission failed",
+                }
+            }
+            Refusal::Forbidden
+                if kind == "task.git"
+                    && executor.git_advertisement
+                    && !executor.base_sets
+                    && parse()?["command"]["joint"] == true =>
+            {
+                Reply::TaskError {
+                    id,
+                    status: 400,
+                    code: "INVALID_WORKER_TASK",
+                    message: "Joint candidate inspection not negotiated",
                 }
             }
             Refusal::Forbidden if kind == "task.cleanup" && config.is_some() => {

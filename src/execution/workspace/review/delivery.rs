@@ -43,7 +43,7 @@ pub(super) fn read(
     Ok(observed)
 }
 
-pub(super) fn observe(url: &str, target: &str) -> io::Result<Value> {
+pub(in crate::execution::workspace) fn observe(url: &str, target: &str) -> io::Result<Value> {
     parse(
         &advertise(url, Some("--symref"), &["HEAD", target])?,
         target,
@@ -82,6 +82,14 @@ pub(super) fn isolated_graph(url: &str, tip: &str, store: &Path) -> io::Result<t
         format!("{name}\n"),
     )?;
     Ok(tmp)
+}
+
+pub(in crate::execution::workspace) fn fetch(
+    cwd: &Path,
+    url: &str,
+    reference: &str,
+) -> io::Result<()> {
+    remote(cwd, url, Some(reference), None, &[]).map(|_| ())
 }
 
 fn remote(
@@ -123,6 +131,11 @@ fn remote(
             "--no-recurse-submodules",
             "--no-write-fetch-head",
             "--no-auto-maintenance",
+            "--no-write-commit-graph",
+            "--keep",
+            "--no-prune",
+            "--no-prune-tags",
+            "--refmap=",
             "--",
             &name,
             tip,

@@ -4,7 +4,7 @@ mod advertisement;
 pub(super) mod candidate;
 #[cfg(test)]
 pub(super) use advertisement::inspect_candidate;
-mod delivery;
+pub(super) mod delivery;
 mod graph;
 use super::*;
 use sha2::{Digest, Sha256};
@@ -77,7 +77,7 @@ pub(super) fn literal_remote(dir: &Path, remote: &str) -> io::Result<String> {
     Ok(fetch)
 }
 
-fn fetch_remote(dir: &Path, remote: &str) -> io::Result<String> {
+pub(super) fn fetch_remote(dir: &Path, remote: &str) -> io::Result<String> {
     let fetch = git(dir, &["remote", "get-url", "--all", "--", remote])?;
     let actual = fetch.lines().next().ok_or(io::ErrorKind::InvalidData)?;
     require(
@@ -199,6 +199,7 @@ pub(super) fn inspect(
     work: &Path,
     request: &Value,
     stop: &AtomicBool,
+    current: impl Fn() -> bool + Copy,
 ) -> io::Result<Value> {
     let branch = plan["branch"].as_str().ok_or(io::ErrorKind::InvalidInput)?;
     require(request["branch"] == branch && !stop.load(Ordering::Acquire))?;
@@ -235,7 +236,7 @@ pub(super) fn inspect(
             require(repos.len() == 1)?;
             get(&request["repo"])?
         };
-        return advertisement::candidate(work, repo, branch, request, stop);
+        return advertisement::candidate(work, repo, branch, request, stop, current);
     }
     if request["op"] == "endpoint" {
         require(repos.len() == 1)?;
@@ -410,10 +411,11 @@ pub(super) fn check(
     work: &Path,
     request: &Value,
     stop: &AtomicBool,
+    current: impl Fn() -> bool + Copy,
 ) -> io::Result<Value> {
-    let mut result = inspect(plan, work, request, stop)?;
+    let mut result = inspect(plan, work, request, stop, current)?;
     if request["op"] != "read" && request["op"] != "advertisement" && request["op"] != "candidate" {
-        require(result == inspect(plan, work, request, stop)?)?;
+        require(result == inspect(plan, work, request, stop, current)?)?;
     }
     if request["op"] == "review" && request["capture"] == true {
         let branch = plan["branch"].as_str().ok_or(io::ErrorKind::InvalidInput)?;
