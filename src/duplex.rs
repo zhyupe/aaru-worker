@@ -19,7 +19,8 @@ pub enum Fault {
     State,
     TooLarge,
     InputLimit,
-    OutputLimit,
+    LineLimit,
+    OutputLimit(Stream),
     Timeout,
     Broken,
 }
@@ -109,8 +110,12 @@ fn reader(mut source: impl Read, stream: Stream, tx: SyncSender<Result<Packet, F
     loop {
         let size = match source.read(&mut buf) {
             Ok(0) => {
-                if stream == Stream::Stdout && line != 0 && (total == LIMIT || line > 512 * 1024) {
-                    let _ = tx.send(Err(Fault::OutputLimit));
+                if stream == Stream::Stdout && line != 0 {
+                    if line > 512 * 1024 {
+                        let _ = tx.send(Err(Fault::LineLimit));
+                    } else if total == LIMIT {
+                        let _ = tx.send(Err(Fault::OutputLimit(stream)));
+                    }
                 }
                 break;
             }
@@ -136,13 +141,13 @@ fn reader(mut source: impl Read, stream: Stream, tx: SyncSender<Result<Packet, F
                 previous_cr = byte == b'\r';
                 total += 1;
                 if line > 512 * 1024 + usize::from(previous_cr) {
-                    let _ = tx.send(Err(Fault::OutputLimit));
+                    let _ = tx.send(Err(Fault::LineLimit));
                     return;
                 }
             }
         }
         if total > LIMIT {
-            let _ = tx.send(Err(Fault::OutputLimit));
+            let _ = tx.send(Err(Fault::OutputLimit(stream)));
             break;
         }
         if tx
@@ -304,14 +309,23 @@ mod tests {
         let mut bytes = vec![b'x'; 512 * 1024];
         bytes.push(b'\r');
         reader(bytes.as_slice(), Stream::Stdout, tx);
-        assert!(matches!(
-            rx.into_iter().last(),
-            Some(Err(Fault::OutputLimit))
-        ));
+        assert!(matches!(rx.into_iter().last(), Some(Err(Fault::LineLimit))));
         bytes.push(b'\n');
         let (tx, rx) = sync_channel(70);
         reader(bytes.as_slice(), Stream::Stdout, tx);
         assert!(rx.into_iter().all(|r| r.is_ok()));
+    }
+    #[test]
+    fn accumulated_output_identifies_the_stream() {
+        for stream in [Stream::Stdout, Stream::Stderr] {
+            let (tx, rx) = sync_channel(4);
+            let producer =
+                thread::spawn(move || reader(io::repeat(b'\n').take(LIMIT as u64 + 1), stream, tx));
+            assert!(
+                matches!(rx.into_iter().last(), Some(Err(Fault::OutputLimit(s))) if s == stream)
+            );
+            producer.join().unwrap();
+        }
     }
     #[test]
     fn exact_credit_and_deadline() {

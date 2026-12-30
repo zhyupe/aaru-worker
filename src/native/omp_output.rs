@@ -27,7 +27,28 @@ fn has_snapshot(line: &[u8]) -> bool {
         )
 }
 
-fn trim_oversized_result(result: &mut Value) {
+// OMP keeps the actual image in its conversation. The Server's safeToolValue
+// clips each string at 4,000 characters, leaving unusable base64 in the timeline.
+fn trim_result(result: &mut Value, oversized: bool) -> bool {
+    let mut changed = false;
+    if let Some(Value::Array(parts)) = result.get_mut("content") {
+        for part in parts {
+            if part["type"] == "image"
+                && part["mimeType"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("image/"))
+                && part["data"].as_str().is_some_and(|s| s.len() > 4000)
+                && let Some(image) = part.as_object_mut()
+            {
+                image.remove("data");
+                image.insert("dataOmitted".into(), Value::Bool(true));
+                changed = true;
+            }
+        }
+    }
+    if !oversized {
+        return changed;
+    }
     if let Some(Value::Object(details)) = result.get_mut("details") {
         details.remove("trace");
         // OMP also embeds a diff preview per changed file in bash results.
@@ -53,6 +74,7 @@ fn trim_oversized_result(result: &mut Value) {
             }
         }
     }
+    true
 }
 
 // OMP repeats tool output in both message events and again in turn_end.
@@ -80,8 +102,8 @@ fn trim_message(message: &mut Value, results: &VecDeque<[u8; 32]>, oversized: bo
                 obj.remove("content");
                 obj.remove("details");
             }
-        } else if oversized {
-            trim_oversized_result(message);
+        } else {
+            trim_result(message, oversized);
         }
     }
 }
@@ -201,11 +223,11 @@ impl<R: Read> Read for OmpOutput<R> {
                         }
                         self.results.push_back(key);
                     }
-                    if !oversized {
+                    if !frame
+                        .get_mut("result")
+                        .is_some_and(|result| trim_result(result, oversized))
+                    {
                         return self.pending.read(buf);
-                    }
-                    if let Some(result) = frame.get_mut("result") {
-                        trim_oversized_result(result);
                     }
                 } else if matches!(
                     frame["type"].as_str(),
@@ -375,7 +397,7 @@ mod tests {
             state.replace("get_state", "unknown"),
             state.replace("dumpTools", "errorMessage"),
         ] {
-            assert_eq!(drain(format!("{input}\n")), Err(Fault::OutputLimit));
+            assert_eq!(drain(format!("{input}\n")), Err(Fault::LineLimit));
         }
     }
 
@@ -519,6 +541,67 @@ mod tests {
     }
 
     #[test]
+    fn image_reads_keep_measurements_without_relaying_large_inline_previews() {
+        let image = json!({"type":"image","mimeType":"image/webp","data":STANDARD.encode(vec![1; 410_000])});
+        let result = json!({"role":"toolResult","toolCallId":"shot","isError":true,
+            "content":[{"type":"text","text":"comparison failed"},image],
+            "details":{"fileSize":604831,"width":1420}});
+        let stream = format!(
+            "{{\"type\":\"tool_execution_end\",\"toolCallId\":\"shot\",\"result\":{result}}}\n\
+             {{\"type\":\"message_end\",\"message\":{result}}}\n\
+             {{\"type\":\"turn_end\",\"toolResults\":[{result}]}}\n"
+        );
+        assert!(stream.lines().all(|line| line.len() > FRAME_LIMIT));
+        let output = drain(stream).unwrap();
+        let frames: Vec<Value> = output
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        let first = &frames[0]["result"];
+        assert_eq!(first["content"][0], result["content"][0]);
+        assert_eq!(
+            first["content"][1],
+            json!({"type":"image","mimeType":"image/webp","dataOmitted":true})
+        );
+        assert_eq!(first["details"], result["details"]);
+        assert_eq!(first["isError"], true);
+        for repeated in [&frames[1]["message"], &frames[2]["toolResults"][0]] {
+            assert_eq!(repeated["toolCallId"], "shot");
+            assert!(repeated.get("content").is_none());
+        }
+    }
+
+    #[test]
+    fn image_batches_fit_the_turn_budget_even_with_unpaired_results() {
+        let data = STANDARD.encode(vec![2; 105_000]);
+        let result = json!({"role":"toolResult","content":[{"type":"image","mimeType":"image/png","data":data}]});
+        let read = format!("{{\"type\":\"tool_execution_end\",\"result\":{result}}}\n");
+        let group = format!(
+            "{{\"type\":\"turn_end\",\"toolResults\":[{result},{result},{result},{result}]}}\n"
+        );
+        assert!(read.len() < FRAME_LIMIT && group.len() > FRAME_LIMIT);
+        let mut input = read.repeat(120);
+        assert!(input.len() > SNAPSHOT_LIMIT);
+        input.push_str(&group);
+        let output = drain(input).unwrap();
+        assert_eq!(output.matches("dataOmitted").count(), 124);
+        assert_eq!(output.lines().count(), 121);
+    }
+
+    #[test]
+    fn small_images_and_unrelated_data_are_preserved() {
+        let data = "a".repeat(4001);
+        let result = json!({"content":[
+          {"type":"image","mimeType":"image/png","data":"a".repeat(4000)},
+          {"type":"text","mimeType":"image/png","data":data},
+          {"type":"image","mimeType":"text/plain","data":data},
+          {"type":"image","data":data}
+        ]});
+        let frame = format!("{{\"type\":\"tool_execution_end\",\"result\":{result}}}\n");
+        assert_eq!(drain(frame.clone()).unwrap(), frame);
+    }
+
+    #[test]
     fn oversized_content_invalid_or_unbounded_snapshots_still_fail() {
         let data = "x".repeat(FRAME_LIMIT + 1);
         for input in [
@@ -530,13 +613,13 @@ mod tests {
                 "x".repeat(SNAPSHOT_LIMIT)
             ),
         ] {
-            assert_eq!(drain(input), Err(Fault::OutputLimit));
+            assert_eq!(drain(input), Err(Fault::LineLimit));
         }
     }
 
     #[test]
     fn oversized_line_still_fails() {
-        assert_eq!(drain("x".repeat(512 * 1024 + 1)), Err(Fault::OutputLimit));
+        assert_eq!(drain("x".repeat(512 * 1024 + 1)), Err(Fault::LineLimit));
     }
 
     #[test]

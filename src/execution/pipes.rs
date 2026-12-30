@@ -1367,7 +1367,16 @@ fn pump(
             }
             Ok(None) => thread::sleep(Duration::from_millis(5)),
             Err(Fault::Timeout) => return Ok(error(req, 504, "WORKER_TIMEOUT")),
-            Err(Fault::OutputLimit) => return Ok(error(req, 413, "WORKER_OUTPUT_LIMIT")),
+            Err(fault @ (Fault::LineLimit | Fault::OutputLimit(_))) => {
+                let message = match fault {
+                    Fault::OutputLimit(Stream::Stdout) => "Worker stdout exceeds 16 MiB",
+                    Fault::OutputLimit(Stream::Stderr) => "Worker stderr exceeds 16 MiB",
+                    _ => "Worker output line exceeds 512 KiB",
+                };
+                let mut reply = error(req, 413, "WORKER_OUTPUT_LIMIT");
+                reply["message"] = json!(message);
+                return Ok(reply);
+            }
             Err(_) => return Ok(error(req, 502, "WORKER_TASK_FAILED")),
         }
     }
