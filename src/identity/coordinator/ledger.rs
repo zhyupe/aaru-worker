@@ -41,10 +41,11 @@ fn decode(raw: &[u8]) -> rusqlite::Result<Value> {
     serde_json::from_slice(raw).map_err(|_| rusqlite::Error::InvalidQuery)
 }
 fn db_err(error: rusqlite::Error) -> io::Error {
-    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) {
-        return io::Error::new(io::ErrorKind::WouldBlock, error);
+    match error.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DatabaseBusy) => io::Error::new(io::ErrorKind::WouldBlock, error),
+        Some(rusqlite::ErrorCode::DiskFull) => io::Error::new(io::ErrorKind::StorageFull, error),
+        _ => io::ErrorKind::InvalidData.into(),
     }
-    io::ErrorKind::InvalidData.into()
 }
 
 fn private_dir(dir: &Path) -> io::Result<()> {
@@ -209,11 +210,13 @@ impl Ledger {
             Ok(value)
         })();
         if let Err(error) = &outcome {
-            // A reader can hold the SQLite lock past the busy timeout. After a
-            // verified rollback the failed turn can still journal its exit, and
-            // other sessions can proceed. Never repeat the failed operation.
-            let rolled_back = error.kind() == io::ErrorKind::WouldBlock
-                && error.get_ref().is_some_and(|e| e.is::<rusqlite::Error>())
+            // SQLITE_FULL can roll back the transaction automatically. Keep the
+            // connection only after verifying that rollback and both identities.
+            // The failed input or output itself is never retried.
+            let rolled_back = matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::StorageFull
+            ) && error.get_ref().is_some_and(|e| e.is::<rusqlite::Error>())
                 && locked.as_ref().is_some_and(Connection::is_autocommit)
                 && self.file.verify().is_ok()
                 && self.anchor.verify().is_ok();
@@ -255,8 +258,18 @@ impl Coordinator {
             .get_or_init(|| std::sync::Arc::new(Slots::new(self.generation, limit, prior))))
     }
 
-    pub(crate) fn prepare_turns(&self, records: &Path, node: &str) -> io::Result<()> {
-        self.store_for(records, node).map(|_| ())
+    // Reserve real blocks on the ledger filesystem before admitting a new pipe.
+    // Releasing them after close leaves room for the SQLite rollback journal
+    // and the small failure receipt even if the last output filled the disk.
+    pub(crate) fn prepare_turns(&self, records: &Path, node: &str) -> io::Result<File> {
+        let ledger = self.store_for(records, node)?;
+        ledger.file.verify()?;
+        let mut reserve = tempfile::tempfile_in(&ledger.dir)?;
+        for _ in 0..16 {
+            reserve.write_all(&[0; 8192])?;
+        }
+        reserve.sync_data()?;
+        Ok(reserve)
     }
 
     fn store_for(&self, records: &Path, node: &str) -> io::Result<&Ledger> {
@@ -273,7 +286,7 @@ impl Coordinator {
                 Ok(ledger)
             })
             .as_ref()
-            .map_err(|_| io::ErrorKind::InvalidData)?;
+            .map_err(|error| error.kind())?;
         require(ledger.owner == owner)?;
         Ok(ledger)
     }
@@ -315,15 +328,22 @@ impl Coordinator {
             while let Some(row) = rows.next()? {
                 let body: Vec<u8> = row.get(3)?;
                 let Ok(reply) = decode(&body) else { continue };
-                let Some(id) = reply["id"].as_str() else { continue };
+                let Some(id) = reply["id"].as_str() else {
+                    continue;
+                };
                 if pending.get(id) != Some(&row.get::<_, u64>(2)?) {
                     continue;
                 }
                 let turn: String = row.get(0)?;
                 let session: String = row.get(1)?;
+                let (status, code) = match reply["code"].as_str() {
+                    Some("WORKER_RESULT_UNKNOWN") => (409, "WORKER_RESULT_UNKNOWN"),
+                    Some("WORKER_DISK_FULL") => (507, "WORKER_DISK_FULL"),
+                    _ => continue,
+                };
                 let expected = serde_json::json!({
                     "id": id, "turnId": turn, "sessionId": session, "type": "exec.error",
-                    "code": "WORKER_RESULT_UNKNOWN", "status": 409, "message": "Worker execution failed"
+                    "code": code, "status": status, "message": "Worker execution failed"
                 });
                 if reply != expected
                     || Uuid::try_parse(&row.get::<_, String>(5)?).is_err()
@@ -332,10 +352,13 @@ impl Coordinator {
                     continue;
                 }
                 // Request IDs are distinct from turn IDs. Verify both ends.
-                let first: Option<Vec<u8>> = tx.query_row(
-                    "SELECT body FROM events WHERE owner=? AND turn=? AND seq=1",
-                    params![ledger.owner, turn], |r| r.get(0),
-                ).optional()?;
+                let first: Option<Vec<u8>> = tx
+                    .query_row(
+                        "SELECT body FROM events WHERE owner=? AND turn=? AND seq=1",
+                        params![ledger.owner, turn],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
                 if let Some(start) = first.and_then(|bytes| decode(&bytes).ok())
                     && start["type"] == "exec.started"
                     && start["turnId"] == turn
@@ -352,10 +375,11 @@ impl Coordinator {
         }
         Ok(())
     }
-    // An earlier coordinator may have closed a read pipe but failed to
-    // persist its terminal frame. Retire only the old transport. Never
-    // infer delivery or retry an input from an acknowledgement.
-    fn retire_interrupted_reader(
+    // A lost terminal frame alone proves nothing. A post-close disk error
+    // published by this workspace can supply the missing ledger result.
+    // The older read-only fallback still requires a prior generation and
+    // only the initial input acknowledgements. Neither path replays input.
+    fn recover_interrupted(
         &self,
         records: &Path,
         ledger: &Ledger,
@@ -363,21 +387,25 @@ impl Coordinator {
         turn: &str,
     ) -> io::Result<()> {
         let candidate = ledger.transaction(|tx| {
-            tx.query_row("SELECT generation,seq FROM turns WHERE owner=? AND session=? AND turn=? AND generation<? AND seq BETWEEN 1 AND 3 AND cancelled=0 AND result IS NULL AND result_digest IS NULL AND reaped IS NULL AND acknowledged=0",
-                params![ledger.owner,session,turn,self.generation], |r|Ok((r.get::<_,u64>(0)?,r.get::<_,u64>(1)?))).optional()
-        })?;
-        let Some((generation, seq)) = candidate else {
-            return Ok(());
-        };
-        let Some(first) = ledger.transaction(|tx| {
             tx.query_row(
-                "SELECT body FROM events WHERE owner=? AND turn=? AND seq=1",
-                params![ledger.owner, turn],
-                |r| r.get::<_, Vec<u8>>(0),
+                "SELECT t.generation,t.seq,t.cancelled,e.body FROM turns t JOIN events e
+                 ON e.owner=t.owner AND e.turn=t.turn AND e.seq=1
+                 WHERE t.owner=? AND t.session=? AND t.turn=? AND t.seq>0
+                 AND t.result IS NULL AND t.result_digest IS NULL
+                 AND t.reaped IS NULL AND t.acknowledged=0",
+                params![ledger.owner, session, turn],
+                |r| {
+                    Ok((
+                        r.get::<_, u64>(0)?,
+                        r.get::<_, u64>(1)?,
+                        r.get::<_, bool>(2)?,
+                        r.get::<_, Vec<u8>>(3)?,
+                    ))
+                },
             )
             .optional()
-        })?
-        else {
+        })?;
+        let Some((generation, seq, cancelled, first)) = candidate else {
             return Ok(());
         };
         let start: Value = serde_json::from_slice(&first)?;
@@ -391,35 +419,84 @@ impl Coordinator {
         {
             return Ok(());
         }
-        {
+        let path = records.join("executions").join(id);
+        let failure = {
             let state = self.state.lock().map_err(|_| io::ErrorKind::Other)?;
-            let Some(receipt) = state.receipts.get(id) else {
+            let Some(row) = state.receipts.get(id) else {
                 return Ok(());
             };
-            if state.poisoned
-                || receipt.phase != Phase::Unknown
-                || receipt.generation != generation
-                || receipt.intent.digest != "workspace"
-                || receipt.intent.paths != [records.join("executions").join(id)]
-            {
+            if state.poisoned || row.generation != generation {
                 return Ok(());
             }
-        }
-        // Phase::Unknown is written after the workspace callback returned.
-        // The generation lock excludes the previous supervisor. Preserve its
-        // events and the unknown workspace receipt, with no synthetic success.
-        let error = serde_json::json!({"type":"exec.error","id":id,"turnId":turn,"sessionId":session,
-            "code":"WORKER_RESULT_UNKNOWN","status":409,"message":"Prior read supervisor exited without a terminal result"});
-        let bytes = serde_json::to_vec(&error)?;
-        ledger.transaction(|tx|{
-            for n in 2..=seq {
-                let raw:Vec<u8>=tx.query_row("SELECT body FROM events WHERE owner=? AND turn=? AND seq=?",params![ledger.owner,turn,n],|r|r.get(0))?;
-                let ack=decode(&raw)?;
-                if ack["id"]!=id || ack["sessionId"]!=session || ack["turnId"]!=turn || ack["type"]!="exec.ack" ||
-                    ack["direction"]!="input" || ack["seq"]!=n-2 {return Ok(())}
+            match row.phase {
+                Phase::Published
+                    if matches!(row.intent.digest.as_str(), "workspace" | "workspace-write")
+                        && row.intent.paths.contains(&path) =>
+                {
+                    let expected = serde_json::json!({
+                        "type":"exec.error", "id":id, "turnId":turn, "sessionId":session,
+                        "code":"WORKER_DISK_FULL", "status":507, "message":"Worker execution failed"
+                    });
+                    if row.result.as_ref() != Some(&expected) {
+                        return Ok(());
+                    }
+                    let stored = target(&self.root, &format!("{id}.receipt"))?.read(128 * 1024)?;
+                    require(serde_json::from_str::<Receipt>(&stored)? == *row)?;
+                    expected
+                }
+                Phase::Unknown
+                    if generation < self.generation
+                        && seq <= 3
+                        && !cancelled
+                        && row.intent.digest == "workspace"
+                        && row.intent.paths == [path] =>
+                {
+                    serde_json::json!({"type":"exec.error","id":id,"turnId":turn,"sessionId":session,
+                        "code":"WORKER_RESULT_UNKNOWN","status":409,"message":"Prior read supervisor exited without a terminal result"})
+                }
+                _ => return Ok(()),
             }
-            tx.execute("UPDATE turns SET result=?,result_digest=?,reaped=supervisor WHERE owner=? AND session=? AND turn=? AND generation=? AND seq=? AND cancelled=0 AND result IS NULL AND result_digest IS NULL AND reaped IS NULL AND acknowledged=0",
-                params![bytes,hash(&bytes),ledger.owner,session,turn,generation,seq])?;
+        };
+        let bytes = serde_json::to_vec(&failure)?;
+        ledger.transaction(|tx| {
+            if failure["code"] == "WORKER_RESULT_UNKNOWN" {
+                for n in 2..=seq {
+                    let raw: Vec<u8> = tx.query_row(
+                        "SELECT body FROM events WHERE owner=? AND turn=? AND seq=?",
+                        params![ledger.owner, turn, n],
+                        |r| r.get(0),
+                    )?;
+                    let ack = decode(&raw)?;
+                    if ack["id"] != id
+                        || ack["sessionId"] != session
+                        || ack["turnId"] != turn
+                        || ack["type"] != "exec.ack"
+                        || ack["direction"] != "input"
+                        || ack["seq"] != n - 2
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+            tx.execute(
+                "UPDATE turns SET result=?,result_digest=?,reaped=supervisor
+                 WHERE owner=? AND session=? AND turn=? AND generation=? AND seq=? AND cancelled=?
+                 AND result IS NULL AND result_digest IS NULL AND reaped IS NULL AND acknowledged=0
+                 AND EXISTS(SELECT 1 FROM events WHERE owner=? AND turn=? AND seq=1 AND body=?)",
+                params![
+                    bytes,
+                    hash(&bytes),
+                    ledger.owner,
+                    session,
+                    turn,
+                    generation,
+                    seq,
+                    cancelled,
+                    ledger.owner,
+                    turn,
+                    first
+                ],
+            )?;
             Ok(())
         })
     }
@@ -505,7 +582,7 @@ impl Coordinator {
             if let Some(cancel) = &lookup.cancel_unstarted {
                 self.cancel_unstarted(records, node, ledger, &session, &turn, cancel)?;
             } else {
-                self.retire_interrupted_reader(records, ledger, &session, &turn)?;
+                self.recover_interrupted(records, ledger, &session, &turn)?;
             }
         }
         ledger.transaction(|tx| {
@@ -790,6 +867,121 @@ mod tests {
         let req = json!({"id":Uuid::new_v4().to_string(),"turnId":Uuid::new_v4().to_string(),"sessionId":Uuid::new_v4().to_string(),"turn":{"command":"private-command-marker"}});
         (base, coord, records, req)
     }
+    #[test]
+    fn sqlite_full_rolls_back_only_the_unwritten_frame() {
+        let (_tmp, root, records, mut req) = fixture();
+        let c = Coordinator::open(root).unwrap();
+        let reserve = c.prepare_turns(&records, "node").unwrap();
+        let turn = c.begin_turn(&records, "node", &req).unwrap();
+        let start = json!({"type":"exec.started", "id":req["id"], "turnId":req["turnId"],"sessionId":req["sessionId"]});
+        turn.event(&start).unwrap();
+        // Exercise real SQLITE_FULL without saturating the host filesystem.
+        {
+            let guard = turn.ledger.connection.lock().unwrap();
+            let conn = guard.as_ref().unwrap();
+            let used: i64 = conn
+                .query_row("PRAGMA page_count", [], |r| r.get(0))
+                .unwrap();
+            conn.pragma_update(None, "max_page_count", used).unwrap();
+        }
+        let big = json!({"type":"exec.output","data":"x".repeat(128*1024)});
+        assert_eq!(
+            turn.event(&big).unwrap_err().kind(),
+            io::ErrorKind::StorageFull
+        );
+        drop(reserve);
+        let failure = json!({"type":"exec.error","id":req["id"],"turnId":req["turnId"],
+            "sessionId":req["sessionId"],"code":"WORKER_DISK_FULL","status":507,"message":"Worker execution failed"});
+        turn.finish(&failure, false).unwrap();
+        let lookup = serde_json::from_value(
+            json!({"turnId":req["turnId"],"sessionId":req["sessionId"],"after":0}),
+        )
+        .unwrap();
+        let page = c.recover(&records, "node", &lookup).unwrap().unwrap();
+        assert_eq!(page["lastSeq"], 1);
+        assert_eq!(page["event"], start);
+        assert_eq!(page["result"], failure);
+        assert!(page["reaped"].is_string());
+        req["turnId"] = json!(Uuid::new_v4().to_string());
+        assert!(c.begin_turn(&records, "node", &req).is_ok());
+    }
+
+    #[test]
+    fn disk_exit_requires_the_exact_published_failure_after_restart() {
+        for case in [
+            "match",
+            "other_id",
+            "stale",
+            "unconfirmed",
+            "different_code",
+            "foreign_session",
+        ] {
+            let (_tmp, root, records, mut req) = fixture();
+            let id = req["id"].as_str().unwrap().to_owned();
+            let path = records.join("executions").join(&id);
+            let lookup = serde_json::from_value(
+                json!({"turnId":req["turnId"],"sessionId":req["sessionId"],"after":0}),
+            )
+            .unwrap();
+            let failure = json!({"type":"exec.error","id":id,"turnId":req["turnId"],
+                "sessionId":req["sessionId"],"code":"WORKER_DISK_FULL","status":507,"message":"Worker execution failed"});
+            {
+                let c = Coordinator::open(root.clone()).unwrap();
+                let result = c.workspace_with_kind(
+                    "workspace-write",
+                    Uuid::parse_str(&id).unwrap(),
+                    "scope".into(),
+                    &AtomicBool::new(false),
+                    || Ok(vec![path.clone()]),
+                    || {
+                        let t = c.begin_turn(&records, "node", &req)?;
+                        let mut start = json!({
+                            "type":"exec.started", "id":id,
+                            "turnId":req["turnId"], "sessionId":req["sessionId"]
+                        });
+                        if case == "other_id" {
+                            start["id"] = json!(Uuid::new_v4().to_string());
+                        }
+                        t.event(&start)?;
+                        // Include real output, outside the interrupted-reader exception.
+                        for _ in 0..4 {
+                            t.event(&json!({"type":"exec.output","data":"YQo="}))?;
+                        }
+                        let mut reply = failure.clone();
+                        match case {
+                            "stale" => {
+                                t.ledger.transaction(|tx| {
+                                    tx.execute("UPDATE turns SET generation=generation+1", [])
+                                })?;
+                            }
+                            "unconfirmed" => return Err(io::ErrorKind::WouldBlock.into()),
+                            "different_code" => reply["code"] = json!("WORKER_RESULT_UNKNOWN"),
+                            "foreign_session" => {
+                                reply["sessionId"] = json!(Uuid::new_v4().to_string())
+                            }
+                            _ => (),
+                        }
+                        // There is intentionally no terminal row in SQLite.
+                        Ok(reply)
+                    },
+                );
+                assert_eq!(result.is_ok(), case != "unconfirmed");
+            }
+            let c = Coordinator::open(root).unwrap();
+            let page = c.recover(&records, "node", &lookup).unwrap().unwrap();
+            assert_eq!(page["reaped"].is_string(), case == "match", "{case}");
+            if case == "match" {
+                assert_eq!(page["result"], failure);
+                assert_eq!(c.recover(&records, "node", &lookup).unwrap(), Some(page));
+            }
+            req["turnId"] = json!(Uuid::new_v4().to_string());
+            assert_eq!(
+                c.begin_turn(&records, "node", &req).is_ok(),
+                case == "match"
+            );
+        }
+    }
+
     #[test]
     fn restart_does_not_release_an_unverified_turn() {
         let (_tmp, root, records, req) = fixture();

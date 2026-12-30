@@ -275,6 +275,17 @@ fn error(req: &Value, status: u16, code: &str) -> Value {
     )
 }
 
+fn disk_full(req: &Value) -> Value {
+    error(req, 507, "WORKER_DISK_FULL")
+}
+
+fn no_space(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
+}
+
 impl Executor {
     pub(crate) fn input(&self, req: Value) -> Option<Value> {
         let key = req["id"].as_str()?;
@@ -458,10 +469,32 @@ fn pipe_outcome(
     move || {
         let mut effects_possible = false;
         match run(&mut effects_possible) {
+            Err(e) if !effects_possible && no_space(&e) => Ok(disk_full(req)),
             Err(_) if !effects_possible => Ok(error(req, 502, "WORKER_PREPARATION_FAILED")),
             Err(_) => Err(io::ErrorKind::WouldBlock.into()),
             result => result,
         }
+    }
+}
+
+#[test]
+fn disk_pressure_is_distinct_from_an_uncertain_launch() {
+    let req = json!({"id":"request","sessionId":"session","turnId":"turn"});
+    for kind in [io::ErrorKind::StorageFull, io::ErrorKind::QuotaExceeded] {
+        let reply = pipe_outcome(&req, |_| Err(kind.into()))().unwrap();
+        assert_eq!(reply["type"], "exec.error");
+        assert_eq!(reply["status"], 507);
+        assert_eq!(reply["code"], "WORKER_DISK_FULL");
+        assert_eq!(reply["turnId"], "turn");
+        assert_eq!(
+            pipe_outcome(&req, |effects| {
+                *effects = true;
+                Err(kind.into())
+            })()
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 }
 
@@ -734,7 +767,11 @@ fn execute(
     };
     let coordinator = cfg.coordinator()?;
     // Load prior terminal receipts before checking for overlapping paths.
-    coordinator.prepare_turns(&cfg.records, &cfg.node_id)?;
+    let reserve = match coordinator.prepare_turns(&cfg.records, &cfg.node_id) {
+        Ok(file) => file,
+        Err(e) if no_space(&e) => return Ok(disk_full(req)),
+        Err(e) => return Err(e),
+    };
     coordinator.workspace_with_kind(
         kind,
         id,
@@ -816,6 +853,7 @@ fn execute(
             }
             let history = match history::History::open(cfg, req, &stage, &mut args) {
                 Ok(state) => state,
+                Err(e) if no_space(&e) => return Ok(disk_full(req)),
                 Err(_) => return Ok(error(req, 409, "WORKER_HISTORY_MISMATCH")),
             };
             *effects = true;
@@ -824,6 +862,7 @@ fn execute(
                 .begin_turn(&cfg.records, &cfg.node_id, req)
             {
                 Ok(turn) => turn,
+                Err(e) if no_space(&e) => return Ok(disk_full(req)),
                 Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
                     return Ok(error(req, 409, "TARGET_CHANGED"));
                 }
@@ -844,8 +883,13 @@ fn execute(
                         let ready = ledger
                             .tool_journal(&cfg.node_id, req, namespace)
                             .and_then(|journal| channel.attach(journal));
-                        if ready.is_err() {
-                            let reply = error(req, 409, "WORKER_RESULT_UNKNOWN");
+                        if let Err(e) = ready {
+                            drop(reserve);
+                            let reply = if no_space(&e) {
+                                disk_full(req)
+                            } else {
+                                error(req, 409, "WORKER_RESULT_UNKNOWN")
+                            };
                             ledger.finish(&reply, true)?;
                             return Ok(reply);
                         }
@@ -865,15 +909,24 @@ fn execute(
                 .as_mut()
                 .map_or(&mut untracked, |permit| &mut permit.live);
             *live = true;
-            let mut running = if template.is_some() {
+            let child = if template.is_some() {
                 stage.launch_pty(
                     &args,
                     req["turn"]["cols"].as_u64().unwrap() as u16,
                     req["turn"]["rows"].as_u64().unwrap() as u16,
                     live,
-                )?
+                )
             } else {
-                stage.launch_pipe(&args, req["turn"]["adapterKind"] == "omp", live)?
+                stage.launch_pipe(&args, req["turn"]["adapterKind"] == "omp", live)
+            };
+            let mut running = match child {
+                Err(e) if !*live && no_space(&e) => {
+                    drop(reserve);
+                    let reply = disk_full(req);
+                    ledger.finish(&reply, true)?;
+                    return Ok(reply);
+                }
+                other => other?,
             };
             // A closed event channel must not skip process cleanup.
             let _ = phase("spawned");
@@ -895,15 +948,25 @@ fn execute(
             );
             running.close()?;
             *live = false;
+            // The child tree can no longer consume the emergency blocks.
+            // Release them before SQLite creates its rollback journal.
+            drop(reserve);
             let _ = phase("reaped");
             // Reaping and business outcome are independent facts. A transport
             // or journal I/O error must not imply a retryable startup failure.
-            let reply = result.unwrap_or_else(|_| error(req, 409, "WORKER_RESULT_UNKNOWN"));
+            let reply = result.unwrap_or_else(|e| {
+                if no_space(&e) {
+                    disk_full(req)
+                } else {
+                    error(req, 409, "WORKER_RESULT_UNKNOWN")
+                }
+            });
             // Once reaped, publish the exact failure to the workspace as
             // well. An unknown business result does not keep a writer alive.
-            ledger.finish_native(
+            let cancelled = stop.load(Ordering::Acquire);
+            let saved = ledger.finish_native(
                 &reply,
-                stop.load(Ordering::Acquire),
+                cancelled,
                 history
                     .as_ref()
                     .filter(|_| {
@@ -918,7 +981,21 @@ fn execute(
                             b"native-v1".as_slice(),
                         )
                     }),
-            )?;
+            );
+            if let Err(e) = saved {
+                if !no_space(&e) {
+                    return Err(e);
+                }
+                // Never repeat a command or claim the missing native result.
+                // Publish only the failure after the child tree was drained.
+                let failure = disk_full(req);
+                if let Err(e) = ledger.finish(&failure, cancelled)
+                    && !no_space(&e)
+                {
+                    return Err(e);
+                }
+                return Ok(failure);
+            }
             Ok(reply)
         }),
     )
