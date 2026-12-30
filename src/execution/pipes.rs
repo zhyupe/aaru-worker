@@ -1,7 +1,7 @@
 //! Runtime for a single native execution. I/O never runs on the control thread.
 mod history;
 use super::*;
-use aaru_worker::duplex::{Event as PipeEvent, Fault, Stream};
+use aaru_worker::duplex::{Event as PipeEvent, Fault, MAX_FRAMES, Stream};
 use aaru_worker::{
     bindings::{Bindings, Endpoints},
     tool_channel::Channel,
@@ -249,6 +249,13 @@ pub(super) struct Route {
     input: SyncSender<Value>,
     cancel: Arc<AtomicBool>,
 }
+
+fn input_queue() -> (SyncSender<Value>, Receiver<Value>) {
+    // The peer can acknowledge a full output window while one serialized
+    // stdin, EOF or resize operation is still waiting for this route.
+    sync_channel(MAX_FRAMES + 1)
+}
+
 fn frame(req: &Value, kind: &str, mut data: Value) -> Value {
     for field in ["id", "sessionId", "turnId"] {
         data[field] = req[field].clone();
@@ -357,7 +364,7 @@ impl Executor {
         let key = req["id"].as_str().unwrap().to_owned();
         let cancel = Arc::new(AtomicBool::new(false));
         let started = Arc::new(AtomicBool::new(false));
-        let (input, rx) = sync_channel(16);
+        let (input, rx) = input_queue();
         let bound = if let Some(endpoints) = endpoint {
             let (out, outbound) = tokio::sync::mpsc::channel(8);
             let channels = endpoints
@@ -518,6 +525,43 @@ fn preparation_is_replayable_but_late_errors_stay_unknown() {
             .kind(),
             io::ErrorKind::WouldBlock
         );
+    }
+}
+
+#[test]
+fn output_credits_and_one_inflight_input_share_the_route_without_rejection() {
+    for input_first in [true, false] {
+        let mut executor = Executor::new(None);
+        let (input, rx) = input_queue();
+        executor.pipes.insert(
+            "id".to_owned(),
+            Route {
+                pty: false,
+                acp: false,
+                links: vec![],
+                session: "s".into(),
+                turn: "t".into(),
+                started: Arc::new(AtomicBool::new(true)),
+                input,
+                cancel: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        let prompt = json!({"type":"exec.input","id":"id","turnId":"t","sessionId":"s","data":"YQ==","seq":0});
+        if input_first {
+            assert!(executor.input(prompt.clone()).is_none());
+        }
+        for seq in 0..MAX_FRAMES {
+            let ack = json!({"type":"exec.ack","id":"id","turnId":"t","sessionId":"s","direction":"output","seq":seq});
+            assert!(executor.input(ack).is_none());
+        }
+        if !input_first {
+            assert!(executor.input(prompt.clone()).is_none());
+        }
+        assert_eq!(
+            executor.input(prompt).unwrap()["code"],
+            "WORKER_INPUT_STATE"
+        );
+        assert_eq!(rx.try_iter().count(), MAX_FRAMES + 1);
     }
 }
 

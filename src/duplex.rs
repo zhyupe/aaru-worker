@@ -9,7 +9,7 @@ use std::{
 };
 
 pub const MAX_CHUNK: usize = 64 * 1024;
-const MAX_FRAMES: usize = 16;
+pub const MAX_FRAMES: usize = 16;
 const MAX_BYTES: usize = 256 * 1024;
 const LIMIT: usize = 16 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
