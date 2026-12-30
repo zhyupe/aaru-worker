@@ -34,6 +34,15 @@ fn trim_oversized_result(result: &mut Value) {
         // Keep paths, operations and diagnostics; the native history is intact.
         if let Some(Value::Array(changes)) = details.get_mut("changes") {
             for change in changes {
+                // Git checkouts can include the full contents of every
+                // materialized file in the shell tool's change previews.
+                if change["tool"] == "write"
+                    && let Some(Value::Object(args)) = change.get_mut("args")
+                    && args.get("content").is_some_and(Value::is_string)
+                {
+                    args.insert("content".into(), Value::String(String::new()));
+                    args.insert("contentOmitted".into(), Value::Bool(true));
+                }
                 if change["tool"] == "edit"
                     && let Some(Value::Object(inner)) = change.get_mut("inner")
                     && inner.get("diff").is_some_and(Value::is_string)
@@ -471,6 +480,42 @@ mod tests {
         assert_eq!(frames[0]["result"], result);
         assert_eq!(frames[1]["message"], result);
         assert_eq!(frames[2]["toolResults"][0], result);
+    }
+
+    #[test]
+    fn submodule_checkout_omits_oversized_write_previews_only() {
+        let changes: Vec<_> = (0..171)
+            .map(|n| {
+                json!({
+                    "tool":"write","mode":"replace","exitCode":0,
+                    "args":{"path":format!("vendor/{n}.ts"),"content":"x".repeat(6100)},
+                    "inner":{"resolvedPath":format!("vendor/{n}.ts")}
+                })
+            })
+            .collect();
+        let result = json!({"role":"toolResult","isError":false,"content":[{"text":"checkout complete"}],
+            "details":{"changes":changes, "exitCode":0}});
+        let input = format!(
+            "{{\"type\":\"tool_execution_end\",\"toolCallId\":\"a\",\"result\":{result}}}\n\
+             {{\"type\":\"message_end\",\"message\":{result}}}\n\
+             {{\"type\":\"turn_end\",\"toolResults\":[{result}]}}\n"
+        );
+        let output = drain(input).unwrap();
+        assert_eq!(output.lines().count(), 3);
+        for (line, pointer) in output
+            .lines()
+            .zip(["/result", "/message", "/toolResults/0"])
+        {
+            let frame: Value = serde_json::from_str(line).unwrap();
+            let compact = frame.pointer(pointer).unwrap();
+            assert_eq!(compact["content"], result["content"]);
+            assert_eq!(compact["details"]["exitCode"], 0);
+            let entries = compact["details"]["changes"].as_array().unwrap();
+            assert_eq!(entries.len(), 171);
+            assert_eq!(entries[0]["args"]["contentOmitted"], true);
+            assert_eq!(entries[0]["args"]["content"], "");
+            assert_eq!(entries[170]["args"]["path"], "vendor/170.ts");
+        }
     }
 
     #[test]
