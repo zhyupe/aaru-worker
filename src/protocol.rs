@@ -326,6 +326,7 @@ pub fn respond(
             executor.execution_v2 = false;
             executor.workspace_usage = false;
             executor.conditional_cleanup = false;
+            executor.workspace_cleanup_v2 = false;
             #[cfg(any(windows, target_os = "linux"))]
             if config.is_some() && probe["executionVersions"] == serde_json::json!([2]) {
                 executor.negotiate_execution(
@@ -347,6 +348,7 @@ pub fn respond(
                     (
                         probe["workspaceUsageV1"] == true,
                         probe["conditionalCleanupV1"] == true,
+                        probe["workspaceCleanupV2"] == true,
                     ),
                     probe["toolAdapterVersions"] == serde_json::json!([1]),
                     local,

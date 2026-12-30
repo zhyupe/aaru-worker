@@ -472,8 +472,10 @@ fn cleanup_plan(v: &Json) -> bool {
             alternatives,
             sessions,
             delivered_head,
+            repos,
+            additional,
         ],
-    ) = strict(
+    ) = super::json::unique(
         v,
         [
             "taskId",
@@ -484,6 +486,8 @@ fn cleanup_plan(v: &Json) -> bool {
             "alternatives",
             "sessionIds",
             "deliveredHead",
+            "repos",
+            "additional",
         ],
     )
     else {
@@ -492,9 +496,18 @@ fn cleanup_plan(v: &Json) -> bool {
     scope_id(task)
         && absolute(dir)
         && branch(name)
+        && additional.is_none_or(storage::additional_clones)
         && match text(kind).as_deref() {
+            Some("cache") => {
+                target.is_none()
+                    && alternatives.is_none()
+                    && delivered_head.is_none()
+                    && sessions.is_none()
+                    && repos.is_some_and(|items| storage::repositories(items).is_some())
+            }
             Some("repo") => {
-                sessions.is_none()
+                repos.is_none()
+                    && sessions.is_none()
                     && delivered_head.is_none_or(|v| {
                         text(v).is_some_and(|s| {
                             (40..=64).contains(&s.len())
@@ -505,7 +518,8 @@ fn cleanup_plan(v: &Json) -> bool {
                     && alternatives.is_some_and(|a| array(a, 0, usize::MAX, repo))
             }
             Some("workspace") => {
-                target.is_none()
+                repos.is_none()
+                    && target.is_none()
                     && alternatives.is_none()
                     && delivered_head.is_none()
                     && sessions.is_some_and(|s| array(s, 0, usize::MAX, uuid_field))

@@ -235,6 +235,7 @@ pub struct Executor {
     pub execution_v2: bool,
     pub workspace_usage: bool,
     pub conditional_cleanup: bool,
+    pub workspace_cleanup_v2: bool,
     #[cfg(any(windows, target_os = "linux"))]
     storage_scans: Arc<std::sync::Mutex<workspace::storage::Scans>>,
     pub read_pipes: bool,
@@ -280,6 +281,7 @@ impl Executor {
             execution_v2: false,
             workspace_usage: false,
             conditional_cleanup: false,
+            workspace_cleanup_v2: false,
             #[cfg(any(windows, target_os = "linux"))]
             storage_scans: Default::default(),
             read_pipes: false,
@@ -327,7 +329,7 @@ impl Executor {
             bool,
             bool,
         ),
-        storage: (bool, bool),
+        storage: (bool, bool, bool),
         adapters: bool,
         local: Option<Value>,
     ) -> Result<(), u16> {
@@ -362,6 +364,7 @@ let mut proof=json!({"pipe":config.current(),"pty":pty,"processTree":if cfg!(win
 
                 proof["resourceCoordinator"]=json!("node-v1");
                 proof["coordinationDomain"]=json!(coordinator.domain());
+                if config.node_id != "stdio" && storage.2 {proof["workspaceCleanupV2"]=json!(true);}
                 if config.node_id != "stdio" && storage.0 {
                     proof["workspaceUsageV1"]=json!(true);
                     if storage.1 {proof["conditionalCleanupV1"]=json!(true);}
@@ -461,6 +464,7 @@ let mut proof=json!({"pipe":config.current(),"pty":pty,"processTree":if cfg!(win
                 self.read_pipes = self.execution_v2
                     && proof["pipe"] == true
                     && proof["resourceCoordinator"] == "node-v1";
+                self.workspace_cleanup_v2 = self.read_pipes && proof["workspaceCleanupV2"] == true;
                 self.workspace_usage = self.read_pipes && proof["workspaceUsageV1"] == true;
                 self.conditional_cleanup =
                     self.workspace_usage && proof["conditionalCleanupV1"] == true;

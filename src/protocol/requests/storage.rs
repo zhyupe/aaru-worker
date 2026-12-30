@@ -20,12 +20,15 @@ fn copies(value: &Json) -> bool {
     array(snapshots, 0, 128, |item| {
         matches!(unique(item, ["repoSlug", "sha"]),
         Some([Some(name), Some(sha)]) if repo_slug(name) && hex(sha, &[40,64]))
-    }) && array(additional, 0, 128, |item| {
+    }) && additional_clones(additional)
+}
+pub(super) fn additional_clones(additional: &Json) -> bool {
+    array(additional, 0, 128, |item| {
         matches!(unique(item, ["repoSlug", "cloneIdentity"]),
             Some([Some(name), Some(id)]) if repo_slug(name) && hex(id, &[64]))
     })
 }
-fn repositories(value: &Json) -> Option<usize> {
+pub(super) fn repositories(value: &Json) -> Option<usize> {
     let mut slugs = HashSet::new();
     array(value, 0, 128, |r| {
         let Some([Some(slug), Some(_), Some(_)]) =

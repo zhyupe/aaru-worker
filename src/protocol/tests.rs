@@ -556,6 +556,53 @@ fn the_encoded_file_limit_precedes_authorization_not_a_decoded_size_check() {
     task_error(&request, 400);
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn cache_cleanup_is_negotiated_and_never_discards_session_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("work");
+    let work = root.join("tasks/task-1");
+    std::fs::create_dir_all(work.join("node_modules")).unwrap();
+    std::fs::write(work.join("node_modules/.modules.yaml"), "installed").unwrap();
+    std::fs::write(work.join("notes"), "keep").unwrap();
+    let cfg =
+        crate::identity::execution_in(None, Some(&root), ID, &temp.path().join("state")).unwrap();
+    let mut s = Session::new();
+    s.executor.config = Some(std::sync::Arc::new(cfg));
+    let mut req = json!({"type":"task.cleanup","id":ID,"scope":scope(),"history":[],
+        "plan":{"kind":"cache","taskId":"task-1","workspaceDir":work,"logicalBranch":"task/t","repos":[]}});
+    let wire = to_vec(&req).unwrap();
+    for offered in [false, true] {
+        let probe = json!({"type":"probe","executionVersions":[2],"workspaceCleanupV2":offered});
+        assert!(s.receive(&to_vec(&probe).unwrap()).unwrap().is_none());
+        let event = s.executor.rx.blocking_recv().unwrap();
+        let response: Value = serde_json::from_slice(&s.executor.output(event)).unwrap();
+        assert_eq!(
+            response["executionCapabilities"]["workspaceCleanupV2"] == true,
+            offered
+        );
+        let reply = s.receive(&wire).unwrap();
+        if !offered {
+            let error: Value = serde_json::from_slice(&reply.unwrap()).unwrap();
+            assert_eq!(error["status"], 403);
+            assert!(work.join("node_modules").exists());
+        } else {
+            assert!(reply.is_none());
+            let event = s.executor.rx.blocking_recv().unwrap();
+            let result: Value = serde_json::from_slice(&s.executor.output(event)).unwrap();
+            assert_eq!(result, json!({"type":"task.cleaned","id":ID}));
+            assert!(!work.join("node_modules").exists());
+            assert_eq!(std::fs::read(work.join("notes")).unwrap(), b"keep");
+        }
+    }
+    req["plan"]["additional"] = json!([{"repoSlug":"extra","cloneIdentity":"invalid"}]);
+    task_error(&req, 400);
+    req["plan"]["additional"][0]["cloneIdentity"] = json!("0".repeat(64));
+    task_error(&req, 403);
+    req["plan"]["sessionIds"] = json!([SESSION]);
+    task_error(&req, 400);
+}
+
 #[test]
 fn cleanup_uses_its_own_discriminated_plan_and_history() {
     let mut input = json!({
