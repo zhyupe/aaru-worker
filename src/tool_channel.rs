@@ -134,7 +134,7 @@ impl Channel {
         {
             return false;
         }
-        let result = reply.result;
+        let mut result = reply.result;
         if result.ok == result.error.is_some()
             || (!result.ok && result.data.is_some())
             || result
@@ -168,6 +168,15 @@ impl Channel {
         if let Some(id) = pending.operation {
             if result.operation_id.as_deref() != Some(id.to_string().as_str()) {
                 return false;
+            }
+            // The wire ID correlates the reply. No receipt exists for an explicit
+            // pre-registration rejection, so the next call needs corrected input.
+            if result.state.is_none()
+                && result.error.as_ref().is_some_and(|error| {
+                    error.retryable && error.next_action.as_deref() == Some("correct_arguments")
+                })
+            {
+                result.operation_id = None;
             }
         } else if result.operation_id.is_some() {
             return false;

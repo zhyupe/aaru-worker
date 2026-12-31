@@ -532,6 +532,7 @@ pub(super) fn git(v: &Json) -> bool {
                 f[3].is_some_and(sha) && f[4].and_then(text).is_some_and(|s| remote_name(&s))
             })
         }
+        Some("head") => strict(v, ["op", "repo", "branch"]).is_some(),
         Some("verify") => {
             strict(v, ["op", "repo", "branch", "head"]).is_some_and(|f| f[3].is_some_and(sha))
         }

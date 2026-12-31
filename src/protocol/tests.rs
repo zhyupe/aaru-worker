@@ -221,7 +221,7 @@ fn scoped_runner_probe_preserves_existing_tool_bindings() {
 fn probes_and_heartbeats_never_advertise_permissions_or_echo_input() {
     let probe = json!({
         "type":"probe", "id":ID, "ompQuota":true, "workspaceResources":true,
-        "gitAdvertisement":true,
+        "gitAdvertisement":true, "taskHead":true,
         "nativeGit":{"nodeId":"node", "connectionId":SESSION,
             "capabilities":["gitHooks.v1", "gitPolicy.v1", "gitAudit.v1"]}
     });
@@ -436,6 +436,19 @@ fn additional_binding_is_not_permission_to_dispatch() {
     task_error(&input, 400);
     input["additional"] = json!([]);
     task_error(&input, 400);
+}
+
+#[test]
+fn task_head_accepts_only_the_bound_repository_and_task_branch() {
+    let req = json!({"type":"task.git","id":ID,"plan":plan(),"command":{
+        "op":"head", "repo":"one", "branch":"task"
+    }});
+    task_error(&req, 403);
+    for field in ["head", "ref", "path", "remote"] {
+        let mut invalid = req.clone();
+        invalid["command"][field] = json!("main");
+        task_error(&invalid, 400);
+    }
 }
 
 #[test]

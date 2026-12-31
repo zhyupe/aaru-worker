@@ -181,16 +181,21 @@ fn checkout(work: &Path, repo: &Value, branch: &str) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
+fn task_head(work: &Path, repo: &Value, branch: &str) -> io::Result<(PathBuf, String)> {
+    let dir = checkout(work, repo, branch)?;
+    let sha = commit(&dir, "HEAD")?;
+    require(commit(&dir, &format!("refs/heads/{branch}"))? == sha)?;
+    Ok((dir, sha))
+}
+
 fn head(
     work: &Path,
     repo: &Value,
     branch: &str,
     expected: &Value,
 ) -> io::Result<(PathBuf, String)> {
-    let dir = checkout(work, repo, branch)?;
-    let reference = format!("refs/heads/{branch}");
-    let sha = commit(&dir, "HEAD")?;
-    require(expected.as_str() == Some(sha.as_str()) && commit(&dir, &reference)? == sha)?;
+    let (dir, sha) = task_head(work, repo, branch)?;
+    require(expected.as_str() == Some(sha.as_str()))?;
     Ok((dir, sha))
 }
 
@@ -253,6 +258,11 @@ pub(super) fn inspect(
     }
     if request["op"] == "read" {
         return delivery::read(work, get(&request["repo"])?, branch, request, stop);
+    }
+    if request["op"] == "head" {
+        require(repos.len() == 1)?;
+        let (_, sha) = task_head(work, get(&request["repo"])?, branch)?;
+        return Ok(json!({"op":"head","sha":sha}));
     }
     if request["op"] == "verify" {
         let (_, sha) = head(work, get(&request["repo"])?, branch, &request["head"])?;

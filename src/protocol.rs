@@ -107,6 +107,8 @@ enum Reply<'a> {
         workspace: Option<bool>,
         #[serde(rename = "readRefresh", skip_serializing_if = "Option::is_none")]
         read_refresh: Option<bool>,
+        #[serde(rename = "taskHead", skip_serializing_if = "Option::is_none")]
+        task_head: Option<bool>,
         #[serde(rename = "endpointInspection", skip_serializing_if = "Option::is_none")]
         endpoint: Option<bool>,
         #[serde(rename = "gitAdvertisement", skip_serializing_if = "Option::is_none")]
@@ -307,6 +309,9 @@ pub fn respond(
                 inventory.capabilities.remove("antigravity");
                 inventory.discovery = Some(discovery(&paths));
             }
+            executor.task_head = workspace == Some(true)
+                && probe["taskHead"] == true
+                && config.is_some_and(|cfg| cfg.node_id != "stdio");
             executor.endpoint_inspection = workspace == Some(true)
                 && probe["endpointInspection"] == 1
                 && config.is_some_and(|cfg| cfg.history.is_some());
@@ -318,6 +323,7 @@ pub fn respond(
                 read_refresh: workspace.filter(|_| probe["readRefresh"] == true),
                 base_sets: executor.base_sets.then_some(true),
                 advertisement: executor.git_advertisement.then_some(true),
+                task_head: executor.task_head.then_some(true),
                 endpoint: executor.endpoint_inspection.then_some(true),
                 evidence: executor.reports.negotiate(config, &probe)?,
                 repository: executor.repositories.negotiate(config, &probe),
@@ -730,6 +736,9 @@ pub fn respond(
                                 parse()?["command"]["op"].as_str(),
                                 Some("advertisement" | "candidate")
                             ))
+                        || (kind == "task.git"
+                            && executor.task_head
+                            && parse()?["command"]["op"] == "head")
                         || (kind == "task.git"
                             && executor.endpoint_inspection
                             && parse()?["command"]["op"] == "endpoint")

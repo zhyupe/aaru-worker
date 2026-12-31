@@ -159,6 +159,36 @@ fn response(req: &Value, result: Value) -> Value {
 }
 
 #[tokio::test]
+async fn pre_registration_rejections_do_not_advertise_a_receipt() {
+    let (ch, mut rx) = channel(true);
+    let send = |ch: Channel| tokio::spawn(async move { ch.request(Uuid::new_v4(), write()).await });
+    let attempt = send(ch.clone());
+    let frame = next(&mut rx).await;
+    let error = json!({"code":"HANDOFF_REF_MISMATCH","message":"Use a full SHA","retryable":true,
+        "field":"resources[0].ref","nextAction":"correct_arguments"});
+    let mut reply = response(&frame, json!({"ok":false,"error":error}));
+    assert!(!ch.receive(reply.to_string().as_bytes()));
+    reply["result"]["operationId"] = frame["operationId"].clone();
+    assert!(ch.receive(reply.to_string().as_bytes()));
+    let result = attempt.await.unwrap();
+    assert!(result.operation_id.is_none());
+    assert_eq!(serde_json::to_value(result.error).unwrap(), error);
+    let retry = send(ch.clone());
+    let next_call = next(&mut rx).await;
+    assert_eq!(next_call["type"], "session.tools.call");
+    assert_ne!(next_call["operationId"], frame["operationId"]);
+    let receipt = response(
+        &next_call,
+        json!({"ok":true,"operationId":next_call["operationId"],"state":"registered"}),
+    );
+    assert!(ch.receive(receipt.to_string().as_bytes()));
+    assert_eq!(
+        retry.await.unwrap().operation_id.as_deref(),
+        next_call["operationId"].as_str()
+    );
+}
+
+#[tokio::test]
 async fn lost_write_response_allows_only_the_original_status_query() {
     let (ch, mut rx) = channel(true);
     let call = Uuid::new_v4();

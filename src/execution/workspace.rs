@@ -941,6 +941,13 @@ mod tests {
             let verify = json!({"op":"verify","repo":"fixture","branch":"task/t","head":head});
             let check = |req: &Value| review::check(&plan, &work, req, &stop, || true);
             assert_eq!(check(&verify).unwrap(), json!({"op":"verify","sha":head}));
+            let mut read_head = json!({"op":"head","repo":"fixture","branch":"task/t"});
+            assert_eq!(check(&read_head).unwrap(), json!({"op":"head","sha":head}));
+            read_head["branch"] = json!("main");
+            assert!(check(&read_head).is_err());
+            read_head["branch"] = json!("task/t");
+            read_head["repo"] = json!("unbound");
+            assert!(check(&read_head).is_err());
             let mut review = json!({"op":"review","repo":"fixture","branch":"task/t","capture":false,"items":[{"repo":"fixture","candidateSha":head,"remote":"origin","remotes":[],"dependsOnRepos":[]} ]});
             review["capture"] = json!(true);
             assert!(check(&review).is_err()); // local-only HEAD cannot be externally reviewed
