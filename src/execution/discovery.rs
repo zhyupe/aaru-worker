@@ -239,9 +239,7 @@ fn trusted(path: &Path, name: &str, blocked: &[PathBuf]) -> Option<String> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            if m.uid() != 0 && m.uid() != rustix::process::geteuid().as_raw()
-                || m.mode() & 0o022 != 0
-            {
+            if m.uid() != 0 && m.uid() != rustix::process::geteuid().as_raw() {
                 return None;
             }
             if ancestor == path
