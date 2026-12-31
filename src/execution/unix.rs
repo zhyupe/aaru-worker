@@ -1,6 +1,8 @@
 use super::*;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::process::kill_process_group;
+#[cfg(not(target_os = "macos"))]
+use rustix::process::{Pid, Signal};
 use std::os::unix::process::CommandExt;
 pub(super) struct Tree;
 
