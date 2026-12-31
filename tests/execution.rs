@@ -79,7 +79,7 @@ if args.iter().any(|a|a=="--only-mcp"){
     for name in ["proposal.md","design.md"] { std::fs::write(format!("scratch/spec/{name}"),"draft").unwrap(); }
     assert!(args.windows(2).any(|pair|pair[0]=="--only-mcp" && pair[1].starts_with("aaru__")));
     let overlay=std::env::split_paths(&std::env::var_os("PI_CONFIG_FILES").unwrap()).last().unwrap();
-    assert_eq!(std::fs::read_to_string(overlay).unwrap(),"mcp:\n  shared: false\n");
+    assert_eq!(std::fs::read_to_string(overlay).unwrap(),"mcp:\n  shared: false\ntools:\n  commands: false\n");
     let fail=std::path::Path::new("probe-fail").is_file();
     if !fail{println!("ready");}
     let prompt=std::io::read_to_string(std::io::stdin()).unwrap();

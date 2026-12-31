@@ -1145,9 +1145,11 @@ fn inject_tools(
             ]);
             // Keep the host in this OMP process. The shared daemon would
             // spawn relays outside this turn's process tree and cache the catalog.
+            // Native tool calls preserve JSON strings. OMP's bash commands
+            // interpret leading @mentions and @- as paths before reaching MCP.
             std::fs::write(
                 stage.launch.runtime.join("omp.yml"),
-                "mcp:\n  shared: false\n",
+                "mcp:\n  shared: false\ntools:\n  commands: false\n",
             )?;
             project = Some(ProjectConfig::install(&stage.launch.cwd, &config)?);
         }
