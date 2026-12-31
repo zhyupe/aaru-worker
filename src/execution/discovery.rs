@@ -2,7 +2,7 @@ use super::*;
 use crate::identity::{absolute_node_path, canonical, contains};
 use std::{env, path::Path};
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 impl Executor {
     // Existing pipes hold their own verified executable and endpoints. A new
     // proof must not renegotiate the socket or revoke another turn's bindings.
@@ -20,10 +20,13 @@ impl Executor {
                     let proof = if kind == "codex" {
                         config.codex_proof(context, &mut json!({}))
                     } else {
+                        // macOS may spend several seconds loading a newly installed
+                        // image before main. Keep this below Server's 30s probe timeout.
+                        let seconds = if cfg!(target_os = "macos") { 20 } else { 8 };
                         config.adapter_tools(
                             &kind,
                             Some(&context),
-                            std::time::Instant::now() + Duration::from_secs(8),
+                            std::time::Instant::now() + Duration::from_secs(seconds),
                         )
                     };
                     let mut verified = HashMap::new();
@@ -106,6 +109,7 @@ impl Executor {
         Ok(())
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn legacy_versions(&mut self, mut response: Value) -> Result<(), u16> {
         let config = self.config.clone().ok_or(4008u16)?;
         let tx = self.tx.clone();
@@ -262,8 +266,31 @@ fn trusted(path: &Path, name: &str, blocked: &[PathBuf]) -> Option<String> {
     Some(value.to_owned())
 }
 
+// Qoder's macOS installer selects a version with ~/.local/bin/qodercli.
+// Resolve only that link, then pin and revalidate the actual image like any
+// other runner. Never launch the link itself or accept a link chain.
+#[cfg(target_os = "macos")]
+fn installed_qoder(home: &Path, link: &Path, blocked: &[PathBuf]) -> Option<String> {
+    if link != home.join(".local/bin/qodercli") || blocked.iter().any(|root| contains(root, link)) {
+        return None;
+    }
+    let target = std::fs::read_link(link).ok()?;
+    if target.parent()? != home.join(".qoder/bin/qodercli") {
+        return None;
+    }
+    let name = target.file_name()?.to_str()?;
+    let version = name.strip_prefix("qodercli-")?;
+    if !version
+        .split('.')
+        .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    trusted(&target, name, blocked)
+}
+
 impl Config {
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(super) fn check_codex_tools(
         &self,
         inventory: &mut Value,
@@ -282,7 +309,7 @@ impl Config {
         )
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     fn codex_proof(&self, turn: Value, row: &mut Value) -> Option<RunnerProof> {
         if !self.current() {
             return None;
@@ -316,7 +343,7 @@ impl Config {
         }
         None
     }
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(super) fn adapter_tools(
         &self,
         kind: &str,
@@ -336,11 +363,13 @@ impl Config {
         let binary = resolve()?;
         let stage = Stage::new(&self.records, &binary).ok()?;
         let digest = stage.runner_digest().ok()?;
+        #[cfg(not(target_os = "macos"))]
+        let deadline = deadline.min(std::time::Instant::now() + Duration::from_secs(3));
         let help = query_stage(
             stage,
             &self.records,
             &binary,
-            deadline.min(std::time::Instant::now() + Duration::from_secs(3)),
+            deadline,
             Some(if kind == "antigravity" {
                 "acp-init"
             } else {
@@ -358,6 +387,7 @@ impl Config {
                 if has("--strict-mcp-config")
                     && has("--mcp-config")
                     && has("--tools")
+                    && (kind != "qoder" || has("--input-format"))
                     && has(if kind == "claude" {
                         "--allowedTools"
                     } else {
@@ -413,7 +443,13 @@ impl Config {
         };
         let command = turn.get("command").and_then(Value::as_str);
         let blocked = self.exclusions(exclusions)?;
-        let resolve = |p: &Path| trusted(p, &name, &blocked);
+        let resolve = |p: &Path| {
+            #[cfg(target_os = "macos")]
+            if kind == "qoder" && self.local_worktrees && p.is_symlink() {
+                return installed_qoder(&env::home_dir()?, p, &blocked);
+            }
+            trusted(p, &name, &blocked)
+        };
         if let Some(cmd) = command.filter(|c| !matches_name(c, &name)) {
             return resolve(Path::new(cmd));
         }
@@ -500,6 +536,36 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn qoder_installer_link_never_expands_the_runner_scope() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir_in(env::home_dir().unwrap()).unwrap();
+        let home = dir.path();
+        let bin = home.join(".qoder/bin/qodercli");
+        let link = home.join(".local/bin/qodercli");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        let target = bin.join("qodercli-1.2.3");
+        std::fs::copy(std::env::current_exe().unwrap(), &target).unwrap();
+        symlink(&target, &link).unwrap();
+        assert_eq!(
+            installed_qoder(home, &link, &[]).as_deref(),
+            target.to_str()
+        );
+        assert!(installed_qoder(home, &link, &[bin]).is_none());
+        assert!(installed_qoder(home, &link, &[home.join(".local")]).is_none());
+        std::fs::remove_file(&link).unwrap();
+        let other = home.join("qodercli-1.2.3");
+        std::fs::rename(&target, &other).unwrap();
+        symlink(&other, &link).unwrap();
+        assert!(installed_qoder(home, &link, &[]).is_none());
+        std::fs::remove_file(&link).unwrap();
+        symlink(&target, &link).unwrap();
+        symlink(&other, &target).unwrap();
+        assert!(installed_qoder(home, &link, &[]).is_none());
+    }
+
     #[test]
     fn runner_names_are_not_shell_commands() {
         assert_eq!(

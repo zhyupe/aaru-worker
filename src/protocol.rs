@@ -172,7 +172,7 @@ pub fn respond(
                 return Err(INVALID_MESSAGE);
             }
             negotiation.tool_proof = executor.tools_current();
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             if data.is_some() {
                 executor.withdraw_tools();
             }
@@ -232,7 +232,7 @@ pub fn respond(
                 None
             };
             if kind == "probe.runner" {
-                #[cfg(any(windows, target_os = "linux"))]
+                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                 {
                     let ctx = local.ok_or(INVALID_MESSAGE)?;
                     let id = id
@@ -256,13 +256,13 @@ pub fn respond(
                     executor.probe_runner(id.as_ref(), ctx)?;
                     return Ok(None);
                 }
-                #[cfg(not(any(windows, target_os = "linux")))]
+                #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
                 return Err(INVALID_MESSAGE);
             }
             let mut inventory = inventory();
             negotiation.invalidate();
             executor.tool_proofs.clear();
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             executor.withdraw_tools();
             let selected =
                 (executor.discovery_offered || local.is_some()) && probe["discoveryProtocol"] == 1;
@@ -330,8 +330,10 @@ pub fn respond(
             executor.workspace_usage = false;
             executor.conditional_cleanup = false;
             executor.workspace_cleanup_v2 = false;
-            #[cfg(any(windows, target_os = "linux"))]
-            if config.is_some() && probe["executionVersions"] == serde_json::json!([2]) {
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            if config.is_some_and(|cfg| !cfg!(target_os = "macos") || cfg.local_worktrees)
+                && probe["executionVersions"] == serde_json::json!([2])
+            {
                 executor.negotiate_execution(
                     serde_json::to_value(&reply).map_err(|_| PARSE_ERROR)?,
                     probe["terminalVersions"] == serde_json::json!([1]),
@@ -377,7 +379,7 @@ pub fn respond(
         }
         _ => {}
     }
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     if kind.starts_with("session.tools.") {
         let limit = negotiation.tool_limit().ok_or(INVALID_MESSAGE)?;
         if config.is_none() || raw.len() > limit.min(MAX_CONTROL) {
@@ -400,7 +402,7 @@ pub fn respond(
         }
         return encode(executor.reservation(&parse()?).ok_or(INVALID_MESSAGE)?);
     }
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     if kind == "turn.recover" {
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -444,7 +446,7 @@ pub fn respond(
             Err(empty) => encode(empty),
         };
     }
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     if (executor.execution_v2 || executor.has_pipe(id))
         && matches!(
             kind.as_ref(),
@@ -492,11 +494,11 @@ pub fn respond(
                 .as_str()
                 .filter(|x| requests::uuid(x))
                 .ok_or(INVALID_MESSAGE)?;
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             let grant = executor.capacity.claim(&mut request);
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             let has_proof = request["mode"] == "pipe" && executor.tool_proof(&request).is_some();
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             let edit_tools = (if request.get("edit").is_some() {
                 negotiation.edit_tools()
             } else {
@@ -504,7 +506,7 @@ pub fn respond(
             }) && request["mode"] == "pipe"
                 && request["turn"]["writeMode"] == "write"
                 && has_proof;
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             let tool = {
                 // The workspace mode governs filesystem access. Server tools use
                 // their own journal, including on coordination and triage turns.
@@ -536,7 +538,7 @@ pub fn respond(
                     },
                 )
             } else {
-                #[cfg(any(windows, target_os = "linux"))]
+                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                 if executor.read_pipes
                     && (request.get("history").is_none()
                         || (executor.native_history
@@ -663,11 +665,11 @@ pub fn respond(
             let path = config
                 .filter(|c| !qoder || (executor.qoder_pipe && c.node_id == "stdio"))
                 .and_then(|c| c.runner(&req, &req["runnerExclusions"]));
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             let local_version = executor.local_probe
                 && config.is_some_and(|c| c.node_id == "stdio")
                 && req["ompQuota"] != true;
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             if (qoder || local_version)
                 && let Some(binary) = path.clone()
             {

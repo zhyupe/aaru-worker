@@ -2,9 +2,9 @@
 //! turn-bound channel. Adapters cannot select a transport on failure.
 pub mod bindings;
 pub mod duplex;
-#[cfg(target_os = "linux")]
-pub mod linux_process;
 pub mod tool_channel;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod unix_process;
 #[cfg(windows)]
 pub mod windows_process;
 

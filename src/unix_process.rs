@@ -59,10 +59,11 @@ impl Launch {
             cmd.pre_exec(move || {
                 use rustix::process::*;
                 if dimensions.is_some()
-                    && (libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0)
+                    && (libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0)
                 {
                     return Err(io::Error::last_os_error());
                 }
+                #[cfg(target_os = "linux")]
                 set_parent_process_death_signal(Some(Signal::KILL))?;
                 if getppid() != Some(parent) {
                     return Err(io::ErrorKind::Interrupted.into());
@@ -70,9 +71,13 @@ impl Launch {
                 Ok(())
             });
         }
+        #[cfg(target_os = "macos")]
+        let relay = std::env::current_exe()?;
+        #[cfg(target_os = "linux")]
+        let relay = self.runtime.join("aaru-session");
         Ok(Process {
             child: cmd.spawn()?,
-            relay: self.runtime.join("aaru-session"),
+            relay,
             finished: false,
             terminal,
         })
@@ -104,11 +109,41 @@ impl Process {
     // the still-unreaped runner. Never accept a shared daemon or sibling.
     pub fn check_omp_client(&self, pid: i32) -> io::Result<()> {
         require(pid > 0 && !self.finished)?;
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let mut image = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+            // SAFETY: proc_pidpath writes at most the supplied buffer length.
+            let len =
+                unsafe { libc::proc_pidpath(pid, image.as_mut_ptr().cast(), image.len() as u32) };
+            require(len > 0 && image[..len as usize] == *self.relay.as_os_str().as_bytes())?;
+        }
+        #[cfg(target_os = "linux")]
         let proc = PathBuf::from(format!("/proc/{pid}"));
+        #[cfg(target_os = "linux")]
         require(fs::read_link(proc.join("exe"))? == self.relay)?;
         let mut current = pid as u32;
         for _ in 0..32 {
+            #[cfg(target_os = "macos")]
+            let parent = {
+                let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+                let size = size_of::<libc::proc_bsdinfo>() as i32;
+                // SAFETY: only use the struct after the kernel returned every byte.
+                unsafe {
+                    let n = libc::proc_pidinfo(
+                        current as i32,
+                        libc::PROC_PIDTBSDINFO,
+                        0,
+                        info.as_mut_ptr().cast(),
+                        size,
+                    );
+                    require(n == size)?;
+                    info.assume_init().pbi_ppid
+                }
+            };
+            #[cfg(target_os = "linux")]
             let stat = fs::read_to_string(format!("/proc/{current}/stat"))?;
+            #[cfg(target_os = "linux")]
             let parent = stat
                 .rsplit_once(')')
                 .and_then(|(_, s)| s.split_whitespace().nth(1))
@@ -126,21 +161,56 @@ impl Process {
     }
     pub fn terminate(&mut self) -> io::Result<ExitStatus> {
         if !self.finished {
-            let rc = unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL) };
-            if rc < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
-                return Err(io::Error::last_os_error());
-            }
+            stop_group(self.child.id())?;
             self.finished = true;
         }
         self.child.wait()
     }
     pub fn poll(&mut self) -> io::Result<Option<ExitStatus>> {
-        if self.child.try_wait()?.is_none() {
+        #[cfg(target_os = "macos")]
+        let running = !self.finished && !exited(self.child.id())?;
+        #[cfg(target_os = "linux")]
+        let running = self.child.try_wait()?.is_none();
+        if running {
             return Ok(None);
         }
         self.terminate().map(Some)
     }
 }
+
+#[cfg(target_os = "macos")]
+fn exited(id: u32) -> io::Result<bool> {
+    use rustix::process::{Pid, WaitId, WaitIdOptions as W, waitid};
+    let pid = Pid::from_raw(id as i32).ok_or(io::ErrorKind::InvalidInput)?;
+    Ok(waitid(WaitId::Pid(pid), W::EXITED | W::NOHANG | W::NOWAIT)?.is_some())
+}
+
+pub fn stop_group(id: u32) -> io::Result<()> {
+    use rustix::process::{Pid, Signal, kill_process_group};
+    let pid = Pid::from_raw(id as i32).ok_or(io::ErrorKind::InvalidInput)?;
+    match kill_process_group(pid, Signal::KILL) {
+        Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+        // Darwin returns EPERM for a group containing only our unreaped zombie.
+        // Never ignore EPERM for a live leader or a group with any other member.
+        #[cfg(target_os = "macos")]
+        Err(rustix::io::Errno::PERM) if exited(id)? => {
+            const PROC_PGRP_ONLY: u32 = 2; // Darwin sys/proc_info.h
+            let mut members = [0i32; 2];
+            // SAFETY: the kernel receives the buffer's exact size in bytes.
+            let bytes = unsafe {
+                libc::proc_listpids(
+                    PROC_PGRP_ONLY,
+                    id,
+                    members.as_mut_ptr().cast(),
+                    size_of_val(&members) as i32,
+                )
+            };
+            require(bytes == size_of::<i32>() as i32 && members[0] == id as i32)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 impl Drop for Process {
     fn drop(&mut self) {
         if !self.finished {
@@ -158,6 +228,32 @@ fn size(cols: u16, rows: u16) -> io::Result<libc::winsize> {
     })
 }
 
+#[cfg(target_os = "macos")]
+fn open_terminal(cols: u16, rows: u16) -> io::Result<(fs::File, fs::File)> {
+    use std::os::fd::FromRawFd;
+    let mut size = size(cols, rows)?;
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: both descriptors are transferred to File only after a successful openpty.
+    let files = unsafe {
+        if libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size,
+        ) < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave))
+    };
+    for file in [&files.0, &files.1] {
+        rustix::io::fcntl_setfd(file, rustix::io::FdFlags::CLOEXEC)?;
+    }
+    Ok(files)
+}
+
+#[cfg(target_os = "linux")]
 fn open_terminal(cols: u16, rows: u16) -> io::Result<(fs::File, fs::File)> {
     use std::os::fd::FromRawFd;
     let size = size(cols, rows)?;

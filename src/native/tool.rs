@@ -8,14 +8,16 @@ use uuid::Uuid;
 type Listener = tokio::net::windows::named_pipe::NamedPipeServer;
 #[cfg(windows)]
 type Stream = Listener;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 type Listener = tokio::net::UnixListener;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 type Stream = tokio::net::UnixStream;
 
 pub struct Endpoint {
     id: Uuid,
     listener: Listener,
+    #[cfg(target_os = "macos")]
+    _socket_dir: tempfile::TempDir,
 }
 impl Stage {
     pub fn endpoint(&self) -> io::Result<Endpoint> {
@@ -26,7 +28,25 @@ impl Stage {
             .create(aaru_worker::windows_process::tool_name(id))?;
         #[cfg(target_os = "linux")]
         let listener = bind_private(&self.root.join("runtime"), id)?;
-        Ok(Endpoint { id, listener })
+        // Darwin has no /proc/self/fd and sockaddr_un cannot hold a long state path.
+        // Reserve a short, private directory for this endpoint, not a shared socket.
+        #[cfg(target_os = "macos")]
+        let socket_dir = {
+            use std::os::unix::fs::PermissionsExt;
+            tempfile::Builder::new()
+                .prefix(&format!("aaru-{}", id.simple()))
+                .rand_bytes(0)
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir_in("/private/tmp")?
+        };
+        #[cfg(target_os = "macos")]
+        let listener = Listener::bind(socket_dir.path().join("mcp"))?;
+        Ok(Endpoint {
+            id,
+            listener,
+            #[cfg(target_os = "macos")]
+            _socket_dir: socket_dir,
+        })
     }
 }
 #[cfg(target_os = "linux")]
@@ -69,7 +89,7 @@ impl Endpoint {
         omp: bool,
     ) -> io::Result<()> {
         if cli {
-            #[cfg(windows)]
+            #[cfg(not(target_os = "linux"))]
             return Err(io::ErrorKind::Unsupported.into());
             #[cfg(target_os = "linux")]
             loop {
@@ -99,7 +119,7 @@ impl Endpoint {
                     .create(aaru_worker::windows_process::tool_name(self.id))?;
                 std::mem::replace(&mut listener, next)
             };
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             let stream = {
                 let (socket, _) = self.listener.accept().await?;
                 let peer = socket.peer_cred()?;
@@ -137,7 +157,7 @@ impl Endpoint {
         process.check_tool_client(&self.listener)?;
         Ok(self.listener)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     async fn accept(&self, process: &Process) -> io::Result<Stream> {
         let (socket, _) = self.listener.accept().await?;
         let peer = socket.peer_cred()?;
@@ -154,6 +174,13 @@ pub async fn relay(id: Uuid) -> io::Result<()> {
     let (_dir, path) = socket_path(id)?;
     #[cfg(target_os = "linux")]
     let stream = Stream::connect(path).await?;
+    #[cfg(target_os = "macos")]
+    let stream = {
+        let path = format!("/private/tmp/aaru-{}/mcp", id.simple());
+        let socket = Stream::connect(path).await?;
+        require(socket.peer_cred()?.uid() == rustix::process::geteuid().as_raw())?;
+        socket
+    };
     let (mut reader, mut writer) = tokio::io::split(stream);
     let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
@@ -322,6 +349,17 @@ impl Stage {
                     .bytes()
                     .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_-".contains(&c)),
         )?;
+        // On macOS a freshly copied image can spend longer in cold launch
+        // than the client's entire MCP discovery deadline. The private socket
+        // is keyed by endpoint ID, not the executable's parent directory.
+        #[cfg(target_os = "macos")]
+        if !cli {
+            let command = std::env::current_exe()?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| io::ErrorKind::InvalidInput)?;
+            return Ok((endpoint, command));
+        }
         if !target.try_exists()? {
             fs::copy(std::env::current_exe()?, &target)?;
         }
@@ -331,7 +369,7 @@ impl Stage {
             .ok_or(io::ErrorKind::InvalidInput)?
             .trim_start_matches(r"\\?\")
             .to_owned();
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let command = target.to_string_lossy().into_owned();
         if cli {
             fs::write(

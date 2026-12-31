@@ -108,9 +108,8 @@ fn agy_sqlite(home: &Path, cwd: &Path, vendor: &str) -> io::Result<()> {
     clean()
 }
 
-// OMP appends the entire conversation after a fixed header. Bound the
-// header itself, without loading or imposing a size limit on the messages.
-fn omp_header(path: &Path) -> io::Result<Value> {
+// Read only the bounded identity header, not an entire conversation.
+fn jsonl_header(path: &Path, kind: &str) -> io::Result<Value> {
     use std::io::{BufRead, BufReader, Read};
     const HEADER_LIMIT: u64 = 64 * 1024;
     identity::read_transcript_header(path, |file| {
@@ -122,7 +121,10 @@ fn omp_header(path: &Path) -> io::Result<Value> {
             Ok(serde_json::from_str(&text)?)
         };
         let first = line()?;
-        // A mutable title can precede the header. Never search later records.
+        if kind == "qoder" {
+            return Ok(first);
+        }
+        // OMP may prefix its fixed header with a mutable title. Never scan later records.
         if first["type"] == "title" {
             let session = line()?;
             check(session["type"] == "session")?;
@@ -139,6 +141,11 @@ fn omp_header(path: &Path) -> io::Result<Value> {
 // Old local CLIs wrote JSON transcripts under the service account. Require
 // both the native conversation id and the original task cwd in the header.
 fn verify_native(req: &Value, kind: &str, vendor: &str) -> io::Result<()> {
+    let user = std::env::home_dir().ok_or(io::ErrorKind::NotFound)?;
+    verify_native_in(req, kind, vendor, &user)
+}
+
+fn verify_native_in(req: &Value, kind: &str, vendor: &str, user: &Path) -> io::Result<()> {
     let cwd = PathBuf::from(
         req["plan"]["workspaceDir"]
             .as_str()
@@ -147,7 +154,6 @@ fn verify_native(req: &Value, kind: &str, vendor: &str) -> io::Result<()> {
     let sid = req["sessionId"]
         .as_str()
         .ok_or(io::ErrorKind::InvalidInput)?;
-    let user = std::env::home_dir().ok_or(io::ErrorKind::NotFound)?;
     if kind == "antigravity"
         && Uuid::try_parse(vendor).is_ok()
         && user
@@ -155,7 +161,7 @@ fn verify_native(req: &Value, kind: &str, vendor: &str) -> io::Result<()> {
             .join(format!("{vendor}.db"))
             .try_exists()?
     {
-        return agy_sqlite(&user, &cwd, vendor);
+        return agy_sqlite(user, &cwd, vendor);
     }
     let mut pending = Vec::new();
     if kind == "omp" {
@@ -211,8 +217,8 @@ fn verify_native(req: &Value, kind: &str, vendor: &str) -> io::Result<()> {
                 use std::os::unix::fs::MetadataExt;
                 check(path.symlink_metadata()?.uid() == rustix::process::geteuid().as_raw())?;
             }
-            let header: Value = if kind == "omp" && name.ends_with(".jsonl") {
-                omp_header(&path)?
+            let header: Value = if matches!(kind, "omp" | "qoder") && name.ends_with(".jsonl") {
+                jsonl_header(&path, kind)?
             } else {
                 let text = identity::read_transcript(&path, LIMIT as u64)?;
                 if name.ends_with(".jsonl") {
@@ -221,6 +227,21 @@ fn verify_native(req: &Value, kind: &str, vendor: &str) -> io::Result<()> {
                     serde_json::from_str(&text)?
                 }
             };
+            // Qoder 1.2 writes the workspace binding before any message with a cwd.
+            if kind == "qoder" && header["type"] == "workspace-directories" {
+                let dirs = header["directories"]
+                    .as_array()
+                    .ok_or(io::ErrorKind::InvalidData)?;
+                check(
+                    !found
+                        && header["sessionId"] == vendor
+                        && dirs.len() == 1
+                        && dirs[0].as_str().is_some_and(|p| Path::new(p) == cwd)
+                        && header.get("cwd").is_none_or(|p| p == &dirs[0]),
+                )?;
+                found = true;
+                continue;
+            }
             let meta = if kind == "codex" {
                 check(header["type"] == "session_meta")?;
                 &header["payload"]
@@ -324,6 +345,40 @@ impl History {
             fresh: false,
         }))
     }
+}
+
+#[test]
+fn qoder_history_requires_a_unique_session_and_one_matching_workspace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = identity::canonical(tmp.path()).unwrap();
+    let cwd = home.join("tasks/t");
+    let sid = Uuid::new_v4().to_string();
+    let vendor = Uuid::new_v4().to_string();
+    let req = json!({"sessionId":sid,"plan":{"workspaceDir":cwd}});
+    let dir = home.join(".qoder/projects/task");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{vendor}.jsonl"));
+    let verify = || verify_native_in(&req, "qoder", &vendor, &home);
+    let header = json!({"type":"workspace-directories","sessionId":vendor,"directories":[cwd]});
+    let legacy = json!({"sessionId":vendor,"cwd":cwd});
+    fs::write(&path, format!("{header}\n{legacy}\n")).unwrap();
+    verify().unwrap();
+    let alias = dir.join(format!("copy-{vendor}.jsonl"));
+    fs::copy(&path, &alias).unwrap();
+    assert!(verify().is_err());
+    fs::remove_file(alias).unwrap();
+    for bad in [
+        json!({"type":"workspace-directories","sessionId":sid,"directories":[cwd]}),
+        json!({"type":"workspace-directories","sessionId":vendor,"directories":[home]}),
+        json!({"type":"workspace-directories","sessionId":vendor,"directories":[cwd,home]}),
+        json!({"type":"workspace-directories","sessionId":vendor,"directories":[cwd],"cwd":home}),
+        json!({"type":"user","sessionId":vendor,"directories":[cwd]}),
+    ] {
+        fs::write(&path, format!("{bad}\n{legacy}\n")).unwrap();
+        assert!(verify().is_err());
+    }
+    fs::write(&path, legacy.to_string()).unwrap();
+    verify().unwrap();
 }
 
 #[test]

@@ -143,11 +143,6 @@ impl Config {
             .stderr(Stdio::piped());
         aaru_worker::strip_management_env(&mut cmd);
         if qoder {
-            let tools = if readonly {
-                "Read,Glob,Grep"
-            } else {
-                "Read,Glob,Grep,Edit,Write"
-            };
             cmd.args([
                 "-p",
                 "-o",
@@ -155,12 +150,14 @@ impl Config {
                 "-w",
                 ".",
                 "--include-partial-messages",
-                "--tools",
-                tools,
-                "--allowed-tools",
-                tools,
+            ]);
+            if readonly {
+                let tools = "Read,Glob,Grep";
+                cmd.args(["--tools", tools, "--allowed-tools", tools]);
+            }
+            cmd.args([
                 "--permission-mode",
-                "dont_ask",
+                if readonly { "dont_ask" } else { "auto" },
                 "--strict-mcp-config",
                 "--settings",
                 r#"{"disableAllHooks":true}"#,

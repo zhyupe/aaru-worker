@@ -1,7 +1,7 @@
 mod capacity;
 mod discovery;
 mod files;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod pipes;
 mod quota;
 mod reports;
@@ -256,11 +256,11 @@ pub struct Executor {
     pub native_history: bool,
     pub history_reset: bool,
     pub tool_proofs: HashMap<String, RunnerProof>,
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub tools: Option<aaru_worker::bindings::Bindings>,
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pipes: HashMap<String, pipes::Route>,
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     recovery: Option<pipes::RecoveryQueue>,
     pending_check: Option<JoinHandle<HashMap<String, RunnerProof>>>,
     pub managed: bool,
@@ -302,11 +302,11 @@ impl Executor {
             native_history: false,
             history_reset: false,
             tool_proofs: HashMap::new(),
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             tools: None,
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             pipes: HashMap::new(),
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             recovery: None,
             pending_check: None,
             jobs: HashMap::new(),
@@ -315,7 +315,7 @@ impl Executor {
         }
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub fn negotiate_execution(
         &mut self,
         mut response: Value,
@@ -427,13 +427,13 @@ let mut proof=json!({"pipe":config.current(),"pty":pty,"processTree":if cfg!(win
     pub fn probing(&self) -> bool {
         self.pending_check.is_some()
     }
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub fn has_pipe(&self, id: &str) -> bool {
         self.pipes.contains_key(id)
     }
     fn task_slots_full(&self) -> bool {
         let tasks = self.jobs.len();
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let tasks = tasks - self.pipes.len();
         tasks >= MAX_JOBS_PER_POOL
     }
@@ -503,7 +503,7 @@ let mut proof=json!({"pipe":config.current(),"pty":pty,"processTree":if cfg!(win
                     })
                     .collect();
             } else {
-                #[cfg(any(windows, target_os = "linux"))]
+                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                 self.pipes.remove(&id);
                 self.repositories.finish(&id);
                 self.jobs.remove(&id);
@@ -644,7 +644,7 @@ impl Drop for Executor {
         if let Some(check) = self.pending_check.take() {
             let _ = check.join();
         }
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if let Some((sender, worker)) = self.recovery.take() {
             drop(sender);
             let _ = worker.join();

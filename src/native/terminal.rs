@@ -13,7 +13,7 @@ impl Stage {
         Self::attach(self.private, child, live, |child| {
             #[cfg(windows)]
             let (input, output, err) = child.pipes()?;
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             let (input, output, err) = child.terminal()?;
             Duplex::connect(input, output, err)
         })
@@ -30,7 +30,7 @@ fn dimensions() -> io::Result<(u16, u16)> {
     )?;
     Ok((info.dwSize.X as u16, info.dwSize.Y as u16))
 }
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn dimensions() -> io::Result<(u16, u16)> {
     let mut size = libc::winsize {
         ws_row: 0,
@@ -71,7 +71,7 @@ pub fn probe(parent: &Path) -> io::Result<()> {
         if !exited && let Some(status) = run.child.poll()? {
             #[cfg(windows)]
             require(status == 17)?;
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             require(status.code() == Some(17))?;
             exited = true;
         }

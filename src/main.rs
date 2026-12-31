@@ -1,6 +1,6 @@
 mod execution;
 mod identity;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod native;
 mod protocol;
 mod remote;
@@ -60,17 +60,17 @@ fn run() -> Result<(), &'static str> {
     if args.first().is_some_and(|x| x == "--internal-pty-host") {
         return native::terminal::host(&args[1..]).map_err(|_| "Terminal host failed");
     }
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     if args.len() == 1 && args[0] == "--self-test-pty" {
         return native::terminal::probe(&std::env::temp_dir())
             .map_err(|_| "Worker PTY unavailable");
     }
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     if args.len() == 1 && args[0] == "--internal-pty-check" {
         native::terminal::child().map_err(|_| "Invalid terminal")?;
         std::process::exit(17)
     }
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     if args.first().is_some_and(|s| {
         s == "--internal-mcp-relay" || s == "--self-test-tool-pipe" || s == "--self-test-codex-mcp"
     }) {

@@ -82,7 +82,7 @@ impl Executor {
         let key = Key::parse(frame)?;
         let id = frame["id"].as_str()?;
         let active = self.active(id);
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let active = active || self.has_pipe(id);
         let c = &mut self.capacity;
         if !self.execution_v2 || !c.enabled {

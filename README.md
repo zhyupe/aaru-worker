@@ -1,7 +1,8 @@
 # Aaru Worker
 
 Standalone Rust worker for Aaru. Windows and Linux support opt-in session execution over
-WebSocket and private stdio. Other platforms remain connect-only.
+WebSocket and private stdio. macOS supports native turns through the local Server's
+private stdio connection only. Other platforms remain connect-only.
 
 ## Build
 

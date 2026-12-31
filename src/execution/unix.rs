@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use rustix::process::{Pid, Signal, kill_process_group};
 use std::os::unix::process::CommandExt;
 pub(super) struct Tree;
@@ -31,13 +32,16 @@ impl Tree {
     }
 
     pub fn finished(&self, child: &mut Child) -> io::Result<bool> {
-        use rustix::process::{WaitId, WaitIdOptions as W, waitid};
+        use rustix::process::{Pid, WaitId, WaitIdOptions as W, waitid};
         let pid = Pid::from_raw(child.id() as i32).ok_or(io::ErrorKind::InvalidInput)?;
         Ok(waitid(WaitId::Pid(pid), W::EXITED | W::NOHANG | W::NOWAIT)?.is_some())
     }
 
     pub fn stop(&self, child: &Child) -> io::Result<()> {
         // WNOWAIT leaves our leader unreaped and its PGID reserved.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        aaru_worker::unix_process::stop_group(child.id())?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         if let Some(pid) = Pid::from_raw(child.id() as i32) {
             match kill_process_group(pid, Signal::KILL) {
                 Ok(()) | Err(rustix::io::Errno::SRCH) => (),

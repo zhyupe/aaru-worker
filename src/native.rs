@@ -12,8 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(target_os = "linux")]
-use aaru_worker::linux_process::{Launch, Process};
+#[cfg(unix)]
+use aaru_worker::unix_process::{Launch, Process};
 #[cfg(windows)]
 use aaru_worker::windows_process::{Launch, Process};
 
@@ -269,7 +269,7 @@ pub(crate) fn query_stage(
                     if let Some(code) = run.child.poll()? {
                         #[cfg(windows)]
                         require(code == 0)?;
-                        #[cfg(target_os = "linux")]
+                        #[cfg(unix)]
                         require(code.success())?;
                         break;
                     }

@@ -1108,11 +1108,12 @@ fn inject_tools(
             } else {
                 "--allowed-tools"
             };
-            let index = args
-                .iter()
-                .position(|a| a == option)
-                .ok_or(io::ErrorKind::InvalidInput)?;
-            args[index + 1].push_str(&format!(",{}", allowed.join(",")));
+            match args.iter().position(|a| a == option) {
+                Some(index) => args[index + 1].push_str(&format!(",{}", allowed.join(","))),
+                // Writable Qoder leaves built-ins to auto; preapprove only bound MCP tools.
+                None if kind == "qoder" => args.extend([option.into(), allowed.join(",")]),
+                None => return Err(io::ErrorKind::InvalidInput.into()),
+            }
             if kind == "claude" {
                 let i = args
                     .iter()
@@ -1120,7 +1121,14 @@ fn inject_tools(
                     .ok_or(io::ErrorKind::InvalidInput)?;
                 args[i + 1] = config.to_string();
             } else {
-                args.extend(["--mcp-config".into(), config.to_string()]);
+                // Text mode samples stdin during startup. A managed prompt arrives
+                // only after the MCP catalog, so Qoder must wait for a user frame.
+                args.extend([
+                    "--input-format".into(),
+                    "stream-json".into(),
+                    "--mcp-config".into(),
+                    config.to_string(),
+                ]);
             }
         }
         "omp" if bound.proof.cli => args.push("--no-mcp".into()),
@@ -1358,7 +1366,7 @@ fn pump(
                     } {
                         #[cfg(windows)]
                         let result = json!({"exitCode":status,"signal":null,"stderr":""});
-                        #[cfg(target_os = "linux")]
+                        #[cfg(unix)]
                         let result = exit_result(status, String::new());
                         return Ok(frame(req, "done", json!({"result":result})));
                     }
